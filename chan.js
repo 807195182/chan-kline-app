@@ -1799,10 +1799,11 @@
       }
       const confirmKey = Number.isInteger(p.confirmK) ? 'K' + p.confirmK
         : (p.confirmDate ? 'D' + String(p.confirmDate) : '');
-      const key = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const key = baseKey + '@' + p.type;
       const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
         : p.type === 'S2' ? 'S3' : 'S2';
-      const mateKey = p.k + '@' + p.type[0] + '@' + (confirmKey || mateType);
+      const mateKey = baseKey + '@' + mateType;
       const mate = merged.get(mateKey);
       if (mate && confirmKey && ((p.type === 'B2' && mate.type === 'B3')
           || (p.type === 'B3' && mate.type === 'B2')
@@ -1812,7 +1813,7 @@
         const two = p.type.endsWith('2') ? p : mate;
         const three = p.type.endsWith('3') ? p : mate;
         merged.delete(mateKey);
-        merged.set(key, Object.assign({}, three, {
+        merged.set(baseKey + '@' + (buy ? 'B23' : 'S23'), Object.assign({}, three, {
           type: buy ? 'B23' : 'S23',
           parts: [two, three]
         }));
