@@ -2767,7 +2767,7 @@ function sanitizeBars(arr) {
       String(tier), String(level)
     ].map(encodeURIComponent).join('|');
   }
-  function freezeBSHistoryArray(arr, bars, scope) {
+  function freezeBSHistoryArray(arr, bars, scope, level) {
     const source = Array.isArray(arr) ? arr : [];
     let saved;
     let storageKey = BS_HISTORY_PREFIX + scope;
@@ -2825,7 +2825,7 @@ function sanitizeBars(arr) {
         bi: live && Number.isInteger(live.bi) ? live.bi : null,
         confirmK: Number.isInteger(confirmK) ? confirmK : null,
         confirmDate: p.confirmDate, frozenHistory: true,
-        sig: 'L' + (scope.endsWith(encodeURIComponent('2')) ? 2 : 1) + ':' + p.type + '@' + k
+        sig: 'L' + level + ':' + p.type + '@' + k
       });
     }
     return passthrough.concat(restored).sort((a, b) => (+a.k || 0) - (+b.k || 0));
@@ -2835,8 +2835,8 @@ function sanitizeBars(arr) {
     for (const tier of ['plain', 'up9', 'expand']) {
       const t = r.tiers[tier];
       if (!t) continue;
-      t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1));
-      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2));
+      t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2);
     }
     const base = r.tiers.plain;
     if (base) { r.biBS = base.biBS; r.segBS = base.segBS; }
