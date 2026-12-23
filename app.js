@@ -8384,7 +8384,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       const x2 = (xAt(mb.s) + xAt(mb.e) + cw) / 2;
       const y2 = b.dir === 'up' ? y(mb.h) : y(mb.l);
       if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
-      // 末段若只是「末端兜底」（反向特征序列还没成笔），用虚线画：段还没确认
+      // prov 表示该段终点尚未得到理论确认；无论它是否位于序列末端，都用虚线提示
       const prov = !!seg.prov;
       if (prov) { ctx.setLineDash([6, 4]); ctx.strokeStyle = 'rgba(245,166,35,.62)'; }
       ctx.beginPath();
