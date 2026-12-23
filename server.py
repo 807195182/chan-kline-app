@@ -5417,7 +5417,10 @@ def screen_stocks(scope, strategy, codes, limit=30):
             try:
                 mk = int(mkraw)
             except (TypeError, ValueError):
-                mk = 1 if code[:1] in ('5', '6', '9', '8') else 0
+                # 北交所代码不能按首位粗略归入沪/深；未显式给 market 时拒绝猜测。
+                if code.startswith(('4', '8')) or code.startswith('920'):
+                    return {'ok': False, 'why': '代码 %s 属于北交所范围，请在候选项中明确提供 market' % code}
+                mk = 1 if code[:1] in ('5', '6', '9') else 0
             cat = _notify_cat(cat or ('index' if scope == 'index' else 'stock'))
             universe.append({'code': code, 'name': nm.strip(), 'market': mk, 'cat': cat})
     if not universe:
@@ -5429,15 +5432,15 @@ def screen_stocks(scope, strategy, codes, limit=30):
         try:
             bars, name, _note = kline_tdx(u['code'], '4', u['market'])
         except Exception:
-            return None
+            return {'_status': 'failed'}
         if not bars or len(bars) < 25:
-            return None
+            return {'_status': 'insufficient'}
         try:
             hit = fn(bars)
         except Exception:
-            return None
+            return {'_status': 'failed'}
         if not hit:
-            return None
+            return {'_status': 'miss'}
         c = [b['c'] for b in bars]
         prev = c[-2] if len(c) > 1 else c[-1]
         nm = name or u['name'] or ''
@@ -5452,21 +5455,34 @@ def screen_stocks(scope, strategy, codes, limit=30):
                 'score': hit['score'], 'why': hit['why'], 'day': bars[-1]['d']}
 
     # 每只票都是独立读本地日线文件，线程池并发把板块（三百多个）从 5 秒压到 1 秒左右
-    items = []
+    items, failed, insufficient = [], 0, 0
     try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=12) as ex:
-            for r in ex.map(_eval, universe):
-                if r:
+            results = ex.map(_eval, universe)
+            for r in results:
+                if r and r.get('_status') == 'failed':
+                    failed += 1
+                elif r and r.get('_status') == 'insufficient':
+                    insufficient += 1
+                elif r and r.get('_status') == 'miss':
+                    pass
+                elif r:
                     items.append(r)
     except Exception:
         for u in universe:
             r = _eval(u)
-            if r:
+            if r and r.get('_status') == 'failed':
+                failed += 1
+            elif r and r.get('_status') == 'insufficient':
+                insufficient += 1
+            elif r and r.get('_status') == 'miss':
+                pass
+            elif r:
                 items.append(r)
     items.sort(key=lambda x: -(x['score'] or 0))
     return {'ok': True, 'scope': scope, 'strategy': strategy, 'strategyName': _SCREEN_NAME[strategy],
-            'found': len(items), 'total': len(universe),
+            'found': len(items), 'total': len(universe), 'failed': failed, 'insufficient': insufficient,
             'items': items[:max(1, min(10000, int(limit or 30)))],
             'took': round(time.time() - t0, 2), 'source': '通达信离线日线'}
 
