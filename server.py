@@ -728,6 +728,7 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                     scan_failed += 1
                     errs.append('%s/%s:%s' % (s.get('code'), NOTIFY_PERIOD_MAP.get(pc, pc), why))
     except Exception as e:
+        scan_failed += 1
         errs.append(str(e))
     fresh = []
     for it in items:
