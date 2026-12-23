@@ -1730,9 +1730,14 @@
       // 一类点已有 !it.pending，二类点原来漏了（审查条目 M3-1）。
       if (c.pending) continue;
       if ((p1.type === 'B1' || p1.type === 'BP') && c.dir === 'down' && extLo(c) > p1.price) {
-        out.push({ type: 'B2', price: extLo(c), k: ptK(c, true), bi: i + 2 });
+        out.push({ type: 'B2', price: extLo(c), k: ptK(c, true), bi: i + 2,
+          // 二类点在第一次回调构件完成时确认；后续行情不得改变这个确认时点。
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       } else if ((p1.type === 'S1' || p1.type === 'SP') && c.dir === 'up' && extHi(c) < p1.price) {
-        out.push({ type: 'S2', price: extHi(c), k: ptK(c, false), bi: i + 2 });
+        out.push({ type: 'S2', price: extHi(c), k: ptK(c, false), bi: i + 2,
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       }
     }
 
@@ -1774,23 +1779,46 @@
     // 不能等未来 S3 出现后再回写过去。
     const kept = out;
 
-    // 去重：同一根K线、同一方向只保留一个；再按 K 线时间排序（一/二/三类是分批推入的，
-    // 不排序会让绘制与「最新买卖点」按类别而非按时间取用）。
-    // 二买与三买可以合一是原文明确允许的唯一「重合」情形（一买后次级别直接上破前中枢，
-    // 回抽不触及 ZG，二买位置落在中枢之上即与三买合一；卖点对称）。同 K 同向同时成立时
-    // 合成 B23 / S23，只画一个标签——否则「段买2」「段买3」两个标签会叠在同一根K线上。
+    // 同一根 K 线的同向二、三类点，只有确认时点相同才合并。
+    // 不同确认时点必须各自保留，不能让后来确认的三类点覆盖早先二类点。
     const dedup = new Map();
     for (const p of kept) {
-      const key = p.k + '@' + p.type[0];       // 同 K 同方向（同一根K线的高低点可以各有一个点）
-      const cur = dedup.get(key);
-      if (!cur) { dedup.set(key, p); continue; }
-      const s = new Set([cur.type, p.type]);
-      if (s.has('B2') && s.has('B3')) {
-        dedup.set(key, Object.assign({}, p.type === 'B3' ? p : cur, { type: 'B23' }));
-      } else if (s.has('S2') && s.has('S3')) {
-        dedup.set(key, Object.assign({}, p.type === 'S3' ? p : cur, { type: 'S23' }));
+      const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      const key = p.k + '@' + p.type[0] + (pairType ? '@' + p.type : '');
+      if (!dedup.has(key)) dedup.set(key, p);
+      // 其他同向同 K 的信号仍按原规则保留先到者。
+    }
+    const unique = [...dedup.values()];
+    const merged = new Map();
+    for (const p of unique) {
+      const isPair = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      if (!isPair) {
+        const key = p.k + '@' + p.type[0];
+        if (!merged.has(key)) merged.set(key, p);
+        continue;
       }
-      // 其余同向同 K：保留先到的（一类先入，二类次之，三类最后）
+      const confirmKey = Number.isInteger(p.confirmK) ? 'K' + p.confirmK
+        : (p.confirmDate ? 'D' + String(p.confirmDate) : '');
+      const key = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
+        : p.type === 'S2' ? 'S3' : 'S2';
+      const mateKey = p.k + '@' + p.type[0] + '@' + (confirmKey || mateType);
+      const mate = merged.get(mateKey);
+      if (mate && confirmKey && ((p.type === 'B2' && mate.type === 'B3')
+          || (p.type === 'B3' && mate.type === 'B2')
+          || (p.type === 'S2' && mate.type === 'S3')
+          || (p.type === 'S3' && mate.type === 'S2'))) {
+        const buy = p.type[0] === 'B';
+        const two = p.type.endsWith('2') ? p : mate;
+        const three = p.type.endsWith('3') ? p : mate;
+        merged.delete(mateKey);
+        merged.set(key, Object.assign({}, three, {
+          type: buy ? 'B23' : 'S23',
+          parts: [two, three]
+        }));
+      } else if (!merged.has(key)) {
+        merged.set(key, p);
+      }
     }
     // 3.6 / M7 信号唯一键：同一根 K 线可能同时有笔级别与段级别的点（两者共用 bars 索引），
     // 也可能被多次重算——键里必须带级别，否则「笔买1」与「段买1」会在同一个 Map / 表里互吞。
