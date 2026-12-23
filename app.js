@@ -9089,7 +9089,10 @@ const ms = merged[sa.i], me = merged[eb.i];
           if (dirUpP ? mm.h > ePxP : mm.l < ePxP) { ePxP = dirUpP ? mm.h : mm.l; eBarP = mm; }
         }
         if (!eBarP) { eBarP = m1p; ePxP = dirUpP ? m1p.h : m1p.l; }
-        const sKp = m0p.s, eKp = eBarP.s, y1p = gy(ePxP);
+        // 与 drawSegPending 保持同一终点价格口径：横坐标取扫描到的极值K线，
+        // 纵坐标取末端笔自身的 hi/lo，避免悬停线与实际绘制虚线错位。
+        const endPxP = dirUpP ? bep.hi : bep.lo;
+        const sKp = m0p.s, eKp = eBarP.s, y1p = gy(endPxP);
         if (eKp > sKp && idx >= sKp && idx <= eKp) {
           const lyp = y0p + (y1p - y0p) * ((idx - sKp) / (eKp - sKp));
           const dp = Math.abs(y - lyp);
