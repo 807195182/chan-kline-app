@@ -416,6 +416,7 @@ def notify_update_settings(p):
         old_fq = old.get('fq') if old.get('fq') in (0, 1, 2) else 0
         old_dsrc = old.get('dsrc') if old.get('dsrc') in NOTIFY_DSRC else 'auto'
         old_level = _notify_norm_level(old.get('level'))
+        old_macd_mult = old.get('macdMult') if old.get('macdMult') in (1, 2, 3) else 1
         periods = _notify_norm_periods(p.get('periods'), old_periods) if 'periods' in p else old_periods
         if 'on' in p:
             if not isinstance(p.get('on'), dict):
@@ -469,6 +470,12 @@ def notify_update_settings(p):
                 fq = old_fq
         dsrc = p.get('dsrc') if p.get('dsrc') in NOTIFY_DSRC else old_dsrc
         level = _notify_norm_level(p.get('level')) if 'level' in p else old_level
+        try:
+            macd_mult = int(p.get('macdMult')) if 'macdMult' in p else old_macd_mult
+        except (TypeError, ValueError):
+            macd_mult = old_macd_mult
+        if macd_mult not in (1, 2, 3):
+            macd_mult = old_macd_mult
         # 切方案不重置水位线：历史信号继续按已记录的 at/seq 判定，避免一次性补推
         seen = {}
         for k in active:
@@ -479,7 +486,7 @@ def notify_update_settings(p):
             if keep:
                 seen[k] = keep
         if not _notify_save({'on': on, 'periods': periods, 'stocks': stocks, 'tier': tier, 'fq': fq,
-                             'dsrc': dsrc, 'level': level, 'seen': seen, 'updated': int(time.time())}):
+                             'dsrc': dsrc, 'level': level, 'macdMult': macd_mult, 'seen': seen, 'updated': int(time.time())}):
             return {'ok': False, 'error': '保存通知设置失败，请检查 data 目录写入权限或磁盘'}
     return {'ok': True, 'stocks': len(stocks), 'enabled': len(active), 'periods': periods,
             'on': [k for k in NOTIFY_KEYS if on[k]], 'tier': tier, 'fq': fq, 'dsrc': dsrc, 'level': level}
@@ -507,6 +514,7 @@ def notify_status():
             'tier': st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain',
             'fq': st.get('fq') if st.get('fq') in (0, 1, 2) else 0,
             'dsrc': st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto',
+            'macdMult': st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1,
             'updated': st.get('updated', 0), 'worker': worker,
             'wecom': {'mode': mode, 'configured': mode != 'none', 'sentLastMinute': sent_last, 'limitPerMinute': 20}}
 
@@ -691,6 +699,7 @@ def notify_scan_once(now=None, tag=''):
     tier = st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain'
     fq = st.get('fq') if st.get('fq') in (0, 1, 2) else 0
     dsrc = st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto'
+    macd_mult = st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1
     summary = {'ok': True, 'at': now.strftime('%Y-%m-%d %H:%M:%S'), 'tag': tag, 'stocks': len(stocks),
                'periods': periods, 'pairs': 0, 'events': 0, 'pushed': 0, 'baseline': 0, 'failed': 0,
                'stale': 0, 'saveFailed': False}
@@ -732,6 +741,8 @@ def notify_scan_once(now=None, tag=''):
         summary.update(ok=False, error='取不到K线：' + '; '.join(errs[:3]))
         print('[notify] ' + summary['error'], flush=True)
         return summary
+    for it in items:
+        it['macdMult'] = macd_mult
     payload = json.dumps({'stocks': items}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     try:
         pr = subprocess.run([node, NOTIFY_SCAN_JS], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
