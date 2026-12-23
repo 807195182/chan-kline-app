@@ -2747,7 +2747,7 @@ function sanitizeBars(arr) {
     return true;
   }
   // B3/S3 历史快照：按标的/市场/周期/复权/数据源/中枢档位/级别隔离。
-  // 只保存已完成回抽构件对应的信号；信号发生日期与确认日期分开记录。
+  // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   function bsHistoryDate(bars, k) {
@@ -2771,7 +2771,7 @@ function sanitizeBars(arr) {
     const source = Array.isArray(arr) ? arr : [];
     let saved, dirty = false;
     const storageKey = BS_HISTORY_PREFIX + scope;
-    const signalTypes = ['B2', 'B3', 'S2', 'S3'];
+    const signalTypes = ['B1', 'S1', 'BP', 'SP', 'B2', 'B3', 'S2', 'S3'];
     try {
       const raw = localStorage.getItem(storageKey);
       const parsed = raw ? JSON.parse(raw) : null;
