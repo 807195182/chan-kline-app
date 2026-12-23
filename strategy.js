@@ -160,9 +160,13 @@
     },
     9: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs);
-      var inside = !z || (ctx.px >= z.zd && ctx.px <= z.zg);
-      if (inside && (s.biBS || []).length) return { hit: true, why: '中阴段（方向未确认）+ 笔级买卖信号', score: 3 };
-      return { hit: false, why: '不在中阴位置或没有笔级信号' };
+      // 中阴阶段必须有真实段中枢，且笔级买卖信号要足够新；历史信号不能永久触发。
+      var inside = !!z && ctx.px >= z.zd && ctx.px <= z.zg;
+      var recent = (s.biBS || []).some(function (p) {
+        return p && Number.isFinite(+p.k) && ctx.nK >= +p.k && ctx.nK - +p.k <= 5;
+      });
+      if (inside && recent) return { hit: true, why: '段中枢内部 + 近 5 根 K 线内笔级买卖信号', score: 3 };
+      return { hit: false, why: !z ? '无段中枢' : (!inside ? '价格不在段中枢内部' : '近 5 根 K 线内没有笔级买卖信号') };
     },
     10: function (ctx) {
       var TR = (ctx.summary.segTrends || []);
