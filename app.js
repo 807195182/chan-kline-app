@@ -22286,7 +22286,8 @@ const ms = merged[sa.i], me = merged[eb.i];
           const day = String(t.d).slice(0, 10);
           // 盈亏三列：买入无已实现盈亏；卖出按逐笔成本均价结算，成本缺失的部分显示「—」
           const rec = pnlOf.get(t) || null;
-          const hasPnl = !!rec && rec.qty > 0 && rec.cost > 0;
+          // 同一卖出行只要有任一笔成本缺失，就不能把已知部分误显示成整行完整盈亏。
+          const hasPnl = !!rec && rec.miss === 0 && rec.qty > 0 && rec.cost > 0;
           const pnlVal = hasPnl ? rec.pnl : 0;
           const pnlCls = hasPnl ? (pnlVal > 0 ? 'up' : (pnlVal < 0 ? 'down' : '')) : '';
           const costCell = hasPnl ? formatPrice(rec.cost / rec.qty, s.code) : '—';
