@@ -1634,6 +1634,8 @@
   function buildBS(items, zs, macdArr, barsArr, beis) {
     const out = [];
     const n = items.length;
+    // 与 main 原有级别过滤口径保持一致：按当前 items 首项级别筛选中枢。
+    const itemLv = items[0] && items[0].level;
     // macdArr / barsArr 必传（六个调用点都传了）；早期版本会回退到 app.js 闭包里的
     // macd / bars，抽成独立文件后那两个变量已不存在，回退即 ReferenceError。
     const M = macdArr || [], B = barsArr || [];
