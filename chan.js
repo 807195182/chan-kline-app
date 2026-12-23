@@ -1935,11 +1935,9 @@
     //   越过波动界 DD/GG → 反趋势（回抽直接翻过中枢的全部波动范围）
     //   进入中枢区间 [ZD,ZG] → 更大级别盘整（原文「当反弹至少要重新触及最后一个中枢…将发生转折」）
     //   只碰到 DD/GG 而没进区间 → 级别扩展（原文「只触及最后一个中枢的 DD=min(dn) 的反弹」，最弱的一种转折）
-    //   连 DD/GG 都不到 → 原文没有这一种：反弹连中枢边缘都没碰上、随后又创了新极值，
-    //                    说明这个背驰点没兑现。标成「未兑现」并从走势分解点里剔除，
-    //                    否则一个还在走的走势会被切成两截（伦敦金 60F 的 38 就是这样：
-    //                    反弹 4217.2 连前中枢 DD 4253.5 都没碰到，之后跌到 3870.2）。
-    // 必须在 buildBS 之前算：没兑现的背驰不能再生出一类买卖点（那个一买/一卖本来就是假的）。
+    //   连 DD/GG 都不到 → 不能仅凭第一段反向回抽就认定未兑现；还要等后续已完成的原方向构件
+    //                    重新创出背驰构件的极值，才标记 dead（例如伦敦金 60F 的 38）。
+    // dead 是后续确认状态：保留历史一类点与走势分解点，只从当前推演和区间套确认中排除。
     const reversalOf = (pairs, items, zsList) => {
       const lastZs = k => {
         let best = null;
@@ -2007,9 +2005,8 @@
     const beiSets = arr => ({
       // 一类买卖点看 a/c 比较与两个中枢，不再因后续「未兑现」确认而删掉历史一类点。
       trend: new Set(arr.filter(p => p.verdict.kind === '趋势背驰').map(p => p.c)),
-      // 末段还没回抽可比（reversalOf 里 p.rev === ''）的趋势背驰：面积式已经满足，但 29 课
-      // 的三分类（级别扩展/更大级别盘整/反趋势）还没定。这类先不给一类点：buildBS 用
-      // tentative 把它们挡掉，等回抽走出来再定，避免未确认就提前标一买/一卖。
+      // 反向构件尚未完成，或第一段回抽未触及波动界但后续原方向尚未创新极值时，
+      // p.rev 保持空值。这类先不生成一类点：buildBS 用 tentative 等待后续结构确认。
       tentative: new Set(arr.filter(p => p.verdict.kind === '趋势背驰' && !p.der.dead && !p.der.rev).map(p => p.c)),
       // 盘整背驰 → BP/SP。类盘整背驰（没有中枢）不上买卖点：力度对比缺少中枢依托，只作展示与读数。
       pan: new Set(arr.filter(p => p.verdict.kind === '盘整背驰').map(p => p.c)),
@@ -2030,6 +2027,7 @@
     const decSet = (bsArr, beiArr) => {
       const s = new Set();
       for (const b of bsArr) if (isP1(b) && b.bi > 0) s.add(b.bi);
+      // dead 只记录后续未兑现，不回溯删除历史走势分解点。
       for (const p of beiArr) if (CUT_KINDS[p.verdict.kind] && p.c > 0) s.add(p.c);
       return s;
     };
