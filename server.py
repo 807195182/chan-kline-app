@@ -766,10 +766,26 @@ def _notify_scan_once_unlocked(now=None, tag=''):
             last_bar[it['stock'] + '|' + it['period']] = str(it['bars'][-1].get('d') or '')
     pushes, ok_keys = [], []
     saved = True
+    expected = {str(it.get('key') or '') for it in items if isinstance(it, dict) and it.get('key')}
+    returned = set()
+    results = out.get('results')
+    if not isinstance(results, list):
+        summary.update(ok=False, failed=scan_failed + 1, error='扫描结果格式无效：results 不是数组')
+        return summary
     with _NOTIFY['lock']:
         cur, cur_on, cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
         dirty = False
-        for res in out.get('results') or []:
+        for res in results:
+            if not isinstance(res, dict):
+                scan_failed += 1
+                errs.append('扫描结果包含无效项目')
+                continue
+            result_key = str(res.get('key') or '')
+            if not result_key or result_key not in expected or result_key in returned:
+                scan_failed += 1
+                errs.append('扫描结果标识缺失、未知或重复：%s' % (result_key or '空'))
+                continue
+            returned.add(result_key)
             stock = str(res.get('stock') or '')
             period = str(res.get('period') or '')
             pn = NOTIFY_PERIOD_MAP.get(period, period)
@@ -780,12 +796,20 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                 continue
             if stock not in cur_enabled or period not in cur_periods:
                 continue
-            evs = res.get('events') or []
+            evs = res.get('events')
+            if not isinstance(evs, list):
+                scan_failed += 1
+                errs.append('%s/%s:事件列表格式无效' % (stock, pn))
+                continue
             summary['events'] += len(evs)
             bucket = cur_seen.setdefault(stock, {})
             prev = bucket.get(period)
             latest = {}
             for ev in evs:
+                if not isinstance(ev, dict):
+                    scan_failed += 1
+                    errs.append('%s/%s:包含无效事件' % (stock, pn))
+                    continue
                 if ev.get('pending'):
                     continue
                 sig, direction, at = (str(ev.get(k) or '') for k in ('sig', 'dir', 'at'))
@@ -835,6 +859,11 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                     marks[group] = {'at': at, 'seq': seq}
                     dirty = True
             bucket[period] = {'v': 2, 'm': marks}
+        missing = expected - returned
+        if missing:
+            scan_failed += len(missing)
+            errs.extend('扫描结果缺失：%s' % k for k in sorted(missing)[:5])
+        summary['failed'] = scan_failed
         if dirty:
             cur['seen'] = cur_seen
             saved = _notify_save(cur) and saved
