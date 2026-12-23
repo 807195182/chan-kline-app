@@ -490,7 +490,8 @@ def notify_update_settings(p):
                              'dsrc': dsrc, 'level': level, 'macdMult': macd_mult, 'seen': seen, 'updated': int(time.time())}):
             return {'ok': False, 'error': '保存通知设置失败，请检查 data 目录写入权限或磁盘'}
     return {'ok': True, 'stocks': len(stocks), 'enabled': len(active), 'periods': periods,
-            'on': [k for k in NOTIFY_KEYS if on[k]], 'tier': tier, 'fq': fq, 'dsrc': dsrc, 'level': level}
+            'on': [k for k in NOTIFY_KEYS if on[k]], 'tier': tier, 'fq': fq, 'dsrc': dsrc, 'level': level,
+            'macdMult': macd_mult}
 
 
 def notify_status():
