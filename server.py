@@ -908,8 +908,21 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                        error='通知去重水位线保存失败，已停止推送；请检查 data 目录写入权限或磁盘')
         print('[notify] ' + summary['error'], flush=True)
         return summary
-    for pz in pushes:
-        r = wecom_send(pz['title'], pz['body'], '', pz['at'])
+    for push_index, pz in enumerate(pushes):
+        # 与设置更新共用进程锁：校验后到请求发出期间，不允许本进程设置被并发改写。
+        # 网络请求最多等待 wecom_send 自身的超时；设置更新会在此期间短暂等待。
+        with _NOTIFY['lock']:
+            cur, cur_on, _cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
+            if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+                summary['settingsChangedBeforePush'] = True
+                summary['failed'] += len(pushes) - push_index
+                summary['ok'] = False
+                summary['error'] = '推送期间通知设置已变化，剩余旧结果已取消'
+                break
+            if (pz['stock'] not in cur_enabled or pz['period'] not in cur_periods
+                    or not any(cur_on.get(cat) for cat in pz['hot'])):
+                continue
+            r = wecom_send(pz['title'], pz['body'], '', pz['at'])
         if r.get('ok'):
             summary['pushed'] += 1
             ok_keys.append(pz)
