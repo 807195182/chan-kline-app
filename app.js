@@ -7181,16 +7181,11 @@ function sanitizeBars(arr) {
   function drawSegPending(y, xAt, plotW, mainH, start, lo, cw) {
     if (showSeg && segPending && total > 0) {
       const dirUp = segPending.dir === 'up';
-      // 终点必须落在「笔端点」上：
-      // ① ext 在 bis 范围内 → 直接用那一笔自己的极值（be.hi / be.lo）；
-      // ② ext 超出 bis（withPendingTail 补出来的那根「还在走的笔」）→ 必须用 segBis 里
-      //    那根补出来的笔，它的 lo/hi 才是当前走势真正跑到的最低/最高。
-      //    旧写法先把它夹回 bis.length-1，于是取到的是「上一根已确认笔」，
-      //    端点价格就变成了上一笔的极值（XAUUSD 日线：向下段该画到 3426.63，
-      //    却被画到 11-09 那根向上笔的 4148.58 附近）。
+      // 终点统一从 segBis 取：它是 withPendingTail 处理后的完整笔序列。
+      // 即使 ext 下标仍落在原 bis 范围内，最后一笔也可能已被 withPendingTail 更新；
+      // 若改读 bis，会拿到旧高低点，造成进行中段的终点价格滞后。
       const extRaw = segPending.ext;
-      const inRange = extRaw <= bis.length - 1;
-      const be = inRange ? bis[extRaw] : (segBis[extRaw] || bis[bis.length - 1]);
+      const be = segBis[extRaw] || bis[extRaw] || bis[bis.length - 1];
       const b0 = segBis[segPending.start];
       const m0 = b0 && merged[b0.s], m1 = be && merged[be.e];
       if (m0 && m1) {
