@@ -2746,9 +2746,108 @@ function sanitizeBars(arr) {
     applyComputed(data, opts, keep, _chk, r);
     return true;
   }
+  // B3/S3 历史快照：按标的/市场/周期/复权/数据源/中枢档位/级别隔离。
+  // 只保存已完成回抽构件对应的信号；信号发生日期与确认日期分开记录。
+  // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
+  const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
+  function bsHistoryDate(bars, k) {
+    if (!Number.isInteger(k) || k < 0 || k >= (bars || []).length) return '';
+    const b = bars[k];
+    const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+    return d == null ? '' : String(d).trim();
+  }
+  function bsHistoryScope(data, opts, tier, level) {
+    return [
+      String((data && data.code) || ''),
+      String((data && data.market) || ''),
+      String((data && data.cat) || ''),
+      String((data && data.period) || '4'),
+      String(fqMode || 0),
+      String((data && data.source) || (opts && opts.src) || dsrcMode || 'auto'),
+      String(tier), String(level)
+    ].map(encodeURIComponent).join('|');
+  }
+  function freezeBSHistoryArray(arr, bars, scope) {
+    const source = Array.isArray(arr) ? arr : [];
+    let saved;
+    let storageKey = BS_HISTORY_PREFIX + scope;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      saved = parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+    } catch (e) { return source; }
+
+    const records = new Map();
+    for (const p of saved) {
+      if (!p || !['B3', 'S3'].includes(p.type) || !p.eventDate || !Number.isFinite(+p.price)) continue;
+      records.set(p.type + '@' + p.eventDate, {
+        type: p.type, price: +p.price, eventDate: String(p.eventDate),
+        confirmDate: String(p.confirmDate || '')
+      });
+    }
+    const passthrough = [];
+    const currentById = new Map();
+    for (const p of source) {
+      if (!p || (p.type !== 'B3' && p.type !== 'S3')) { passthrough.push(p); continue; }
+      const eventDate = bsHistoryDate(bars, p.k);
+      const confirmDate = p.confirmDate || bsHistoryDate(bars, p.confirmK);
+      if (!eventDate || !confirmDate || !Number.isFinite(+p.price)) {
+        passthrough.push(p); continue;
+      }
+      const id = p.type + '@' + eventDate;
+      currentById.set(id, p);
+      // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
+      if (!records.has(id)) records.set(id, {
+        type: p.type, price: +p.price, eventDate, confirmDate: String(confirmDate)
+      });
+    }
+    const all = [...records.values()].sort((a, b) =>
+      String(a.confirmDate).localeCompare(String(b.confirmDate)));
+    // 限制单一档位/级别的存储体积，保留最近确认的 3000 条。
+    const kept = all.slice(-3000);
+    try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, records: kept })); }
+    catch (e) { return source; }
+
+    const dateIndex = new Map();
+    (bars || []).forEach((b, i) => {
+      const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+      if (d != null) dateIndex.set(String(d).trim(), i);
+    });
+    const restored = [];
+    for (const p of kept) {
+      const k = dateIndex.get(p.eventDate);
+      if (!Number.isInteger(k)) continue; // 当前图表没有该历史K线时只保留在存储中
+      const id = p.type + '@' + p.eventDate;
+      const live = currentById.get(id);
+      const confirmK = p.confirmDate ? dateIndex.get(p.confirmDate) : null;
+      restored.push({
+        type: p.type, price: p.price, k,
+        bi: live && Number.isInteger(live.bi) ? live.bi : null,
+        confirmK: Number.isInteger(confirmK) ? confirmK : null,
+        confirmDate: p.confirmDate, frozenHistory: true,
+        sig: 'L' + (scope.endsWith(encodeURIComponent('2')) ? 2 : 1) + ':' + p.type + '@' + k
+      });
+    }
+    return passthrough.concat(restored).sort((a, b) => (+a.k || 0) - (+b.k || 0));
+  }
+  function freezeBSHistory(r, data, opts) {
+    if (!r || !r.tiers || !data || !data.code) return;
+    for (const tier of ['plain', 'up9', 'expand']) {
+      const t = r.tiers[tier];
+      if (!t) continue;
+      t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1));
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2));
+    }
+    const base = r.tiers.plain;
+    if (base) { r.biBS = base.biBS; r.segBS = base.segBS; }
+  }
+
   function applyComputed(data, opts, keep, _chk, r) {
     const isTrain = !!(opts && opts.train);
     const trainRestore = !!(opts && opts.trainRestore);
+    if (!isTrain) {
+      try { freezeBSHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
+    }
     lastResult = r;
     // 4.3 / M3：换数据（换标的/换周期/全量替换）时清空证伪台账，
     // 否则会拿上一只标的的「档位切换」配这一只的价位——台账只对同一份数据有效。
