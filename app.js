@@ -27840,11 +27840,12 @@ const ms = merged[sa.i], me = merged[eb.i];
       biTailOn = !!(withTail && withTail.length > ITEMS.length);
       if (biTailOn) ITEMS = withTail;
     }
-    if (!R || !st || !bars || !bars.length || !ITEMS || !ITEMS.length) return null;
-    const n = bars.length, lastK = n - 1, px = bars[lastK].c;
     // 线段级推演也必须纳入「进行中的线段」候选：它尚未被特征序列分型确认，
     // 只能用于提示离开/回抽正在形成，不能单独确认三买或三卖。
-    const segTailOn = L === 'seg' && !!(R.pendingSeg && R.pendingSeg.start != null);
+    const segTailOn = L === 'seg' && !!(R && R.pendingSeg && R.pendingSeg.start != null);
+    if (!R || !st || !bars || !bars.length || !ITEMS
+      || (!ITEMS.length && !segTailOn)) return null;
+    const n = bars.length, lastK = n - 1, px = bars[lastK].c;
     const segs = (segTailOn
       ? ITEMS.concat([{ start: R.pendingSeg.start, end: R.pendingSeg.ext, dir: R.pendingSeg.dir, pending: true }])
       : ITEMS);
