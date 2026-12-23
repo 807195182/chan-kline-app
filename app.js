@@ -26291,31 +26291,33 @@ const ms = merged[sa.i], me = merged[eb.i];
           }
         } else {
           // segments[k].start/end 与 segPending.start/ext 都是「笔」的下标（见 buildSegZs 的用法），
-          // 笔对象本身就带 hi/lo，所以直接扫 bis，别再往 merged 上换——换错一次就是 22.57 那种离谱参考位。
-          const span = (i0, i1) => {
+          // 必须统一从 segBis 取值：它与线段划分使用同一套 withPendingTail 后的笔序列；
+          // 若读 bis，末端笔被更新或补出进行中笔时，线段参考极值会落后于图上的虚线。
+          const span = (arr, i0, i1) => {
             let hi = -Infinity, lo = Infinity;
-            const from = Math.max(0, Math.min(i0, bis.length - 1));
-            const to = Math.max(from, Math.min(i1, bis.length - 1));
+            const from = Math.max(0, Math.min(i0, arr.length - 1));
+            const to = Math.max(from, Math.min(i1, arr.length - 1));
             for (let q = from; q <= to; q++) {
-              if (+bis[q].hi > hi) hi = +bis[q].hi;
-              if (+bis[q].lo < lo) lo = +bis[q].lo;
+              if (!arr[q]) continue;
+              if (+arr[q].hi > hi) hi = +arr[q].hi;
+              if (+arr[q].lo < lo) lo = +arr[q].lo;
             }
             return Number.isFinite(hi) && Number.isFinite(lo) ? { hi: hi, lo: lo } : null;
           };
           for (let k = 0; k < segments.length; k++) {
             const sg = segments[k];
-            const sp = span(sg.start, sg.end);
+            const sp = span(segBis, sg.start, sg.end);
             if (!sp) continue;
-            const bs = bis[sg.start], be = bis[sg.end];
+            const bs = segBis[sg.start], be = segBis[sg.end];
             out.push({ no: k + 1, dir: sg.dir, hi: sp.hi, lo: sp.lo,
               sM: bs && bs.s != null ? bs.s : null, eM: be && be.e != null ? be.e : null });
           }
           // 进行中的线段：从它的第一笔扫到最后一笔（不是扫到 segPending.ext 就停，
           // 因为 ext 只是「段内极值笔」，走势还在走）
           if (segPending && segPending.start != null) {
-            const sp = span(segPending.start, bis.length - 1);
+            const sp = span(segBis, segPending.start, segBis.length - 1);
             if (sp) {
-              const bs = bis[Math.max(0, Math.min(segPending.start, bis.length - 1))];
+              const bs = segBis[Math.max(0, Math.min(segPending.start, segBis.length - 1))];
               out.push({ no: segments.length + 1, dir: segPending.dir || "down", hi: sp.hi, lo: sp.lo, pend: true,
                 sM: bs && bs.s != null ? bs.s : null, eM: merged.length - 1 });
             }
