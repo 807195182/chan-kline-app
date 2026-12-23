@@ -1949,22 +1949,43 @@
       for (const p of pairs) {
         if (p.verdict.kind !== '趋势背驰') continue;
         const nx = items[p.c + 1], z = lastZs(p.c);
-        if (!nx || !z) { p.der.rev = ''; continue; }
+        // 第一段反向构件尚未完成时，不作 29 课分类，也不判断未兑现。
+        if (!nx || nx.pending || !z) { p.der.rev = ''; continue; }
         const down = p.dir === 'down';
-        const ext = down ? nx.hi : nx.lo;                 // 回抽段的极值
+        const ext = down ? nx.hi : nx.lo;                 // 第一段反向回抽的极值
         const dd = z.DD != null ? z.DD : z.ZD, gg = z.GG != null ? z.GG : z.ZG;
-        // 分档只看两件事（29 课原文：「关键就是看反弹中第 1 个前趋势最后一个中枢级别的次级别走势，
-        // 是否重新回抽最后一个中枢里，如果不能，那第一种情况的可能就很大了」）：
-        //   ① 回抽有没有**进入中枢区间 [ZD, ZG]** —— 原文用「重新触及最后一个中枢」分「转折」与「级别扩展」，
-        //      所以下沿是 ZD / ZG（中枢边界），不是 ZG / ZD（那是把半个中枢也算成没回去，会漏判转弯）；
-        //   ② 转折之后是盘整还是反趋势 —— 原文按后续走势级别区分，图上没有未来数据，用「越过整个
-        //      波动区间 DD~GG」作代理：翻过中枢成立以来所有的波动，就按反趋势记。
-        // 连波动界 DD/GG 都没碰到，是原文排除的情况（那说明在下面又形成了新中枢），
-        // 实测里它对应「背驰没兑现」：标 dead 仅记录后续确认状态，不删除已生成的一类点；
-        // 一类点是否成立仍由 a/c 力度比较与两个中枢决定。
-        if (down) p.der.rev = ext > gg ? '反趋势' : (ext >= z.ZD ? '更大级别盘整' : (ext >= dd ? '级别扩展' : '未兑现'));
-        else p.der.rev = ext < dd ? '反趋势' : (ext <= z.ZG ? '更大级别盘整' : (ext <= gg ? '级别扩展' : '未兑现'));
-        if (p.der.rev === '未兑现') p.der.dead = true;
+        // 分档只看第一段反向回抽是否触及最后一个中枢的区间与波动界：
+        //   ① 进入中枢区间 [ZD, ZG] → 更大级别盘整；
+        //   ② 只触及 DD/GG 而未进入区间 → 级别扩展；
+        //   ③ 越过整个波动区间 DD~GG → 反趋势。
+        // 第一段反向回抽连 DD/GG 都未触及，不能立即认定未兑现：
+        // 还必须等后续已完成的原方向构件重新创出背驰构件的极值，才确认 dead。
+        if (down) {
+          if (ext > gg) p.der.rev = '反趋势';
+          else if (ext >= z.ZD) p.der.rev = '更大级别盘整';
+          else if (ext >= dd) p.der.rev = '级别扩展';
+        } else {
+          if (ext < dd) p.der.rev = '反趋势';
+          else if (ext <= z.ZG) p.der.rev = '更大级别盘整';
+          else if (ext <= gg) p.der.rev = '级别扩展';
+        }
+        if (p.der.rev) continue;
+
+        // 反向回抽未触及波动界：继续等待原方向的已完成构件。
+        // 只有它重新突破背驰构件自身的极值，才把背驰确认标记为「未兑现」。
+        const origin = items[p.c];
+        for (let j = p.c + 2; j < items.length; j++) {
+          const next = items[j];
+          // pending 构件尚未完成；后续数据不能越过它提前作确认。
+          if (!next || next.pending) break;
+          if (next.dir !== p.dir) continue;
+          const madeNewExtreme = down ? next.lo < origin.lo : next.hi > origin.hi;
+          if (madeNewExtreme) {
+            p.der.rev = '未兑现';
+            p.der.dead = true;
+            break;
+          }
+        }
       }
     };
     reversalOf(biBeiArr, biIt, biZsRaw0);
