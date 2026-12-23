@@ -1694,16 +1694,28 @@
         // a、c 不必同向；这里不再另加“相邻同向笔创新低且力度缩小”的事后门槛。
         if (!it.pending && posOk1('B1', it, i) && beis && beis.trend.has(i)
             && !(beis.tentative && beis.tentative.has(i))) {
-          out.push({ type: 'B1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it) });
+          const confirm = items[i + 1];
+          out.push({ type: 'B1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it),
+            // 趋势背驰一类点在第一根已完成的反向构件确认后成立。
+            confirmK: confirm && Number.isInteger(confirm.eRaw) ? confirm.eRaw : null,
+            confirmDate: confirm && Number.isInteger(confirm.eRaw) && B[confirm.eRaw] && B[confirm.eRaw].d != null ? String(B[confirm.eRaw].d) : '' });
         } else if (!it.pending && posOk1('B1', it, i) && beis && beis.pan.has(i)) {
-          out.push({ type: 'BP', tag: '盘买1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it) });
+          out.push({ type: 'BP', tag: '盘买1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it),
+            // 盘整背驰点本身的构件完成时即为信号确认时点。
+            confirmK: Number.isInteger(it.eRaw) ? it.eRaw : null,
+            confirmDate: Number.isInteger(it.eRaw) && B[it.eRaw] && B[it.eRaw].d != null ? String(B[it.eRaw].d) : '' });
         }
       } else {
         if (!it.pending && posOk1('S1', it, i) && beis && beis.trend.has(i)
             && !(beis.tentative && beis.tentative.has(i))) {
-          out.push({ type: 'S1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it) });
+          const confirm = items[i + 1];
+          out.push({ type: 'S1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it),
+            confirmK: confirm && Number.isInteger(confirm.eRaw) ? confirm.eRaw : null,
+            confirmDate: confirm && Number.isInteger(confirm.eRaw) && B[confirm.eRaw] && B[confirm.eRaw].d != null ? String(B[confirm.eRaw].d) : '' });
         } else if (!it.pending && posOk1('S1', it, i) && beis && beis.pan.has(i)) {
-          out.push({ type: 'SP', tag: '盘卖1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it) });
+          out.push({ type: 'SP', tag: '盘卖1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it),
+            confirmK: Number.isInteger(it.eRaw) ? it.eRaw : null,
+            confirmDate: Number.isInteger(it.eRaw) && B[it.eRaw] && B[it.eRaw].d != null ? String(B[it.eRaw].d) : '' });
         }
       }
     }
