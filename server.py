@@ -712,6 +712,7 @@ def _notify_scan_once_unlocked(now=None, tag=''):
         return summary
     jobs = [(s, pc) for s in stocks for pc in periods]
     items, errs = [], []
+    scan_failed = 0
     try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(12, len(jobs))) as ex:
@@ -724,6 +725,7 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                 if it:
                     items.append(it)
                 else:
+                    scan_failed += 1
                     errs.append('%s/%s:%s' % (s.get('code'), NOTIFY_PERIOD_MAP.get(pc, pc), why))
     except Exception as e:
         errs.append(str(e))
@@ -736,6 +738,7 @@ def _notify_scan_once_unlocked(now=None, tag=''):
             errs.append('%s/%s:%s' % (it['code'], it['pname'], why))
     items = fresh
     summary['dataLagSkip'] = len(errs)
+    summary['failed'] = scan_failed
     summary['pairs'] = len(items)
     if not items:
         summary.update(ok=False, error='取不到K线：' + '; '.join(errs[:3]))
@@ -768,6 +771,8 @@ def _notify_scan_once_unlocked(now=None, tag=''):
             period = str(res.get('period') or '')
             pn = NOTIFY_PERIOD_MAP.get(period, period)
             if res.get('error'):
+                scan_failed += 1
+                summary['failed'] = scan_failed
                 errs.append('%s/%s:%s' % (stock, pn, res.get('error')))
                 continue
             if stock not in cur_enabled or period not in cur_periods:
