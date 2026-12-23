@@ -1513,10 +1513,10 @@
       // pw：结构极值 + 合并K线区间 + MACD 柱面积（原文 24 课的力度口径）
       const pw = b.pw || null;
       if (b.dir === 'up') {
-        return { dir: 'up', hi: b.hi, lo: b.lo, hiK: eK, loK: sK, sK, eK, pw, level: b.level || 1,
+        return { dir: 'up', hi: b.hi, lo: b.lo, hiK: eK, loK: sK, sK, eK, sRaw: sM.s, eRaw: eM.e, pw, level: b.level || 1,
                  hiRaw: rawOf(eM, false, b.hi), loRaw: rawOf(sM, true, b.lo) };
       }
-      return { dir: 'down', hi: b.hi, lo: b.lo, hiK: sK, loK: eK, sK, eK, pw, level: b.level || 1,
+      return { dir: 'down', hi: b.hi, lo: b.lo, hiK: sK, loK: eK, sK, eK, sRaw: sM.s, eRaw: eM.e, pw, level: b.level || 1,
                hiRaw: rawOf(sM, false, b.hi), loRaw: rawOf(eM, true, b.lo) };
     });
   }
@@ -1566,10 +1566,12 @@
       const lv = seg.level || 2;
       if (seg.dir === 'up') {
         // 向上线段：起点=底分型（低点），终点=顶分型（高点）
-        return { dir: 'up', lo: b0.lo, hi: b1.hi, loK: sK, hiK: eK, sK, eK, pw, level: lv, ...X };
+        return { dir: 'up', lo: b0.lo, hi: b1.hi, loK: sK, hiK: eK, sK, eK,
+                 sRaw: m[b0.s].s, eRaw: m[b1.e].e, pw, level: lv, ...X };
       }
       // 向下线段：起点=顶分型（高点），终点=底分型（低点）
-      return { dir: 'down', hi: b0.hi, lo: b1.lo, hiK: sK, loK: eK, sK, eK, pw, level: lv, ...X };
+      return { dir: 'down', hi: b0.hi, lo: b1.lo, hiK: sK, loK: eK, sK, eK,
+               sRaw: m[b0.s].s, eRaw: m[b1.e].e, pw, level: lv, ...X };
     });
   }
 
@@ -1758,7 +1760,10 @@
         if (!c || c.pending) continue;
         // 标注点落在回抽段内实际极值所在的原始 K 线上。
         out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
-          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
+          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand,
+          // 信号发生点 k 与确认点 confirmK 分开：确认点是第一根未回到中枢的反向构件结束处。
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       }
     }
 
