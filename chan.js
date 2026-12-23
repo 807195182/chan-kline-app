@@ -1824,7 +1824,7 @@
     // 3.6 / M7 信号唯一键：同一根 K 线可能同时有笔级别与段级别的点（两者共用 bars 索引），
     // 也可能被多次重算——键里必须带级别，否则「笔买1」与「段买1」会在同一个 Map / 表里互吞。
     // 键 = 级别:类型@barIndex，既做幂等去重，也让上游（渲染命中框、侧栏、日志）能按同一键定位。
-    const outArr = [...dedup.values()].sort((a, b) => a.k - b.k);
+    const outArr = [...merged.values()].sort((a, b) => a.k - b.k);
     const sigLv = (items[0] && items[0].level) || 1;
     const seenSig = new Set();
     const finalArr = [];
