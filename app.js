@@ -3618,7 +3618,8 @@ function sanitizeBars(arr) {
         recent: (p.k != null && lastK != null) ? (lastK - p.k <= 2) : !!recent,
         date: d(p.k), sd: sd(p.k),
         // 这个点在图上标在第几笔 / 第几段上（buildBS 的 p.bi 就是该级别的下标）
-        no: Number.isFinite(+p.bi) ? (+p.bi + 1) : null,
+        no: p.bi != null && Number.isFinite(+p.bi) ? (+p.bi + 1) : null,
+        confirmDate: p.confirmDate || (p.confirmK != null ? d(p.confirmK) : ''),
         });
       const bsVisible = p => showBsAll
         && (isBi ? showBiBS : showSegBS)
