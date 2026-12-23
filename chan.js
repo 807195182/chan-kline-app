@@ -1726,57 +1726,26 @@
       }
     }
 
-    // 三类买卖点：中枢结束后，第一次「真正离开」的走势 + 它的第一根反向回抽。
-    //   原实现只盯 j0 这一笔：若中枢末端是回抽段、j0 还在中枢里磨，或第一笔离开又回到中枢，
-    //   后面的三买三卖就整段漏掉（45 段的伦敦金只标出 5 个三买）。这里改成向后找第一次成功离开。
-    //   每个中枢最多给一个三买/三卖：原文「必须是第一次」。
-    const itemLv = items[0] && items[0].level;
+    // 三类买卖点：只使用 scanZs 在该中枢结束时记录的确认信息。
+    //   scanZs 在确认「离开段 + 第一根未回到中枢的反向回抽段」时，
+    //   已写入 endBy(B3/S3) 与 stopIdx（回抽段在 items 中的索引）。
+    //   这里不再用未来的下一个中枢 idxStart 反推旧中枢的搜索上限，也不向后扫描候选；
+    //   否则未来中枢一旦以更早的 idxStart 被识别，就可能缩短旧中枢的搜索窗口，
+    //   回头改变此前已经完成的三类点判断。
+    //   plain/up9/expand 各自传入本档 scanZs 的中枢对象，因此仍按当前档的 ZG/ZD 与结束口径判断。
     for (const z of zs) {
       if (itemLv != null && z.level != null && z.level !== itemLv) continue;
-      // z.idxEnd 是该中枢末元素在 items（笔或线段）中的索引；不能拿 endBi（K线/分型索引）来切数组
-      const j0 = (z.idxEnd != null ? z.idxEnd : z.endBi) + 1;
-      if (j0 >= n) continue;
-      // 三类点只在中枢结束到「下一个中枢形成」之间有效。再往后价格早已进入新中枢，
-      // 旧中枢的 ZG/ZD 已经失效；不设这条上限，会把多年后的暴跌低点拿去和旧中枢的 ZG 比，
-      // 判成「回抽不破 ZG」的三买（创业板 2015 年 4037 的一卖就是这样被误判的三买反噬掉的）。
-      const nz = zs.find(q => q.idxStart > z.idxEnd);
-      const limit = nz ? nz.idxStart : n;
-      let cand = -1, kind = null;
-      // 情形 A：j0 本身就是回抽笔——中枢末段已离开到区间之外，j0 整笔不回中枢。
-      //   这里必须允许 j0 == limit：新中枢正好从这根回抽段起算时，这根段既是旧中枢的
-      //   三买回抽、又是新中枢的第一段（原文「上涨中的中枢从回落的高点算起」），
-      //   若按 j0 < limit 把它排除，恰恰会把「三买段=新中枢首段」的那一批点全删掉
-      //   （实测茅台日线 39 个三类点里 29 个正是这种，改前只剩 10 个）。
-      //   注意几何比较一律用 extLo/extHi（段内实际极值），不能用 c.lo/c.hi（端点）：
-      //   ZG/ZD 本身是 buildSegZs 用段内极值算的，用端点去比等于两个坐标系混用，
-      //   端点 1228、段内最低 1151 的「古怪线段」就会判出「没跌破 ZG」的假三买。
-      if (j0 <= limit) {
-        if (items[j0].dir === 'down' && extLo(items[j0]) > z.ZG) { cand = j0; kind = 'B3'; }
-        else if (items[j0].dir === 'up' && extHi(items[j0]) < z.ZD) { cand = j0; kind = 'S3'; }
-      }
-      // 情形 B：从 j0 起找第一次离开段，再看紧随其后的反向笔是否回到中枢。
-      //   上限同样取 <= limit：中枢末段退到 Z 段后，回抽段往往正好是下一个中枢的第一段
-      //   （idxStart===limit），若按 k+1 < limit 截断，正好把「离开段+回抽段」这一对切掉。
-      for (let k = j0; cand < 0 && k + 1 <= limit && k + 1 < n; k++) {
-        const a = items[k], b = items[k + 1];
-        if (a.dir === 'up' && extHi(a) > z.ZG) {
-          if (b.dir === 'down' && extLo(b) > z.ZG) { cand = k + 1; kind = 'B3'; }
-          else if (b.dir === 'down') k += 1;   // 回抽回到中枢：这轮离开失败，从回抽之后继续找
-        } else if (a.dir === 'down' && extLo(a) < z.ZD) {
-          if (b.dir === 'up' && extHi(b) < z.ZD) { cand = k + 1; kind = 'S3'; }
-          else if (b.dir === 'up') k += 1;
-        }
-      }
-      if (cand >= 0) {
-        const c = items[cand];
-        // 三买/三卖的回抽必须是**已完成**的构件：45 课要求「次级别回抽结束」。
-        // 末段由 withPendingTail 补尾笔撑出来时它是未完成段，此时打三买等于在下跌半途喊回抽结束
-        // （一类点早已有 !it.pending，三买路径原来漏了这一条，审查条目 M3-1）。
-        if (c.pending) continue;
-        // 标注点同样落在段内极值那根 K 线上，否则标签会画在一根明显不是最低点的分型上
-        out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
-          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
-      }
+      const kind = z.endBy === 'B3' ? 'B3' : (z.endBy === 'S3' ? 'S3' : null);
+      if (!kind || !Number.isInteger(z.stopIdx)) continue;
+      const cand = z.stopIdx;
+      if (cand < 0 || cand >= n) continue;
+      const c = items[cand];
+      // scanZs 的结束标记可能先由尾部候选结构产生；回抽构件未完成时不生成信号。
+      // 后续只有该构件完成后，才在同一确认位置生成三买/三卖。
+      if (!c || c.pending) continue;
+      // 标注点落在回抽段内实际极值所在的原始 K 线上。
+      out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
+        k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
     }
 
     // 历史信号按确认时点固定：后续出现的 S3 不得回头删除此前已经确认的 B2。
