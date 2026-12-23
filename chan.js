@@ -1797,6 +1797,8 @@
         if (!merged.has(key)) merged.set(key, p);
         continue;
       }
+      // 一类点与二/三类点若落在同一方向同一 K 线上，维持原有优先级：一类点先保留。
+      if (merged.has(p.k + '@' + p.type[0])) continue;
       const confirmKey = p.confirmDate ? 'D' + String(p.confirmDate)
         : (Number.isInteger(p.confirmK) ? 'K' + p.confirmK : '');
       const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
