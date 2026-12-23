@@ -2769,12 +2769,13 @@ function sanitizeBars(arr) {
   }
   function freezeBSHistoryArray(arr, bars, scope, level) {
     const source = Array.isArray(arr) ? arr : [];
-    let saved;
+    let saved, dirty = false;
     let storageKey = BS_HISTORY_PREFIX + scope;
     try {
       const raw = localStorage.getItem(storageKey);
       const parsed = raw ? JSON.parse(raw) : null;
       saved = parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.records)) dirty = true;
     } catch (e) { return source; }
 
     const records = new Map();
@@ -2797,16 +2798,20 @@ function sanitizeBars(arr) {
       const id = p.type + '@' + eventDate;
       currentById.set(id, p);
       // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
-      if (!records.has(id)) records.set(id, {
-        type: p.type, price: +p.price, eventDate, confirmDate: String(confirmDate)
-      });
+      if (!records.has(id)) {
+        records.set(id, { type: p.type, price: +p.price, eventDate, confirmDate: String(confirmDate) });
+        dirty = true;
+      }
     }
     const all = [...records.values()].sort((a, b) =>
       String(a.confirmDate).localeCompare(String(b.confirmDate)));
     // 限制单一档位/级别的存储体积，保留最近确认的 3000 条。
     const kept = all.slice(-3000);
-    try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, records: kept })); }
-    catch (e) { return source; }
+    if (kept.length !== all.length || records.size !== saved.length) dirty = true;
+    if (dirty) {
+      try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, records: kept })); }
+      catch (e) { return source; }
+    }
 
     const dateIndex = new Map();
     (bars || []).forEach((b, i) => {
