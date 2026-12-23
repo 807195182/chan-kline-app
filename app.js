@@ -27974,13 +27974,17 @@ const ms = merged[sa.i], me = merged[eb.i];
         else if (pos === '上方') { brk.dir = 'up'; brk.pending = true; }
       }
       // 已确认三买/三卖以核心 buildBS 结果为准，避免推演自行重判与图上标签不一致。
-      // 仅采用当前档、当前中枢之后且下一个中枢之前的信号；未确认结构仍由上面的 pending 逻辑显示。
+      // 信号必须对应当前中枢自身在 scanZs 中记录的 stopIdx/endBy；
+      // 不再用「下一个中枢的 idxStart」筛选，否则未来中枢可能回头排除旧中枢已确认的信号。
+      // B23/S23 是同 K 线二、三类点的展示合并，仍视为对应的 B3/S3 确认。
       const tierBS = L === 'bi'
         ? ((fcTier && fcTier.biBS) || R.biBS || [])
         : ((fcTier && fcTier.segBS) || R.segBS || []);
-      const nextZ = pool.find(q => q.idxStart > zs.idxEnd);
-      const signal = tierBS.filter(p => p && (p.type === 'B3' || p.type === 'B23' || p.type === 'S3' || p.type === 'S23')
-        && p.bi > zs.idxEnd && (!nextZ || p.bi < nextZ.idxStart)).slice(-1)[0];
+      const expectedTypes = zs.endBy === 'B3' ? ['B3', 'B23']
+        : zs.endBy === 'S3' ? ['S3', 'S23'] : [];
+      const signal = Number.isInteger(zs.stopIdx) && expectedTypes.length
+        ? tierBS.find(p => p && expectedTypes.includes(p.type) && p.bi === zs.stopIdx)
+        : null;
       if (signal) {
         const isBuy = signal.type === 'B3' || signal.type === 'B23';
         const at = signal.bi;
