@@ -54,6 +54,13 @@
     last: function (a) { return (Array.isArray(a) && a.length) ? a[a.length - 1] : null; },
     lastType: function (a, re) { var p = U.last(a); return !!(p && re.test(String(p.type || ''))); },
     hasType: function (a, re) { return (a || []).some(function (p) { return p && re.test(String(p.type || '')); }); },
+    hasRecentType: function (a, re, ctx, lookback) {
+      var maxAgo = lookback == null ? 5 : lookback;
+      return (a || []).some(function (p) {
+        return p && re.test(String(p.type || '')) && Number.isFinite(+p.k)
+          && ctx.nK >= +p.k && ctx.nK - +p.k <= maxAgo;
+      });
+    },
     // 中枢 → 上下沿/扩展区间（DD/GG 缺省时退回 ZD/ZG）
     range: function (z) {
       if (!z) return null;
@@ -117,20 +124,21 @@
     },
     2: function (ctx) {
       var s = ctx.summary;
-      if (U.lastType(s.segBS, /^(B3|B23)$/)) return { hit: true, why: '段级三买（含二三类重合）刚出现', score: 20 };
-      return { hit: false, why: '段级三买未出现' };
+      if (U.hasRecentType(s.segBS, /^(B3|B23)$/, ctx, 5)) return { hit: true, why: '近 5 根 K 线内出现段级三买（含二三类重合）', score: 20 };
+      return { hit: false, why: '近 5 根 K 线内段级三买未出现' };
     },
     3: function (ctx) {
       var s = ctx.summary, t = U.last(s.segTrends);
       var up = !!(t && t.dir === 'up');
-      if (U.lastType(s.biBS, /^B/) && up) return { hit: true, why: '笔级买点 + 段级向上', score: 6 };
-      return { hit: false, why: U.lastType(s.biBS, /^B/) ? '有笔级买点但段级不向上' : '笔级买点未出现' };
+      var recentBuy = U.hasRecentType(s.biBS, /^B/, ctx, 5);
+      if (recentBuy && up) return { hit: true, why: '近 5 根 K 线内笔级买点 + 段级向上', score: 6 };
+      return { hit: false, why: recentBuy ? '有近期笔级买点但段级不向上' : '近 5 根 K 线内笔级买点未出现' };
     },
     4: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs);
       if (!z || ctx.px >= z.zd) return { hit: false, why: '不在段中枢下方' };
-      return U.lastType(s.biBS, /^B/) ? { hit: true, why: '中枢下方 + 笔级买点', score: 7 }
-        : { hit: false, why: '下方但笔级买点未出现' };
+      return U.hasRecentType(s.biBS, /^B/, ctx, 5) ? { hit: true, why: '中枢下方 + 近 5 根 K 线内笔级买点', score: 7 }
+        : { hit: false, why: '中枢下方但近 5 根 K 线内没有笔级买点' };
     },
     5: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs), t = U.last(s.segTrends);
@@ -146,12 +154,14 @@
       return { hit: false, why: '价格不在中枢内部' };
     },
     7: function (ctx) {
-      var s = ctx.summary, has1 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B1|BP)$/);
-      var has2 = U.hasType((s.biBS || []).concat(s.segBS || []), /^B2$/);
-      var has3 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B3|B23)$/);
+      var s = ctx.summary, all = (s.biBS || []).concat(s.segBS || []);
+      // 完备性只统计最近 100 根 K 线内的点，避免历史点永久凑齐条件。
+      var has1 = U.hasRecentType(all, /^(B1|BP)$/, ctx, 100);
+      var has2 = U.hasRecentType(all, /^B2$/, ctx, 100);
+      var has3 = U.hasRecentType(all, /^(B3|B23)$/, ctx, 100);
       var n = (has1 ? 1 : 0) + (has2 ? 1 : 0) + (has3 ? 1 : 0);
-      if (n >= 2 && has3) return { hit: true, why: '三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
-      return { hit: false, why: '三类点只出了 ' + n + ' 种' };
+      if (n >= 2 && has3) return { hit: true, why: '最近 100 根 K 线内三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
+      return { hit: false, why: '最近 100 根 K 线内三类点只出了 ' + n + ' 种' };
     },
     8: function (ctx) {
       var s = ctx.summary, t = U.last(s.segTrends), b = U.last(s.bis);
