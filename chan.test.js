@@ -1,0 +1,1129 @@
+/**
+ * chan.test.js — 缠论核心 chan.js 重构安全网（Jest 格式）
+ *
+ * 覆盖 Codex 静态审查点名的 5 个场景：
+ *   ① 普通一笔尾部：尾部未闭合的笔不得被误判成线段
+ *   ② 一笔成段（ALLOW_ONE_STROKE_SEG 开关）
+ *   ③ 无缺口破坏（第一种情况）
+ *   ④ 有缺口破坏（第二种情况）：端点不得被后处理强行改写
+ *   ⑤ 末端未确认状态：pendingSeg 边界 / 数组越界 / prov 口径
+ *
+ * 运行方式（任选其一）：
+ *   npx jest chan.test.js                  # 有 Jest 时
+ *   node tools/run_jest_lite.js chan.test.js   # 无依赖，仓库自带的最小 runner
+ *
+ * 说明：chan.js 是浏览器脚本（挂到 window.ChanCore），这里用 vm 加载，
+ *       同时支持把 ALLOW_ONE_STROKE_SEG 改成 true 再加载一份，用于场景②。
+ */
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const CHAN_PATH = path.join(__dirname, 'chan.js');
+const CHAN_SRC = fs.readFileSync(CHAN_PATH, 'utf8');
+
+function loadChan(allowOneStrokeSeg) {
+  const FLAG_RE = /const ALLOW_ONE_STROKE_SEG = (?:true|false);/;
+  if (!FLAG_RE.test(CHAN_SRC)) {
+    // 开关行被改动/删除时必须让测试显式失败，而不是静默沿用默认值
+    throw new Error('chan.js 找不到 ALLOW_ONE_STROKE_SEG 开关行，场景②失效');
+  }
+  const patched = CHAN_SRC.replace(
+    FLAG_RE,
+    'const ALLOW_ONE_STROKE_SEG = ' + (allowOneStrokeSeg ? 'true' : 'false') + ';'
+  );
+  const ctx = { window: {}, console };
+  vm.createContext(ctx);
+  vm.runInContext(patched, ctx, { filename: CHAN_PATH });
+  if (!ctx.window.ChanCore) throw new Error('chan.js 未导出 window.ChanCore');
+  return ctx.window.ChanCore;
+}
+
+const CC = loadChan(false);    // 默认口径
+const CC_ON = loadChan(true);  // 一笔成段口径
+
+/* ------------------------------------------------------------------ *
+ * 夹具工具：把「拐点价格序列」按每腿 m 根 K 线展开（对称影线）
+ * 这样每一笔正好对应一个拐点，笔/段结构完全可控。
+ * ------------------------------------------------------------------ */
+function zigzag(pivots, m = 4, wick = 0.15) {
+  const bars = [];
+  let n = 0;
+  const stamp = i => {
+    const mins = i * 15;
+    const day = 5 + Math.floor(mins / (24 * 60));
+    const hh = String(Math.floor((mins % (24 * 60)) / 60)).padStart(2, '0');
+    const mm = String(mins % 60).padStart(2, '0');
+    return '2026-01-' + String(day).padStart(2, '0') + ' ' + hh + ':' + mm;
+  };
+  for (let k = 0; k + 1 < pivots.length; k++) {
+    const a = pivots[k], b = pivots[k + 1];
+    const step = (b - a) / m;
+    const w = Math.abs(step) * wick;
+    for (let j = 1; j <= m; j++) {
+      const v = a + step * j, prev = a + step * (j - 1);
+      bars.push({
+        d: stamp(n++),
+        o: prev, c: v,
+        h: Math.max(prev, v) + w, l: Math.min(prev, v) - w,
+        v: 1000 + j,
+      });
+    }
+  }
+  return bars;
+}
+
+// 笔序列夹具（来自真实数据的「有缺口」片段）：
+// [方向, 低点, 高点]，按顺序首尾相接
+function bisOf(rows) {
+  return rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
+}
+
+// 复刻 buildSegments 的原始扫描（不经后处理），用于对比「补缝/规范化」是否改写了已有段
+function rawScan(cc, bis) {
+  const raw = [];
+  let i = 0;
+  while (i + 2 < bis.length) {
+    const info = {};
+    const end = cc.findSegEnd(bis, i, 0, info);
+    if (end === -2 || end === i) { i += 1; continue; }
+    if (end < 0 || end <= i) { i += 1; continue; }
+    raw.push({ start: i, end, dir: bis[i].dir, prov: !!info.fb, case: info.case || 'fb', level: 2 });
+    i = end + 1;
+  }
+  return raw;
+}
+
+/* ============================ 夹具数据 ============================ */
+
+// 普通向上三笔 + 反向三笔：已确认段 1 条（bi1-5），尾部 3 笔未确认
+const PIVOT_TAIL = [10, 10.8, 10.3, 11.2, 10.6, 11.6, 10.9, 11.1, 10.2, 10.5];
+
+// 先走出三笔线段，再一根吞掉整段的大阴笔（一笔成段候选）
+const PIVOT_ONE_STROKE = [10, 11.0, 10.6, 11.2, 9.0, 9.6, 9.3, 9.8, 9.4];
+
+// 有缺口破坏（第一种情况缺口的「未回补」样本，上证 000001 15F seg#13 笔序列切片）
+const GAP_BIS = bisOf([
+  ['down', 4103.16, 4141.65], ['up', 4103.16, 4134.08], ['down', 4048.09, 4134.08],
+  ['up', 4048.09, 4108.4], ['down', 4023.03, 4108.4], ['up', 4023.03, 4065.37],
+  ['down', 3794.68, 4065.37], ['up', 3794.68, 3932.55], ['down', 3852.09, 3932.55],
+  ['up', 3852.09, 3924.11], ['down', 3872.78, 3924.11], ['up', 3872.78, 3948.81],
+  ['down', 3904.37, 3948.81], ['up', 3904.37, 3927.71], ['down', 3891.86, 3927.71],
+  ['up', 3891.86, 3952.37], ['down', 3871.3, 3952.37], ['up', 3871.3, 3902.61],
+  ['down', 3876.98, 3902.61],
+]);
+
+// 有缺口破坏（缺口已被回补，601808 15F seg#5 笔序列切片）
+const GAP2_BIS = bisOf([
+  ['up', 13.68, 14.13], ['down', 13.93, 14.13], ['up', 13.93, 15.9],
+  ['down', 15.07, 15.9], ['up', 15.07, 15.42], ['down', 14.8, 15.42],
+  ['up', 14.8, 15.06], ['down', 14.03, 15.06], ['up', 14.03, 14.45],
+  ['down', 14.2, 14.45], ['up', 14.2, 14.26], ['down', 12.41, 14.26],
+  ['up', 12.41, 13.25], ['down', 12.85, 13.25], ['up', 12.85, 13.49],
+]);
+
+const KNOWN_CASES = ['nogap', 'nogap1', 'gap', 'gap2', 'fb', 'alone'];
+
+/* ============================== ① 普通一笔尾部 ============================== */
+describe('① 普通一笔尾部：未闭合的尾笔不得变成线段', () => {
+  const bars = zigzag(PIVOT_TAIL);
+  const r = CC.computeSummary(bars, 1);
+  const bis = r.segBis || r.bis;
+
+  test('夹具自检：笔与拐点一一对应（9 个拐点 → 8 笔）', () => {
+    expect(bis.length).toBe(8);
+  });
+
+  test('已确认线段只有一条，且覆盖 bi1-5（case=nogap）', () => {
+    expect(r.segments.length).toBe(1);
+    expect(r.segments[0].start).toBe(0);
+    expect(r.segments[0].end).toBe(4);
+    expect(r.segments[0].dir).toBe('up');
+    expect(r.segments[0].case).toBe('nogap');
+    expect(r.segments[0].prov).toBe(false);
+  });
+
+  test('尾部的 3 笔只出现在 pendingSeg，不进入 segments', () => {
+    expect(r.pendingSeg).toEqual({ start: 5, ext: 7, dir: 'down', level: 2 });
+    expect(r.segments[0].end).toBeLessThan(bis.length - 1);
+  });
+
+  test('任意截断长度下都不出现「单笔段」', () => {
+    for (let n = 12; n <= bars.length; n++) {
+      const rr = CC.computeSummary(bars.slice(0, n), 1);
+      rr.segments.forEach(s => {
+        expect(s.end - s.start + 1).toBeGreaterThanOrEqual(3);
+      });
+    }
+  });
+});
+
+describe('走势（线段中枢层级）', () => {
+  const P = (sp, ep) => ({ dir: ep >= sp ? 'up' : 'down', sp, ep,
+    hi: Math.max(sp, ep), lo: Math.min(sp, ep), hiK: 0, loK: 0 });
+  const Z = (idxStart, idxEnd, ZD, ZG, DD, GG) => ({ idxStart, idxEnd, ZD, ZG, DD, GG });
+  const parts = (n, step = 0.2) => {
+    const out = [];
+    let p = 10;
+    for (let i = 0; i < n; i++) {
+      const q = p + (i % 2 ? -step : step);
+      out.push(P(p, q));
+      p = q;
+    }
+    return out;
+  };
+
+  test('单段中枢识别为盘整，未离开时 confirmed=false', () => {
+    const r = CC.buildTrends([Z(1, 3, 9.9, 10.1, 9.8, 10.2)], parts(5));
+    expect(r.length).toBe(1);
+    expect(r[0].kind).toBe('consol');
+    expect(r[0].confirmed).toBe(false);
+    expect(r[0].status).toBe('未离开');
+  });
+
+  test('两个同向且波动区间不重叠段中枢为上涨/下跌趋势', () => {
+    const p = parts(9);
+    const up = CC.buildTrends([Z(1, 3, 9.9, 10.1, 9.8, 10.2), Z(4, 6, 11, 11.2, 10.9, 11.3)], p);
+    expect(up.length).toBe(1);
+    expect(up[0].kind).toBe('trend');
+    expect(up[0].dir).toBe('up');
+    const down = CC.buildTrends([Z(1, 3, 11, 11.2, 10.9, 11.3), Z(4, 6, 9.9, 10.1, 9.8, 10.2)], p);
+    expect(down.length).toBe(1);
+    expect(down[0].kind).toBe('trend');
+    expect(down[0].dir).toBe('down');
+  });
+
+  test('相邻段中枢区间重叠归入扩展/升级，不输出本级趋势或盘整', () => {
+    const p = parts(9);
+    const r = CC.buildTrends([Z(1, 3, 9.9, 10.1, 9.8, 10.4), Z(4, 6, 10, 10.2, 9.8, 10.6)], p);
+    expect(r.length).toBe(0);
+  });
+
+  test('DD/GG 缺省或为空时，退回中枢核心区间判断方向', () => {
+    const p = parts(9);
+    const z1 = Z(1, 3, 9.9, 10.1, null, null), z2 = Z(4, 6, 11, 11.2, null, null);
+    delete z1.DD; delete z1.GG;
+    const r = CC.buildTrends([z1, z2], p);
+    expect(r.length).toBe(1);
+    expect(r[0].kind).toBe('trend');
+    expect(r[0].dir).toBe('up');
+  });
+
+  test('已离开中枢的走势端点取离开段末端', () => {
+    const p = parts(9);
+    const z = Z(1, 3, 9.9, 10.1, 9.8, 10.2);
+    z.endBy = 'S3'; z.stopIdx = 5;
+    const r = CC.buildTrends([z], p);
+    expect(r[0].e).toBe(4);
+    expect(r[0].p1).toBe(p[4].ep);
+  });
+
+  test('最后中枢离开后经背驰与回抽进入中枢确认走势结束', () => {
+    const p = parts(9);
+    const z2 = Z(4, 6, 10, 10.4, 9.8, 10.6);
+    z2.endBy = 'B3';
+    z2.stopIdx = 7;
+    const beis = [{ c: 6, dir: 'up', verdict: { kind: '趋势背驰' } }];
+    const r = CC.buildTrends([Z(1, 3, 8.8, 9.2, 8.6, 9.4), z2], p, 3,
+      { beis, bs: [], items: p });
+    expect(r[0].kind).toBe('trend');
+    expect(r[0].confirmed).toBe(true);
+    expect(r[0].ended).toBe(true);
+  });
+
+  test('最后一个段中枢未离开：只输出一条未确认趋势走势', () => {
+    const p = parts(9);
+    const z2 = Z(4, 6, 11, 11.2, 10.9, 11.3);
+    z2.endBy = 'tail';
+    const r = CC.buildTrends([Z(1, 3, 9.9, 10.1, 9.8, 10.2), z2], p);
+    expect(r.length).toBe(1);
+    expect(r[0].kind).toBe('trend');
+    expect(r[0].dir).toBe('up');
+    expect(r[0].nz).toBe(2);
+    expect(r[0].zsIds).toEqual([1, 4]);
+    expect(r[0].confirmed).toBe(false);
+    expect(r[0].status).toBe('未离开');
+  });
+
+  test('走势端点K使用段内极值的合并K索引，而非最近段末或原始K索引', () => {
+    const p = parts(6);
+    p[0] = Object.assign({}, p[0], { lo: 10, loK: 100, hiK: 101 });
+    p[3] = Object.assign({}, p[3], { hi: 11.2, hiK: 310 });
+    p[4] = Object.assign({}, p[4], { hi: 11.5, hiK: 420 });
+    p[5] = Object.assign({}, p[5], { hi: 12, hiK: 550 });
+    const z2 = Z(3, 4, 10.5, 11, 10.5, 11.5);
+    z2.endBy = 'B3'; z2.stopIdx = 6;
+    const r = CC.buildTrends([Z(1, 2, 9.9, 10.1, 9.8, 10.4), z2], p);
+    expect(r.length).toBe(1);
+    expect(r[0].kind).toBe('trend');
+    expect(r[0].p0).toBe(10);
+    expect(r[0].p0K).toBe(100);
+    expect(r[0].p1).toBe(11.5);
+    expect(r[0].p1K).toBe(420);
+  });
+});
+
+/* ============================== ② 一笔成段开关 ============================== */
+describe('② 一笔成段：默认关闭，开关开启时按预期成段', () => {
+  const bars = zigzag(PIVOT_ONE_STROKE);
+  const rOff = CC.computeSummary(bars, 1);
+  const rOn = CC_ON.computeSummary(bars, 1);
+
+  test('关闭时不存在 case=alone 的段', () => {
+    expect(rOff.segments.filter(s => s.case === 'alone').length).toBe(0);
+    rOff.segments.forEach(s => expect(s.end - s.start + 1).toBeGreaterThanOrEqual(3));
+  });
+
+  // 2026-12-13 特征序列改为整条合并（转折点两端的包含也合并）后，
+  // 单根巨笔会先与相邻反向笔合并成特征序列元素，分型总能按常规路径确认，
+  // findSegEnd 的 alone 分支（end === start）不再可达；开关保留但已是空操作。
+  test('开启后与关闭输出一致，且不再产生单笔段', () => {
+    expect(rOn.segments.length).toBe(rOff.segments.length);
+    expect(JSON.stringify(rOn.segments)).toBe(JSON.stringify(rOff.segments));
+    expect(rOn.segments.filter(s => s.case === 'alone').length).toBe(0);
+  });
+
+  test('开启后其余段仍保持 ≥3 笔，段序仍然连续', () => {
+    rOn.segments.forEach((s, i) => {
+      if (s.case === 'alone') return;
+      expect(s.end - s.start + 1).toBeGreaterThanOrEqual(3);
+      if (i > 0) expect(s.start).toBe(rOn.segments[i - 1].end + 1);
+    });
+  });
+});
+
+/* ============================== ③ 无缺口破坏 ============================== */
+describe('③ 无缺口破坏（第一种情况）', () => {
+  const bars = zigzag(PIVOT_TAIL);
+  const r = CC.computeSummary(bars, 1);
+  const seg = r.segments[0];
+  const bis = r.segBis || r.bis;
+
+  test('特征序列无缺口时按 nogap 结束', () => {
+    expect(seg.case).toBe('nogap');
+  });
+
+  test('段终点是该段内同向极值（笔 5 的高点）', () => {
+    const ext = bis.slice(seg.start, seg.end + 1).reduce((m, b) => Math.max(m, b.hi), -Infinity);
+    expect(seg.hi).toBe(ext);
+    expect(seg.end).toBe(4);
+  });
+
+  test('段起止一顶一底：向上段起点低点 < 终点高点', () => {
+    expect(bis[seg.start].lo).toBeLessThan(bis[seg.end].hi);
+  });
+});
+
+/* ============================== ④ 有缺口破坏 ============================== */
+describe('④ 有缺口破坏（第二种情况）：端点不得被后处理改写', () => {
+  test('缺口未回补样本：识别为 gap，端点 = 笔 7（索引 6）', () => {
+    const info = {};
+    const end = CC.findSegEnd(GAP_BIS, 0, 0, info);
+    expect(end).toBe(6);
+    expect(info.case).toBe('gap');
+    expect(info.fb).not.toBe(true);
+  });
+
+  test('缺口已回补样本：识别为 gap2，端点 = 笔 3（索引 2）', () => {
+    const info = {};
+    const end = CC.findSegEnd(GAP2_BIS, 0, 0, info);
+    expect(end).toBe(2);
+    expect(info.case).toBe('gap2');
+  });
+
+  test('buildSegments 产出的端点与 findSegEnd 完全一致（无后处理移位）', () => {
+    for (const [name, bis] of [['gap', GAP_BIS], ['gap2', GAP2_BIS]]) {
+      const info = {};
+      const end = CC.findSegEnd(bis, 0, 0, info);
+      const segs = CC.buildSegments(bis);
+      expect(segs[0].start).toBe(0);
+      expect(segs[0].end).toBe(end);
+      expect(segs[0].case).toBe(info.case);
+    }
+  });
+
+  test('后处理只放开「历史兜底段」的 prov：case=fb 且 prov=false ⇒ 后面必须已有新段', () => {
+    const segs = CC.buildSegments(GAP2_BIS);
+    const fb = segs.filter(s => s.case === 'fb');
+    expect(fb.length).toBeGreaterThan(0);
+    segs.forEach((s, i) => {
+      // chan.js:1100-1102「虚线只留末段」：中途兜底段的端点已被后续段证明，故放开 prov
+      if (s.case === 'fb' && s.prov === false) expect(i).toBeLessThan(segs.length - 1);
+    });
+  });
+
+  test('补缝逻辑 fillSegGaps 只补缝，不改写既有段的端点与 case', () => {
+    for (const bis of [GAP_BIS, GAP2_BIS]) {
+      const raw = rawScan(CC, bis);
+      const filled = CC.fillSegGaps(bis, raw.map(s => ({ ...s })));
+      expect(filled.map(s => [s.start, s.end, s.case]))
+        .toEqual(raw.map(s => [s.start, s.end, s.case]));
+    }
+  });
+
+  test('段端点索引全部落在笔数组范围内，且 case 取值合法', () => {
+    for (const bis of [GAP_BIS, GAP2_BIS]) {
+      CC.buildSegments(bis).forEach(s => {
+        expect(s.start).toBeGreaterThanOrEqual(0);
+        expect(s.end).toBeLessThan(bis.length);
+        expect(KNOWN_CASES).toContain(s.case);
+      });
+    }
+  });
+});
+
+/* ============================== ④b 临时反向段失效 ============================== */
+describe('④b 临时反向段被后续跌破起点时，应撤销并延长前段', () => {
+  // 601808 15F 2026-12-15 段14→段15 的笔结构：
+  // 向下一笔 0-4（13.93→12.20），随后临时向上段 5-15（12.20→12.58），
+  // 再向下跌破 12.20 至 11.74（笔18），后接 19-31 的向上笔。
+  const REV_BIS = bisOf([
+    ['down', 12.90, 13.93], ['up', 12.90, 13.40], ['down', 12.50, 13.40], ['up', 12.50, 12.95],
+    ['down', 12.20, 12.95], ['up', 12.20, 12.43], ['down', 12.29, 12.43], ['up', 12.29, 12.49],
+    ['down', 12.22, 12.49], ['up', 12.22, 12.48], ['down', 12.22, 12.48], ['up', 12.22, 12.52],
+    ['down', 12.23, 12.52], ['up', 12.23, 12.45], ['down', 12.35, 12.45], ['up', 12.35, 12.58],
+    ['down', 12.25, 12.58], ['up', 12.25, 12.36], ['down', 11.74, 12.36], ['up', 11.74, 12.01],
+    ['down', 11.76, 12.01], ['up', 11.76, 12.21], ['down', 11.95, 12.21], ['up', 11.95, 12.32],
+    ['down', 11.97, 12.32], ['up', 11.97, 12.44], ['down', 11.93, 12.44], ['up', 11.93, 12.33],
+    ['down', 12.22, 12.33], ['up', 12.22, 12.52], ['down', 12.36, 12.52], ['up', 12.36, 12.69],
+  ]);
+  const raw = [
+    { start: 0, end: 4, dir: 'down', prov: false, case: 'gap2', level: 2 },
+    { start: 5, end: 15, dir: 'up', prov: true, case: 'fb', level: 2 },
+    { start: 19, end: 31, dir: 'up', prov: true, case: 'fb', level: 2 },
+  ];
+
+  test('临时反向段不得挡住前段延伸到新低 11.74', () => {
+    const segs = CC.postProcessSegments(REV_BIS, raw);
+    expect(segs.length).toBe(2);
+    expect(segs[0].start).toBe(0);
+    expect(segs[0].end).toBe(18);
+    expect(segs[0].dir).toBe('down');
+    expect(segs[1].start).toBe(19);
+    expect(segs[1].end).toBe(31);
+    expect(segs[1].dir).toBe('up');
+    expect(segs[1].prov).toBe(true);
+  });
+});
+
+/* ============================== ⑥ 黄金样本 ============================== */
+// 真实 15F 走势的「笔序列 → 线段」基准。
+// 重构后若输出偏离，首先看这些断言：偏离要么是有意的改进（更新基准），要么是回归。
+describe('⑥ 真实走势黄金样本：重构前后行为保持一致', () => {
+  const CASES = [
+    ['上证 000001 15F（334 笔 / 22 段）', 'sh000001-15f-golden.json'],
+    ['601808 15F（348 笔 / 15 段）', '601808-15f-golden.json'],
+  ];
+
+  CASES.forEach(([name, file]) => {
+    const g = require(path.join(__dirname, 'tools', 'fixtures', file));
+    const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
+
+    test(name + '：buildSegments 输出与基准一致', () => {
+      const segs = CC.buildSegments(bis).map(s => ({
+        start: s.start, end: s.end, dir: s.dir, case: s.case, prov: !!s.prov,
+      }));
+      expect(segs).toEqual(g.segments);
+    });
+
+    test(name + '：pendingSeg 与基准一致', () => {
+      const segs = CC.buildSegments(bis);
+      const p = CC.pendingSegment(bis, segs);
+      const actual = p ? { start: p.start, ext: p.ext, dir: p.dir } : null;
+      expect(actual).toEqual(g.pendingSeg);
+    });
+  });
+});
+
+/* ============================== ⑥b 特征序列跨拐点包含 ============================== */
+// 2026-12-13：旧实现把特征序列在拐点两侧各并各的，笔137 被笔139 包含也合并不掉，
+// 上证 60F 段12（笔118-138，3995.18→3455.04）因此永远停在 fallback(fb) 画虚线。
+// 本用例锁定：转折点两端的包含必须合并，段12 必须以 nogap 结束在 3455.04。
+describe('⑥b 特征序列跨拐点包含：60F 段12 必须在 3455.04 结束', () => {
+  const file = path.join(__dirname, 'tools', '_sh000001_60m.json');
+  const bars = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).bars : null;
+
+  test('段12 = 笔118-138 向下 nogap，区间 3995.18/3455.04', () => {
+    if (!bars) return; // 夹具缺失时跳过（不阻断其它用例）
+    const r = CC.computeSummary(bars, 1);
+    const last = r.segments[r.segments.length - 1];
+    expect(r.segments.length).toBe(10);
+    expect(last.start).toBe(117);
+    expect(last.end).toBe(137);
+    expect(last.dir).toBe('down');
+    expect(last.case).toBe('nogap');
+    expect(Math.abs(last.hi - 3995.18)).toBeLessThan(0.001);
+    expect(Math.abs(last.lo - 3455.04)).toBeLessThan(0.001);
+  });
+});
+
+/* ============================== ⑤ 末端未确认状态 ============================== */
+describe('⑤ 末端未确认状态：pendingSeg 边界与数组越界', () => {
+  const bases = [
+    ['PIVOT_TAIL', PIVOT_TAIL],
+    ['PIVOT_ONE_STROKE', PIVOT_ONE_STROKE],
+  ];
+
+  test('pendingSeg 永远指向合法笔：0 ≤ start ≤ ext < 笔数，且至少 3 笔', () => {
+    for (const [, piv] of bases) {
+      const bars = zigzag(piv);
+      for (let n = 12; n <= bars.length; n++) {
+        const r = CC.computeSummary(bars.slice(0, n), 1);
+        const bis = r.segBis || r.bis;
+        const p = r.pendingSeg;
+        if (!p) continue;
+        expect(p.start).toBeGreaterThanOrEqual(0);
+        expect(p.ext).toBeLessThan(bis.length);
+        expect(p.ext).toBeGreaterThanOrEqual(p.start);
+        expect(bis.length - p.start).toBeGreaterThanOrEqual(3);
+        expect(bis[p.ext]).toBeDefined();
+        expect(bis[p.start].dir).toBe(p.dir);
+      }
+    }
+  });
+
+  test('pendingSeg 紧接最后一条已确认段（不重叠、不留空）', () => {
+    for (const [, piv] of bases) {
+      const bars = zigzag(piv);
+      for (let n = 12; n <= bars.length; n++) {
+        const r = CC.computeSummary(bars.slice(0, n), 1);
+        const p = r.pendingSeg;
+        if (!p) continue;
+        const last = r.segments[r.segments.length - 1];
+        if (last) expect(p.start).toBe(last.end + 1);
+      }
+    }
+  });
+
+  test('已确认段（prov=false）的端点不得越界，端点必须是段内同向极值', () => {
+    for (const [, piv] of bases) {
+      const bars = zigzag(piv);
+      const r = CC.computeSummary(bars, 1);
+      const bis = r.segBis || r.bis;
+      r.segments.forEach(s => {
+        expect(s.end).toBeLessThan(bis.length);
+        expect(s.end).toBeGreaterThanOrEqual(s.start);
+        if (s.dir === 'up') {
+          let hi = -Infinity;
+          for (let j = s.start; j <= s.end; j++) hi = Math.max(hi, bis[j].hi);
+          expect(Math.abs(s.hi - hi)).toBeLessThan(1e-9);
+        } else {
+          let lo = Infinity;
+          for (let j = s.start; j <= s.end; j++) lo = Math.min(lo, bis[j].lo);
+          expect(Math.abs(s.lo - lo)).toBeLessThan(1e-9);
+        }
+      });
+    }
+  });
+
+  test('极小输入（0~12 根 K 线）不抛异常、不产生段', () => {
+    const bars = zigzag(PIVOT_TAIL);
+    for (let n = 0; n <= 12; n++) {
+      let r;
+      expect(() => { r = CC.computeSummary(bars.slice(0, n), 1); }).not.toThrow();
+      expect(r.segments).toEqual([]);
+      expect(r.pendingSeg).toBeNull();
+    }
+  });
+
+  test('段对象的 prov 字段恒为布尔值（替代不存在的 isConfirmed）', () => {
+    for (const [, piv] of bases) {
+      const r = CC.computeSummary(zigzag(piv), 1);
+      r.segments.forEach(s => expect(typeof s.prov).toBe('boolean'));
+    }
+  });
+
+  // 未确认尾巴：凑够三笔就画虚线，ext 可以等于 start（极值落在第一笔）
+  const flatBis = [
+    { dir: 'up', lo: 10.0, hi: 11.0, s: 0, e: 4 },
+    { dir: 'down', lo: 10.5, hi: 11.0, s: 4, e: 8 },
+    { dir: 'up', lo: 10.5, hi: 10.9, s: 8, e: 12 },
+    { dir: 'down', lo: 10.7, hi: 10.9, s: 12, e: 16 },
+    { dir: 'up', lo: 10.7, hi: 10.85, s: 16, e: 20 },   // 同向未创新高
+    { dir: 'down', lo: 10.6, hi: 10.85, s: 20, e: 24 },
+  ];
+
+  test('末尾同向笔未创新极值时仍给出未完成段（ext=start，图上画虚线）', () => {
+    const p = CC.pendingSegment(flatBis, [{ start: 0, end: 1 }]);
+    expect(p).toEqual({ start: 2, ext: 2, dir: 'up', level: 2 });
+  });
+
+  test('末尾同向笔创出新极值时 pendingSegment 正常给出 3 笔区间', () => {
+    const bis = flatBis.map((b, i) => (i === 4 ? { ...b, hi: 11.2 } : b));
+    const p = CC.pendingSegment(bis, [{ start: 0, end: 1 }]);
+    expect(p).not.toBeNull();
+    expect(p.start).toBe(2);
+    expect(p.ext).toBe(4);
+    expect(p.ext - p.start + 1).toBe(3);
+  });
+
+  test('笔数不足以构成线段时 pendingSegment 返回 null', () => {
+    expect(CC.pendingSegment(flatBis.slice(0, 4), [{ start: 0, end: 1 }])).toBeNull();
+  });
+});
+
+/* ============================== ⑦ 中枢扫描五步（解耦后单测） ============================== */
+// 重构后 scanZs 拆成 5 个纯函数，可以单独喂数据验证：找底 / 延伸 / 扩展 / 重起算 / 九段升级。
+// 这些断言锁定的是「步骤契约」，与真实数据的口径解耦，改动任一环节都会在这里报红。
+describe('⑦ 中枢扫描五步：zsBaseAt / zsExtendZs / zsNextStart / zsUpgradeAll / cutStrict', () => {
+  const it_ = (hi, lo, dir, i) => ({ hi, lo, dir, startBi: i, endBi: i });
+
+  test('zsBaseAt：三段重叠 → ZG=min(高)、ZD=max(低)，并保留 ZG0/ZD0 快照', () => {
+    const z = CC.zsBaseAt([it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2)], 0, 1);
+    expect(z.ZG).toBe(12);
+    expect(z.ZD).toBe(11);
+    expect(z.ZG0).toBe(12);
+    expect(z.ZD0).toBe(11);
+    expect(z.idxStart).toBe(0);
+    expect(z.idxEnd).toBe(2);
+    expect(z.extLen).toBe(3);
+    expect(z.level).toBe(1);
+    // 波动区间只看 Z 段（第 0、2 项），中间的通过段不计入
+    expect(z.GG).toBe(12.5);
+    expect(z.DD).toBe(9.5);
+  });
+
+  test('zsBaseAt：三段不重叠返回 null（ZG<ZD）', () => {
+    expect(CC.zsBaseAt([it_(12, 10, 'down', 0), it_(13, 12.2, 'up', 1), it_(12.1, 9, 'down', 2)], 0, 1)).toBeNull();
+  });
+
+  test('zsBaseAt：54 课零宽中枢（ZG==ZD）必须成立，不能被 !(ZG>ZD) 拒掉', () => {
+    const z = CC.zsBaseAt([it_(12, 12, 'down', 0), it_(12, 12, 'up', 1), it_(12, 12, 'down', 2)], 0, 1);
+    expect(z).not.toBeNull();
+    expect(z.ZG).toBe(z.ZD);
+  });
+
+  test('zsExtendZs：整段离开后回抽不回区间 → 三买收尾，idxEnd 停在区间内最后一段', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(16, 13, 'up', 3),        // 整段在中枢上方离开
+      it_(15.5, 13.2, 'down', 4),  // 回抽不回 ZG=12
+    ];
+    const cur = CC.zsBaseAt(items, 0, 1);
+    const ext = CC.zsExtendZs(items, cur, 0, -1, items.length, true, null);
+    expect(ext.j).toBe(3);
+    expect(cur.endBy).toBe('B3');
+    expect(cur.idxEnd).toBe(2);
+    expect(cur.stopBi).toBe(2);
+    expect(cur.extLen).toBe(3);
+  });
+
+  test('zsExtendZs：离开后回抽回到区间 → 继续延伸，不判三买', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(16, 13, 'up', 3),
+      it_(12.6, 10.6, 'down', 4),  // 回到 [11,12] 区间
+    ];
+    const cur = CC.zsBaseAt(items, 0, 1);
+    const ext = CC.zsExtendZs(items, cur, 0, -1, items.length, true, null);
+    expect(ext.j).toBe(5);
+    expect(cur.idxEnd).toBe(4);
+    expect(cur.endBy).toBe('tail');
+    expect(cur.endBy).not.toBe('B3');
+  });
+
+  test('zsNextStart：顺向离开段 → 从 j+1 起算（离开段是连接段，不属于新中枢）', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(15, 13, 'up', 3), it_(14.8, 13, 'down', 4), it_(15.2, 13.1, 'up', 5),
+      it_(16, 13.5, 'up', 6),
+    ];
+    const cur = Object.assign(CC.zsBaseAt(items, 0, 1), { idxEnd: 5, extLen: 6, endBi: 5 });
+    const nx = CC.zsNextStart(items, cur, 6, items.length, false, -1);
+    expect(nx.i).toBe(7);
+    expect(nx.fromRetrace).toBe(false);
+  });
+
+  test('zsNextStart：反向回抽段 → 从 j 起算，并把离开段 j-1 从原中枢剔除', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(15, 13, 'up', 3), it_(14.8, 13, 'down', 4), it_(15.2, 13.1, 'up', 5),
+      it_(16, 13.5, 'down', 6),   // 反向（在 ZG 上方，但方向是 down）
+    ];
+    const cur = Object.assign(CC.zsBaseAt(items, 0, 1), { idxEnd: 5, extLen: 6, endBi: 5 });
+    const nx = CC.zsNextStart(items, cur, 6, items.length, false, -1);
+    expect(nx.i).toBe(6);
+    expect(nx.fromRetrace).toBe(true);
+    expect(cur.idxEnd).toBe(4);   // 剔除离开段 j-1=5
+  });
+
+  test('zsUpgradeAll：九段取三组走势极值的交集重算区间', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(12.5, 10.5, 'up', 1), it_(12, 10, 'down', 2),
+      it_(12.2, 10.8, 'up', 3), it_(12.4, 10.9, 'down', 4), it_(12.3, 10.7, 'up', 5),
+      it_(11.9, 10.6, 'down', 6), it_(12, 10.4, 'up', 7), it_(11.8, 10.5, 'down', 8),
+    ];
+    const z = { ZG: 99, ZD: 98, ZG0: 99, ZD0: 98, idxStart: 0, idxEnd: 8, extLen: 9, up: 0, subCount: 1 };
+    CC.zsUpgradeAll([z], items);
+    expect(z.up9).toBe(true);
+    expect(z.state).toBe('up9');
+    expect(z.lvl3).toBe(true);
+    expect(z.ZG).toBe(12);      // min(12.5, 12.4, 12)
+    expect(z.ZD).toBe(10.7);    // max(10.0, 10.7, 10.4)
+  });
+
+  test('zsExtendZs：九段后继续延伸，不封顶，离开后由三买结束', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(12, 10.5, 'up', 3), it_(12.4, 10.8, 'down', 4), it_(12.2, 10.6, 'up', 5),
+      it_(12.1, 10.7, 'down', 6), it_(12.3, 10.9, 'up', 7), it_(12, 10.4, 'down', 8),
+      it_(12.2, 10.8, 'up', 9), it_(12.1, 10.6, 'down', 10), it_(12.4, 10.9, 'up', 11),
+      it_(12.2, 10.7, 'down', 12), it_(13, 12.5, 'up', 13), it_(12.8, 12.4, 'down', 14),
+      it_(14.5, 13.2, 'up', 15), it_(14, 13.1, 'down', 16),
+    ];
+    const cur = CC.zsBaseAt(items, 0, 1);
+    const ext = CC.zsExtendZs(items, cur, 0, -1, items.length, true, null);
+    expect(ext.j).toBe(13);
+    expect(ext.nineStop).toBe(false);
+    expect(cur.endBy).toBe('B3');
+    expect(cur.idxEnd).toBe(12);
+    expect(cur.extLen).toBe(13);
+    expect(cur.ZG).toBe(12.3);
+    expect(cur.ZD).toBe(10.5);
+  });
+
+  test('zsExtendZs：不升级档九段后仍保持初始区间，由三买结束', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(12, 10.5, 'up', 3), it_(12.4, 10.8, 'down', 4), it_(12.2, 10.6, 'up', 5),
+      it_(12.1, 10.7, 'down', 6), it_(12.3, 10.9, 'up', 7), it_(12, 10.4, 'down', 8),
+      it_(12.2, 10.8, 'up', 9), it_(12.1, 10.6, 'down', 10), it_(12.4, 10.9, 'up', 11),
+      it_(12.2, 10.7, 'down', 12), it_(13, 12.5, 'up', 13), it_(12.8, 12.4, 'down', 14),
+      it_(14.5, 13.2, 'up', 15), it_(14, 13.1, 'down', 16),
+    ];
+    const cur = CC.zsBaseAt(items, 0, 1);
+    const ext = CC.zsExtendZs(items, cur, 0, -1, items.length, false, null);
+    expect(ext.j).toBe(13);
+    expect(cur.endBy).toBe('B3');
+    expect(cur.idxEnd).toBe(12);
+    expect(cur.extLen).toBe(13);
+    expect(cur.ZG).toBe(12);
+    expect(cur.ZD).toBe(11);
+  });
+
+  test('buildBiZs：不升级档九段后仍保留初始区间（scanZs 末尾不误升级）', () => {
+    const items = [
+      it_(15, 14, 'up', 0),
+      it_(12, 10, 'down', 1), it_(12.5, 10.5, 'up', 2), it_(12, 10, 'down', 3),
+      it_(12.2, 10.8, 'up', 4), it_(12.4, 10.9, 'down', 5), it_(12.3, 10.7, 'up', 6),
+      it_(11.9, 10.6, 'down', 7), it_(12, 10.4, 'up', 8), it_(13, 9.5, 'down', 9),
+    ];
+    const bis = items.map((x, i) => ({ ...x, s: i * 4, e: (i + 1) * 4 }));
+    const plain = CC.buildBiZs(bis, false, null, false);
+    expect(plain.length).toBe(1);
+    expect(plain[0].extLen).toBe(9);
+    expect(plain[0].up).toBe(0);
+    expect(plain[0].ZG).toBe(12);
+    expect(plain[0].ZD).toBe(10.5);
+    const up9 = CC.buildBiZs(bis, false, null, true);
+    expect(up9[0].ZG).toBe(12.4);
+    expect(up9[0].ZD).toBe(10.7);
+  });
+
+  test('zsMergeWithLast：扩展升级取两中枢波动区间交集', () => {
+    const items = [
+      it_(12, 10, 'down', 0), it_(13, 11, 'up', 1), it_(12.5, 9.5, 'down', 2),
+      it_(13, 11.5, 'up', 3), it_(13.2, 11.2, 'down', 4), it_(13.1, 11.3, 'up', 5),
+      it_(14, 12, 'down', 6), it_(13, 12.5, 'up', 7), it_(14.5, 12.8, 'down', 8),
+      it_(14, 12.7, 'up', 9),
+    ];
+    const p = CC.zsBaseAt(items, 0, 1);
+    const cur = CC.zsBaseAt(items, 6, 1);
+    const r = CC.zsMergeWithLast(items, [p], cur, null, true, false);
+    expect(r.merged).toBe(true);
+    expect(r.kind).toBe('expand');
+    expect(p.expand).toBe(true);
+    expect(p.hiZG).toBe(12.5);
+    expect(p.hiZD).toBe(12);
+    expect(p.GG).toBe(14.5);
+    expect(p.DD).toBe(9.5);
+  });
+
+  test('cutStrict：默认口径允许中枢延伸跨过走势分解点（死角确实存在）', () => {
+    const g = require(path.join(__dirname, 'tools', 'fixtures', '601808-15f-golden.json'));
+    const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
+    const cuts = new Set([6]);
+    const z0 = CC.buildBiZs(bis, true, cuts, true, false);
+    expect(z0.some(z => 6 >= z.idxStart && 6 < z.idxEnd)).toBe(true);
+  });
+
+  test('cutStrict：严格口径下中枢不得跨分解点（cross=0）', () => {
+    const g = require(path.join(__dirname, 'tools', 'fixtures', '601808-15f-golden.json'));
+    const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
+    const cuts = new Set([6]);
+    const z1 = CC.buildBiZs(bis, true, cuts, true, true);
+    expect(z1.length).toBeGreaterThan(0);
+    expect(z1.some(z => 6 >= z.idxStart && 6 < z.idxEnd)).toBe(false);
+  });
+});
+
+/* ============================== ⑧ 一类买卖点口径 ============================== */
+describe('⑧ 一类买卖点：a/c比较、两个中枢、历史不消失', () => {
+  const bsItem = (dir, hi, lo, k, area) => ({
+    dir, hi, lo, hiK: k, loK: k, sK: k, eK: k,
+    pw: { area }, level: 1, pending: false,
+  });
+
+  test('趋势背驰集合即可生成一类买点，不要求相邻同向笔再创新低/衰竭', () => {
+    const items = [bsItem('down', 11, 10, 0, 50)];
+    const bs = CC.buildBS(items, [], [], [], {
+      trend: new Set([0]), tentative: new Set(), pan: new Set(),
+    });
+    expect(bs.some(p => p.type === 'B1' && p.bi === 0)).toBe(true);
+  });
+
+  test('一类买点出现后，后续同向创新低不会把它或二类点删掉', () => {
+    const items = [
+      bsItem('down', 11, 10, 0, 10),
+      bsItem('up', 12, 11, 1, 10),
+      bsItem('down', 10, 9, 2, 5),
+      bsItem('up', 12, 10, 3, 10),
+      bsItem('down', 10, 8, 4, 10),
+      bsItem('up', 12, 8, 5, 10),
+      bsItem('down', 9, 7, 6, 10),
+    ];
+    const bs = CC.buildBS(items, [], items.map(() => ({ dif: 0, hist: 0 })), [], {
+      trend: new Set([2]), tentative: new Set(), pan: new Set(),
+    });
+    expect(bs.some(p => p.type === 'B1' && p.bi === 2)).toBe(true);
+  });
+
+  test('a 与 c 必须同向；两个中枢按波动区间不重叠才成立', () => {
+    const mk = (dir, hi, lo, sK, eK, area) => ({
+      dir, hi, lo, sK, eK, pw: { area }, level: 1, pending: false,
+    });
+    const M = Array.from({ length: 100 }, () => ({ dif: 0, hist: 0 }));
+    for (let k = 0; k <= 5; k++) M[k].hist = 1;       // a：向上，面积 6
+    for (let k = 80; k <= 83; k++) M[k].hist = 1;      // c：向上，面积 4
+    const items = [
+      mk('up', 12, 10, 0, 5, 6),
+      mk('up', 12, 10, 10, 12, 1),
+      mk('down', 12, 10, 13, 15, 1),
+      mk('up', 12, 10, 16, 18, 1),
+      mk('down', 14, 11, 40, 45, 1),
+      mk('up', 15, 13, 50, 52, 1),
+      mk('down', 15, 13, 53, 55, 1),
+      mk('up', 15, 13, 56, 58, 1),
+      mk('up', 20, 14, 80, 83, 4),
+    ];
+    const z1 = { idxStart: 1, idxEnd: 3, ZG: 11, ZD: 10, DD: 9.8, GG: 11.2, level: 1 };
+    const z2 = { idxStart: 4, idxEnd: 7, ZG: 14, ZD: 12, DD: 11.5, GG: 15.2, level: 1 };
+    const pairs = CC.buildBeiPairs(items, M, [z1, z2]);
+    expect(pairs.some(p => p.c === 8 && p.verdict.kind === '趋势背驰' && p.a === 0)).toBe(true);
+    const overlap = CC.buildBeiPairs(items, M, [z1, Object.assign({}, z2, { DD: 11 })]);
+    expect(overlap.some(p => p.c === 8 && p.verdict.kind === '趋势背驰')).toBe(false);
+    const zNull = [z1, z2].map(z => Object.assign({}, z, { DD: null, GG: null }));
+    expect(CC.buildBeiPairs(items, M, zNull).some(p => p.c === 8 && p.verdict.kind === '趋势背驰')).toBe(true);
+    const reverse = items.map((x, k) => Object.assign({}, x));
+    reverse[0].dir = 'down';
+    for (let k = 0; k <= 5; k++) M[k].hist = -1;
+    expect(CC.buildBeiPairs(reverse, M, [z1, z2]).some(p => p.c === 8 && p.verdict.kind === '趋势背驰')).toBe(false);
+  });
+
+  test('未确认的趋势背驰不标一类点；盘整背驰直接产生盘买/盘卖', () => {
+    const items = [
+      bsItem('down', 11, 10, 0, 50),
+      bsItem('up', 12, 10.5, 1, 50),
+      bsItem('down', 11, 10.2, 2, 50),
+    ];
+    const tentative = CC.buildBS(items, [], [], [], {
+      trend: new Set([0]), tentative: new Set([0]), pan: new Set(),
+    });
+    expect(tentative.some(p => p.type === 'B1')).toBe(false);
+    const pan = CC.buildBS(items, [], [], [], {
+      trend: new Set(), tentative: new Set(), pan: new Set([2]),
+    });
+    expect(pan.some(p => p.type === 'BP' && p.bi === 2)).toBe(true);
+  });
+
+  test('二类点必须在有效一类点之后且回抽已完成；确认后的新低不回头删除', () => {
+    const items = [
+      bsItem('down', 11, 10, 0, 50),
+      bsItem('up', 12, 11, 1, 50),
+      bsItem('down', 12, 10.5, 2, 50),
+      bsItem('up', 12, 10.8, 3, 50),
+      bsItem('down', 11, 9.5, 4, 50),
+    ];
+    const beis = { trend: new Set([0]), tentative: new Set(), pan: new Set() };
+    const ok = CC.buildBS(items.slice(0, 3), [], [], [], beis);
+    expect(ok.some(p => p.type === 'B2' && p.bi === 2)).toBe(true);
+    items[2].pending = true;
+    expect(CC.buildBS(items, [], [], [], beis).some(p => p.type === 'B2' && p.bi === 2)).toBe(false);
+    items[2].pending = false;
+    expect(CC.buildBS(items.slice(0, 4), [], [], [], beis).some(p => p.type === 'B2' && p.bi === 2)).toBe(true);
+    expect(CC.buildBS(items, [], [], [], beis).some(p => p.type === 'B2' && p.bi === 2)).toBe(true);
+    const broken = items.slice(0, 3).map(x => Object.assign({}, x));
+    broken[2].lo = 9.8;
+    expect(CC.buildBS(broken, [], [], [], beis).some(p => p.type === 'B2' && p.bi === 2)).toBe(false);
+  });
+
+  test('三类点使用中枢 ZG/ZD 而非 GG/DD，并按笔/段级别隔离', () => {
+    const items = [
+      bsItem('down', 12, 10, 0, 1),
+      bsItem('up', 12, 10, 1, 1),
+      bsItem('down', 12, 10, 2, 1),
+      bsItem('up', 13, 10, 3, 1),
+      bsItem('down', 12.5, 10.5, 4, 1),
+    ];
+    const beis = { trend: new Set(), tentative: new Set(), pan: new Set() };
+    const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3' };
+    expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3' && p.bi === 4)).toBe(true);
+    expect(CC.buildBS(items, [{ ...z, level: 2 }], [], [], beis).some(p => p.type === 'B3')).toBe(false);
+    items[4].lo = 9.8;
+    expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3')).toBe(false);
+  });
+});
+
+describe('⑨a 笔端点同向延伸：更极端顶/底更新，不吞有效反向笔', () => {
+  const flat = (n, base) => Array.from({ length: n }, (_, i) => ({
+    h: base + (i % 2) * 0.01, l: base - 0.05 + (i % 2) * 0.01,
+  }));
+  const shown = r => r.strokes.map(p => p.kind + '@' + p.i);
+
+  test('上涨笔未形成有效反向笔前，后续更高顶把端点延伸到更高顶', () => {
+    const m = flat(17, 13);
+    m[0] = { h: 10, l: 9 }; m[1] = { h: 11, l: 10 };
+    m[4] = { h: 15, l: 14 }; m[8] = { h: 13, l: 12 };
+    m[9] = { h: 16, l: 13 }; m[12] = { h: 13, l: 10 }; m[16] = { h: 17, l: 14.5 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'top' }, { i: 8, kind: 'bottom' }, { i: 9, kind: 'top' },
+      { i: 12, kind: 'bottom' }, { i: 16, kind: 'top' },
+    ], m);
+    expect(shown(r)).toEqual(['bottom@0', 'top@9', 'bottom@12']);
+  });
+
+  test('更高顶一出现就延伸当前上涨笔端点，无需等后续底确认', () => {
+    const m = flat(10, 13);
+    m[0] = { h: 10, l: 9 }; m[1] = { h: 11, l: 10 };
+    m[4] = { h: 15, l: 14 }; m[8] = { h: 13, l: 12 }; m[9] = { h: 16, l: 13 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'top' }, { i: 8, kind: 'bottom' }, { i: 9, kind: 'top' },
+    ], m);
+    expect(shown(r)).toEqual(['bottom@0', 'top@9']);
+  });
+
+  test('下跌笔未形成有效反向笔前，后续更低底把端点延伸到更低底', () => {
+    const m = flat(17, 10);
+    m[0] = { h: 12, l: 11 }; m[1] = { h: 11, l: 10 };
+    m[4] = { h: 11, l: 10 }; m[8] = { h: 13, l: 11.5 };
+    m[9] = { h: 11.8, l: 9 }; m[12] = { h: 14, l: 12.5 }; m[16] = { h: 10.5, l: 8 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'bottom' }, { i: 8, kind: 'top' }, { i: 9, kind: 'bottom' },
+      { i: 12, kind: 'top' }, { i: 16, kind: 'bottom' },
+    ], m);
+    expect(shown(r)).toEqual(['top@0', 'bottom@9', 'top@12']);
+  });
+
+  test('更低底一出现就延伸当前下跌笔端点，无需等后续顶确认', () => {
+    const m = flat(10, 10);
+    m[0] = { h: 12, l: 11 }; m[1] = { h: 11, l: 10 };
+    m[4] = { h: 11, l: 10 }; m[8] = { h: 13, l: 11.5 }; m[9] = { h: 11.8, l: 9 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'bottom' }, { i: 8, kind: 'top' }, { i: 9, kind: 'bottom' },
+    ], m);
+    expect(shown(r)).toEqual(['top@0', 'bottom@9']);
+  });
+
+  test('有效反向笔成立后仍正常换向，后面的更高顶是新一笔而不是覆盖前顶', () => {
+    const m = flat(25, 9);
+    m[0] = { h: 10, l: 9 }; m[1] = { h: 12, l: 11 };
+    m[4] = { h: 15, l: 13 }; m[8] = { h: 13, l: 11 };
+    m[12] = { h: 19, l: 15 }; m[16] = { h: 16, l: 14 }; m[20] = { h: 21, l: 19 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'top' }, { i: 8, kind: 'bottom' }, { i: 12, kind: 'top' },
+      { i: 16, kind: 'bottom' }, { i: 20, kind: 'top' },
+    ], m);
+    expect(shown(r)).toEqual(['bottom@0', 'top@4', 'bottom@8', 'top@12']);
+  });
+});
+
+describe('⑨b 顶底分型共用窗口：不成笔并等待独立分型', () => {
+  const flat = (n, base) => Array.from({ length: n }, (_, i) => ({
+    h: base + (i % 2) * 0.01, l: base - 0.05 + (i % 2) * 0.01,
+  }));
+  const shown = r => r.strokes.map(p => p.kind + '@' + p.i);
+
+  test('顶后相邻底不成下跌笔，更高顶延伸后由独立底确认', () => {
+    const m = flat(22, 13);
+    m[0] = { h: 10, l: 9 }; m[1] = { h: 11, l: 10 };
+    m[4] = { h: 15, l: 14 }; m[5] = { h: 13, l: 11 };
+    m[9] = { h: 16, l: 15 }; m[13] = { h: 14, l: 12 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'top' }, { i: 5, kind: 'bottom' },
+      { i: 9, kind: 'top' }, { i: 13, kind: 'bottom' },
+    ], m);
+    expect(shown(r)).toEqual(['bottom@0', 'top@9']);
+  });
+
+  test('底后相邻顶不成上涨笔，更低底延伸后由独立顶确认', () => {
+    const m = flat(22, 10);
+    m[0] = { h: 20, l: 18 }; m[1] = { h: 19, l: 17 };
+    m[4] = { h: 11, l: 10 }; m[5] = { h: 13, l: 11.5 };
+    m[9] = { h: 12, l: 9 }; m[13] = { h: 15, l: 12 };
+    const r = CC.buildBi([
+      { i: 4, kind: 'bottom' }, { i: 5, kind: 'top' },
+      { i: 9, kind: 'bottom' }, { i: 13, kind: 'top' },
+    ], m);
+    expect(shown(r)).toEqual(['top@0', 'bottom@9']);
+  });
+});
+
+describe('⑨ 逆向缺口：共用合并K线不成笔，独立笔内的缺口仍可单独成段', () => {
+  test('分型窗口共用合并K线时，即使笔方向跳空也不成笔；互不重叠才可成笔', () => {
+    expect(CC.biGapOk({ i: 0, kind: 'top' }, { i: 1, kind: 'bottom' })).toBe(false);
+    expect(CC.biGapOk({ i: 0, kind: 'top' }, { i: 2, kind: 'bottom' })).toBe(false);
+    expect(CC.biGapOk({ i: 0, kind: 'bottom' }, { i: 1, kind: 'top' })).toBe(false);
+    expect(CC.biGapOk({ i: 0, kind: 'bottom' }, { i: 1, kind: 'top' })).toBe(false);
+    expect(CC.biGapOk({ i: 0, kind: 'bottom' }, { i: 2, kind: 'top' })).toBe(false);
+    expect(CC.biGapOk({ i: 0, kind: 'bottom' }, { i: 3, kind: 'top' })).toBe(true);
+  });
+
+  test('相邻顶底跳空时不强连，独立顶底成笔后缺口仍可位于该笔内', () => {
+    const bars = zigzag([10, 11, 10.5, 13], 4);
+    const extra = [
+      { o: 8.5, c: 8.7, h: 8.8, l: 8.4 },
+      { o: 8.7, c: 9.5, h: 9.6, l: 8.6 },
+      { o: 9.5, c: 10.2, h: 10.3, l: 9.4 },
+      { o: 10.2, c: 10.0, h: 10.5, l: 9.9 },
+      { o: 10.0, c: 9.8, h: 10.1, l: 9.7 },
+      { o: 9.8, c: 9.6, h: 9.9, l: 9.5 },
+      { o: 9.6, c: 9.4, h: 9.7, l: 9.3 },
+    ];
+    extra.forEach((e, i) => bars.push({
+      d: '2026-01-10 ' + String(9 + Math.floor(i / 4)).padStart(2, '0') + ':' + String((i % 4) * 15).padStart(2, '0'),
+      ...e, v: 1000 + i,
+    }));
+    const r = CC.computeSummary(bars, 1);
+    expect(r.strokes.some(p => p.i === 9)).toBe(false);
+    expect(r.strokes.every((p, k) => !k || p.i - r.strokes[k - 1].i >= 3)).toBe(true);
+    const down = r.bis.find(b => b.dir === 'down' && b.lo < 8.5);
+    expect(!!down).toBe(true);
+    const m = r.merged.slice(down.s, down.e + 1);
+    expect(m.slice(1).some((q, k) => q.h < m[k].l)).toBe(true);
+    expect(Array.isArray(r.biZs)).toBe(true);
+    expect(Array.isArray(r.biBS)).toBe(true);
+    expect(Array.isArray(r.segBS)).toBe(true);
+  });
+
+  test('逆向缺口笔紧接前段且突破前段时独立成段', () => {
+    const rows = [
+      ['up', 10, 11], ['down', 10.5, 11], ['up', 10.5, 13], ['down', 8, 13],
+    ];
+    const bis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
+    const m = Array.from({ length: 30 }, () => ({ h: 12, l: 10 }));
+    m[12] = { h: 13, l: 10 };
+    m[13] = { h: 8, l: 6 };
+    const segs = CC.buildSegments(bis, m);
+    expect(segs.length).toBe(2);
+    expect(segs[0].start).toBe(0);
+    expect(segs[0].end).toBe(2);
+    expect(segs[0].dir).toBe('up');
+    expect(segs[1].start).toBe(3);
+    expect(segs[1].end).toBe(3);
+    expect(segs[1].dir).toBe('down');
+    expect(segs[1].gap).toBe(true);
+    expect(segs[1].case).toBe('alone');
+    expect(segs[1].level).toBe(2);
+    expect(segs.inv.hard.length).toBe(0);
+  });
+
+  test('未突破前段极值的逆向缺口笔不得独立成段', () => {
+    const rows = [
+      ['up', 10, 11], ['down', 10.5, 11], ['up', 10.5, 13], ['down', 10.5, 13],
+    ];
+    const bis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
+    const m = Array.from({ length: 30 }, () => ({ h: 12, l: 10 }));
+    m[12] = { h: 13, l: 10 };
+    m[13] = { h: 9, l: 8 };
+    const segs = CC.buildSegments(bis, m);
+    expect(segs.filter(s => s.case === 'alone').length).toBe(0);
+  });
+});
+
+describe('⑩ 背驰口径：盘整、类趋势、类盘整', () => {
+  const mk = (dir, hi, lo, sK, eK, area) => ({
+    dir, hi, lo, sK, eK, pw: { area }, level: 1, pending: false,
+  });
+  const makeM = (len, ranges) => {
+    const M = Array.from({ length: len }, () => ({ dif: 0, hist: 0 }));
+    for (const [it, sign] of ranges) {
+      for (let k = it.sK; k <= it.eK; k++) M[k].hist = sign;
+    }
+    return M;
+  };
+
+  test('盘整背驰：单中枢比较 b 与 a，不要求离开段创新极值', () => {
+    const items = [
+      mk('up', 14, 10, 0, 5, 6),
+      mk('down', 11, 10, 10, 11, 1),
+      mk('up', 11.5, 10.2, 12, 13, 1),
+      mk('down', 11.2, 10.4, 14, 15, 1),
+      mk('up', 13.5, 10.5, 20, 23, 4),
+    ];
+    const M = makeM(100, [[items[0], 1], [items[4], 1]]);
+    const pairs = CC.buildBeiPairs(items, M, []);
+    expect(pairs.some(p => p.c === 4 && p.a === 0 && p.verdict.kind === '盘整背驰')).toBe(true);
+    expect(pairs.find(p => p.c === 4 && p.verdict.kind === '盘整背驰').verdict.basis.newExtreme).toBe(false);
+  });
+
+  test('多中枢趋势中的离开段不降级为盘整背驰', () => {
+    const items = [
+      mk('down', 12, 10, 0, 0, 1),
+      mk('up', 12, 10, 10, 11, 1),
+      mk('down', 12, 10, 12, 13, 1),
+      mk('up', 12, 10, 14, 15, 1),
+      mk('down', 14, 11, 40, 45, 6),
+      mk('up', 15, 13, 50, 51, 1),
+      mk('down', 15, 13, 52, 53, 1),
+      mk('up', 15, 13, 54, 55, 1),
+      mk('up', 20, 14, 80, 83, 4),
+    ];
+    const M = makeM(100, [[items[0], -1], [items[4], -1], [items[8], 1]]);
+    const pairs = CC.buildBeiPairs(items, M, []);
+    expect(pairs.some(p => p.c === 8 && p.verdict.kind === '趋势背驰')).toBe(false);
+    expect(pairs.some(p => p.c === 8 && p.verdict.kind === '盘整背驰')).toBe(false);
+  });
+
+  test('盘整背驰只对未完成段使用面积外推，完成段不乘 2', () => {
+    const items = [
+      mk('up', 14, 10, 0, 5, 6),
+      mk('down', 11, 10, 10, 11, 1),
+      mk('up', 11.5, 10.2, 12, 13, 1),
+      mk('down', 11.2, 10.4, 14, 15, 1),
+      mk('up', 13.5, 10.5, 26, 29, 4),
+    ];
+    const M = makeM(30, [[items[0], 1], [items[4], 1]]);
+    const pairs = CC.buildBeiPairs(items, M, []);
+    expect(pairs.some(p => p.c === 4 && p.verdict.kind === '盘整背驰')).toBe(true);
+  });
+
+  test('类盘整背驰：三段比较 c 与 a，中间段必须反向，不要求创新极值', () => {
+    const items = [
+      mk('up', 14, 10, 0, 5, 6),
+      mk('down', 11, 10.5, 10, 11, 1),
+      mk('up', 13, 10.5, 20, 23, 4),
+    ];
+    const M = makeM(40, [[items[0], 1], [items[2], 1]]);
+    expect(CC.buildBeiPairs(items, M, []).some(p => p.c === 2 && p.verdict.kind === '类盘整背驰')).toBe(true);
+    items[1].dir = 'up';
+    expect(CC.buildBeiPairs(items, M, []).some(p => p.c === 2 && p.verdict.kind === '类盘整背驰')).toBe(false);
+  });
+
+  test('类趋势背驰：五段两个反向类中枢，比较同向离开段 c 与 e', () => {
+    const items = [
+      mk('up', 14, 9, 0, 5, 6),
+      mk('down', 11, 10, 10, 11, 1),
+      mk('up', 14, 10, 20, 25, 6),
+      mk('down', 13, 12, 30, 31, 1),
+      mk('up', 13.5, 11.5, 40, 43, 4),
+    ];
+    const M = makeM(50, [[items[0], 1], [items[2], 1], [items[4], 1]]);
+    const pairs = CC.buildBeiPairs(items, M, []);
+    const p = pairs.find(x => x.c === 4 && x.verdict.kind === '类趋势背驰');
+    expect(!!p).toBe(true);
+    expect(p.a).toBe(2);
+    expect(p.five).toBe(false);
+    expect(Math.abs(p.read.rArea - 4 / 6) < 1e-9).toBe(true);
+    expect(pairs.some(x => x.c === 4 && x.verdict.kind === '盘整背驰')).toBe(false);
+  });
+});

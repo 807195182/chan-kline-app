@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>K 线 · 正在打开</title>
+<style>
+  :root{--bg:#0e1117;--fg:#e6edf3;--dim:#8b949e;--acc:#4c9aff;
+    --ring:rgba(76,154,255,.28);--btnbg:rgba(76,154,255,.12);--btnact:rgba(76,154,255,.24);--line:rgba(76,154,255,.30)}
+  @media (prefers-color-scheme:light){
+    :root{--bg:#f6f7f9;--fg:#1f2328;--dim:#656d76;--acc:#0969da;
+      --ring:rgba(9,105,218,.24);--btnbg:rgba(9,105,218,.09);--btnact:rgba(9,105,218,.20);--line:rgba(9,105,218,.28)}
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    display:flex;align-items:center;justify-content:center;padding:24px;
+    -webkit-tap-highlight-color:transparent}
+  .wrap{text-align:center;max-width:330px;width:100%}
+  .ring{width:42px;height:42px;margin:0 auto 20px;border-radius:50%;
+    border:3px solid var(--ring);border-top-color:var(--acc);
+    animation:spin .85s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  #msg{font-weight:600;font-size:16px;letter-spacing:.2px}
+  #sub{margin-top:8px;color:var(--dim);font-size:13px;min-height:20px}
+  #manual{margin-top:24px;display:none;flex-direction:column;gap:10px}
+  a.btn{display:block;padding:11px 16px;border-radius:10px;text-decoration:none;
+    background:var(--btnbg);color:var(--acc);
+    border:1px solid var(--line);font-size:14px;font-weight:500}
+  a.btn:active{background:var(--btnact)}
+  #note{margin-top:18px;color:var(--dim);font-size:12px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="ring" id="ring"></div>
+  <div id="msg">正在打开缠论K线…</div>
+  <div id="sub"></div>
+  <div id="manual">
+    <a class="btn" id="lnkGo" href="#">重新打开</a>
+  </div>
+  <div id="note"></div>
+</div>
+<script>
+(function () {
+  'use strict';
+  // 同源入口：不再写死域名/端口，从哪个地址打开就跳到哪个地址（局域网/Tailscale 通用）。
+  // 域名失效时（证书过期 / 服务没起）由下面的兜底提示指路，不再靠探测猜线路。
+  var TARGET = './kline.html';
+
+  var msg = document.getElementById('msg');
+  var sub = document.getElementById('sub');
+  var ring = document.getElementById('ring');
+  var manual = document.getElementById('manual');
+  var note = document.getElementById('note');
+  document.getElementById('lnkGo').href = TARGET;
+
+  var done = false;
+  // 用 replace 而不是 assign：跳过去以后返回键不会又弹回这个中转页。
+  setTimeout(function () { if (!done) { done = true; location.replace(TARGET); } }, 30);
+
+  // 兜底：6 秒还停在这里（浏览器拦了 replace、或根本连不上），给手动入口 + 排查提示
+  setTimeout(function () {
+    if (done) return;
+    ring.style.animationDuration = '2.2s';
+    msg.textContent = '没能自动打开';
+    sub.textContent = '可能是服务没启动，或 Tailscale 没在跑';
+    note.innerHTML = '电脑上先双击 <b>tools\\service-status.bat</b> 看服务状态；'
+      + '再点 tools\\phone-link.bat 复制当前手机链接。';
+    manual.style.display = 'flex';
+  }, 6000);
+})();
+</script>
+</body>
+</html>

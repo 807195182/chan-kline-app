@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#2b3a4a">
+<link rel="manifest" href="./invest-manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="投资教程">
+<meta name="application-name" content="投资知识资料导览">
+<title>投资知识资料导览 · 17章教程</title>
+<script>
+(function(){
+  try{
+    var p=localStorage.getItem('invest.theme')||'auto';
+    var light=!!(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.dataset.theme=p==='auto'?(light?'light':'dark'):p;
+  }catch(e){document.documentElement.dataset.theme='light';}
+})();
+</script>
+
+<style>
+:root{--bg:#ffffff;--ink:#222;--muted:#666;--line:#e6e6e6;--link:#1a5fb4;
+  --head:#2b3a4a;--soft:#f7f8fa;--mark:#fff8e6;}
+*{box-sizing:border-box;}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;}
+body{margin:0;background:var(--bg);color:var(--ink);overflow-x:hidden;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:16px;line-height:1.85;}
+a{color:var(--link);text-decoration:none;}
+a:hover{text-decoration:underline;}
+/* 顶部标题栏 */
+.topbar{background:var(--head);color:#fff;padding:0 20px;height:52px;
+  display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:30;}
+.topbar .brand{font-size:17px;font-weight:600;letter-spacing:.5px;}
+.topbar .nav{display:flex;gap:18px;font-size:14px;}
+.topbar .nav a{color:#cfe0f5;}
+.topbar .menu-btn{display:none;background:none;border:1px solid #6a7b8d;color:#fff;
+  border-radius:5px;padding:5px 12px;font-size:14px;}
+/* 主体两栏 */
+.layout{max-width:1180px;margin:0 auto;display:flex;gap:28px;align-items:flex-start;padding:24px 20px 80px;}
+.side{width:290px;flex:0 0 290px;position:sticky;top:76px;max-height:calc(100vh - 96px);overflow-y:auto;
+  border:1px solid var(--line);border-radius:6px;background:#fbfcfd;padding:14px 10px;}
+.side h4{margin:0 0 10px;padding:0 10px 10px;border-bottom:1px solid var(--line);font-size:15px;color:#444;}
+.side ol{list-style:none;margin:0;padding:0;}
+.side .chap{margin-top:10px;padding:6px 10px;font-weight:600;font-size:14px;color:#1f2d3d;}
+.side .cnum{color:#888;font-weight:400;margin-right:4px;}
+.side .sub{padding:2px 10px 2px 26px;font-size:13px;}
+.side .sub a{color:#4a5b6d;}
+.side .sub a:hover{color:var(--link);}
+.content{flex:1;min-width:0;max-width:820px;}
+/* 章节正文 */
+.chapter{padding:8px 0 26px;border-bottom:1px dashed var(--line);scroll-margin-top:80px;}
+.chapter h2{font-size:25px;margin:6px 0 4px;padding-bottom:10px;border-bottom:2px solid var(--head);}
+.chapter .lead{color:var(--muted);font-size:15px;margin:8px 0 22px;}
+.chapter h3{font-size:18px;margin:24px 0 10px;color:#1f2d3d;scroll-margin-top:80px;}
+.chapter p{margin:10px 0;}
+ol.books{padding-left:24px;margin:8px 0;}
+ol.books li{padding:3px 0;}
+ul.points{list-style:none;padding:0;margin:8px 0;}
+ul.points li{position:relative;padding:8px 12px 8px 20px;margin-bottom:7px;
+  background:var(--soft);border-left:3px solid #8aa9cf;border-radius:0 4px 4px 0;}
+ul.points li:before{content:"";position:absolute;left:7px;top:17px;width:6px;height:6px;
+  border-radius:50%;background:#5b7ea8;}
+ul.points cite{display:block;font-size:12px;color:#7a8694;font-style:normal;margin-top:4px;}
+p.empty{background:var(--mark);border:1px solid #f0e2b8;border-radius:4px;padding:10px 14px;font-size:14px;}
+p.note{background:var(--soft);border-left:3px solid #b9c4cf;padding:10px 14px;font-size:14px;color:#555;}
+.pager{display:flex;justify-content:space-between;gap:14px;margin-top:26px;padding-top:14px;
+  border-top:1px solid var(--line);font-size:14px;}
+.pager a{color:var(--link);}
+.pager span{color:#999;}
+/* 顶部声明 */
+.notice{max-width:1180px;margin:18px auto 0;padding:12px 20px;background:#fff8ee;
+  border-left:4px solid #d98b2b;color:#7a4b12;font-size:14px;}
+/* 底部信息 */
+.docinfo{max-width:1180px;margin:0 auto;padding:0 20px 30px;font-size:13px;color:var(--muted);}
+.docinfo h3{font-size:16px;color:#333;}
+.docinfo table{border-collapse:collapse;width:100%;font-size:13px;margin:10px 0 20px;}
+.docinfo th,.docinfo td{border:1px solid var(--line);padding:6px 10px;text-align:left;}
+.docinfo th{background:var(--soft);}
+.disclaimer{background:#f6f6f6;border:1px solid var(--line);padding:14px 18px;border-radius:4px;margin-top:20px;}
+/* 右下角工具按钮（沿用） */
+.utilbar{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);z-index:40;display:flex;gap:8px;}
+.utilbar button{-webkit-appearance:none;appearance:none;cursor:pointer;font-size:13px;padding:9px 13px;
+  border-radius:999px;border:1px solid #ced4da;background:#fff;color:#333;box-shadow:0 2px 10px rgba(0,0,0,.12);}
+/* 暗色主题 */
+html[data-theme="dark"]{--bg:#12161c;--ink:#e6edf3;--muted:#9aa7b4;--line:#2a3441;
+  --link:#79b8ff;--head:#0f1620;--soft:#1a222c;--mark:#2a2415;}
+html[data-theme="dark"] body{background:var(--bg);color:var(--ink);}
+html[data-theme="dark"] .side{background:#151b24;}
+html[data-theme="dark"] .side .chap,html[data-theme="dark"] .chapter h3{color:#d6e2ef;}
+html[data-theme="dark"] .side .sub a{color:#a9b8c8;}
+html[data-theme="dark"] ul.points li{background:#1a222c;border-left-color:#4d6f97;}
+html[data-theme="dark"] p.note{background:#1a222c;color:#b8c4d0;}
+html[data-theme="dark"] p.empty{background:#2a2415;border-color:#5a4a20;color:#e8d9a8;}
+html[data-theme="dark"] .docinfo th{background:#1a222c;}
+html[data-theme="dark"] .disclaimer{background:#1a222c;}
+html[data-theme="dark"] .utilbar button{background:#1a222c;color:#e6edf3;border-color:#3a4552;}
+/* 响应式 */
+@media(max-width:900px){
+  .layout{display:block;padding:16px 14px 90px;}
+  .side{display:none;width:auto;position:static;max-height:none;margin-bottom:18px;}
+  .side.open{display:block;}
+  .topbar .nav{display:none;}
+  .topbar .menu-btn{display:block;}
+  .chapter h2{font-size:21px;}
+  .notice{margin:14px 14px 0;padding:12px 14px;}
+  .docinfo{padding:0 14px 30px;}
+  .docinfo table{display:block;overflow-x:auto;white-space:nowrap;}
+  .utilbar button{font-size:14px;padding:11px 17px;}
+}
+@media print{.topbar,.utilbar,.side{display:none;}.layout{display:block;}.chapter{break-inside:avoid;}}
+</style>
+
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">投资知识资料导览</div>
+  <nav class="nav"><a href="#catalog">教程目录</a><a href="#sources">资料说明</a></nav>
+  <button class="menu-btn" id="menuBtn" type="button">目录</button>
+</header>
+
+<div class="notice">
+  <b>阅读说明：</b>本页按 c语言中文网式的教程结构编排，共 17 章。所有观点均来自实际读取到的书籍文本并标注出处；未读取或不可读的资料只列书目、明确缺口，不补写内容。不构成投资建议。
+</div>
+
+<div class="layout">
+  <aside class="side" id="side">
+    <h4>教程目录</h4>
+    <ol>
+      <li class="chap"><span class="cnum">第1章</span> 交易心理</li>
+      <li class="sub"><a href="#c1">1.1 本章导读</a></li>
+      <li class="sub"><a href="#c1-books">1.2 本类书目</a></li>
+      <li class="sub"><a href="#c1-points">1.3 要点与来源</a></li>
+      <li class="sub"><a href="#c1-note">1.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第2章</span> 基本面分析</li>
+      <li class="sub"><a href="#c2">2.1 本章导读</a></li>
+      <li class="sub"><a href="#c2-books">2.2 本类书目</a></li>
+      <li class="sub"><a href="#c2-points">2.3 要点与来源</a></li>
+      <li class="sub"><a href="#c2-note">2.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第3章</span> 基金</li>
+      <li class="sub"><a href="#c3">3.1 本章导读</a></li>
+      <li class="sub"><a href="#c3-books">3.2 本类书目</a></li>
+      <li class="sub"><a href="#c3-points">3.3 要点与来源</a></li>
+      <li class="sub"><a href="#c3-note">3.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第4章</span> 技术分析</li>
+      <li class="sub"><a href="#c4">4.1 本章导读</a></li>
+      <li class="sub"><a href="#c4-books">4.2 本类书目</a></li>
+      <li class="sub"><a href="#c4-points">4.3 要点与来源</a></li>
+      <li class="sub"><a href="#c4-note">4.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第5章</span> 投资大师</li>
+      <li class="sub"><a href="#c5">5.1 本章导读</a></li>
+      <li class="sub"><a href="#c5-books">5.2 本类书目</a></li>
+      <li class="sub"><a href="#c5-points">5.3 要点与来源</a></li>
+      <li class="sub"><a href="#c5-note">5.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第6章</span> 教学笔记</li>
+      <li class="sub"><a href="#c6">6.1 本章导读</a></li>
+      <li class="sub"><a href="#c6-books">6.2 本类书目</a></li>
+      <li class="sub"><a href="#c6-points">6.3 要点与来源</a></li>
+      <li class="sub"><a href="#c6-note">6.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第7章</span> 理财规划</li>
+      <li class="sub"><a href="#c7">7.1 本章导读</a></li>
+      <li class="sub"><a href="#c7-books">7.2 本类书目</a></li>
+      <li class="sub"><a href="#c7-points">7.3 要点与来源</a></li>
+      <li class="sub"><a href="#c7-note">7.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第8章</span> 综合投资</li>
+      <li class="sub"><a href="#c8">8.1 本章导读</a></li>
+      <li class="sub"><a href="#c8-books">8.2 本类书目</a></li>
+      <li class="sub"><a href="#c8-points">8.3 要点与来源</a></li>
+      <li class="sub"><a href="#c8-note">8.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第9章</span> 炒股入门</li>
+      <li class="sub"><a href="#c9">9.1 本章导读</a></li>
+      <li class="sub"><a href="#c9-books">9.2 本类书目</a></li>
+      <li class="sub"><a href="#c9-points">9.3 要点与来源</a></li>
+      <li class="sub"><a href="#c9-note">9.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第10章</span> 经济学</li>
+      <li class="sub"><a href="#c10">10.1 本章导读</a></li>
+      <li class="sub"><a href="#c10-books">10.2 本类书目</a></li>
+      <li class="sub"><a href="#c10-points">10.3 要点与来源</a></li>
+      <li class="sub"><a href="#c10-note">10.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第11章</span> 短线交易</li>
+      <li class="sub"><a href="#c11">11.1 本章导读</a></li>
+      <li class="sub"><a href="#c11-books">11.2 本类书目</a></li>
+      <li class="sub"><a href="#c11-points">11.3 要点与来源</a></li>
+      <li class="sub"><a href="#c11-note">11.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第12章</span> 波段操作</li>
+      <li class="sub"><a href="#c12">12.1 本章导读</a></li>
+      <li class="sub"><a href="#c12-books">12.2 本类书目</a></li>
+      <li class="sub"><a href="#c12-points">12.3 要点与来源</a></li>
+      <li class="sub"><a href="#c12-note">12.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第13章</span> 每日复盘</li>
+      <li class="sub"><a href="#c13">13.1 本章导读</a></li>
+      <li class="sub"><a href="#c13-books">13.2 本类书目</a></li>
+      <li class="sub"><a href="#c13-points">13.3 要点与来源</a></li>
+      <li class="sub"><a href="#c13-note">13.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第14章</span> 缠论</li>
+      <li class="sub"><a href="#c14">14.1 本章导读</a></li>
+      <li class="sub"><a href="#c14-books">14.2 本类书目</a></li>
+      <li class="sub"><a href="#c14-points">14.3 要点与来源</a></li>
+      <li class="sub"><a href="#c14-note">14.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第15章</span> 其他</li>
+      <li class="sub"><a href="#c15">15.1 本章导读</a></li>
+      <li class="sub"><a href="#c15-books">15.2 本类书目</a></li>
+      <li class="sub"><a href="#c15-points">15.3 要点与来源</a></li>
+      <li class="sub"><a href="#c15-note">15.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第16章</span> 期货期权</li>
+      <li class="sub"><a href="#c16">16.1 本章导读</a></li>
+      <li class="sub"><a href="#c16-books">16.2 本类书目</a></li>
+      <li class="sub"><a href="#c16-points">16.3 要点与来源</a></li>
+      <li class="sub"><a href="#c16-note">16.4 缺口说明</a></li>
+      <li class="chap"><span class="cnum">第17章</span> 量化交易</li>
+      <li class="sub"><a href="#c17">17.1 本章导读</a></li>
+      <li class="sub"><a href="#c17-books">17.2 本类书目</a></li>
+      <li class="sub"><a href="#c17-points">17.3 要点与来源</a></li>
+      <li class="sub"><a href="#c17-note">17.4 缺口说明</a></li>
+      <li class="sub" style="margin-top:10px;"><a href="#sources">附：资料说明</a></li>
+    </ol>
+  </aside>
+
+  <main class="content" id="catalog">
+
+    <article class="chapter" id="c1">
+      <h2>1. 交易心理</h2>
+      <p class="lead">心态、纪律与认知偏差</p>
+
+      <h3 id="c1-intro">1.1 本章导读</h3>
+      <p>本章对应资料库中的「交易心理」分类，共收录 10 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c1-books">1.2 本类书目</h3>
+      <ol class="books">
+          <li>《交易心理分析》</li>
+          <li>《超越恐惧和贪婪：行为金融学与投资心理诠释》</li>
+          <li>《乌合之众·大众心理研究》</li>
+          <li>《自控力》</li>
+          <li>《正念》</li>
+          <li>《为什么你炒股赚不到钱：行为金融的投资启示》</li>
+          <li>《个人投资者交易心理》</li>
+          <li>《交易心理学：养成股票交易赢家的思维模式》</li>
+          <li>《大众心理与走势预测》</li>
+          <li>《修炼当下的力量》</li>
+      </ol>
+
+      <h3 id="c1-points">1.3 要点与来源</h3>
+        <ul class="points">
+          <li>自己是最大的敌人：上涨时贪婪驱使投机，下跌时恐惧让人只看坏消息，都不考虑基本面。<cite>《安全边际》·导言</cite></li>
+          <li>交易者死于两种致命的疾病：无知或情绪。<cite>《以交易为生》·承担多少风险</cite></li>
+          <li>交易者在连串获利后佩服自己的才华，进而漠视既定法则、进入自我摧毁模式。<cite>《以交易为生》·自我毁灭的倾向</cite></li>
+          <li>人的本性经常低估随机现象，专业数学家也常被随机性捉弄。<cite>《随机漫步的傻瓜》</cite></li>
+          <li>芒格专设第十一讲「人类误判心理学」；主张先研究失败再推导成功。<cite>《穷查理宝典》·导读/第十一讲</cite></li>
+        </ul>
+
+
+      <h3 id="c1-note">1.4 缺口说明</h3>
+      <p class="note">本分类与「常见误区」主题高度重合。上表书目多为扫描版 PDF，本次未逐本读取正文；观点均来自根目录可读文本。</p>
+
+      <div class="pager"><span></span><a href="#c2">下一篇：基本面分析 →</a></div>
+    </article>
+
+    <article class="chapter" id="c2">
+      <h2>2. 基本面分析</h2>
+      <p class="lead">财报、估值与企业价值</p>
+
+      <h3 id="c2-intro">2.1 本章导读</h3>
+      <p>本章对应资料库中的「基本面分析」分类，共收录 10 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c2-books">2.2 本类书目</h3>
+      <ol class="books">
+          <li>《肖星·财务分析与决策》</li>
+          <li>《财报就像一本故事书》</li>
+          <li>《财务呈报、报表分析与公司估值》</li>
+          <li>《估值：杠杆收购与并购》</li>
+          <li>《上市公司并购重组财务分析框架》</li>
+          <li>《上市公司财务报表解读》</li>
+          <li>《一本书读懂财报》</li>
+          <li>《一分钟财务报表分析》</li>
+          <li>《101条价值投资的经典启示》</li>
+          <li>《读懂财报》</li>
+      </ol>
+
+      <h3 id="c2-points">2.3 要点与来源</h3>
+        <ul class="points">
+          <li>把股票看作企业：买普通股时像购买一家私营公司那样着手交易。<cite>《巴菲特语录》·股票投资原理</cite></li>
+          <li>内在价值与价值错觉：价值投资以折扣买入低估证券；垃圾债券案例显示对高回报的追逐会偏离基本面。<cite>《安全边际》·导言/第一章</cite></li>
+          <li>在做出投资决定前，展望该公司 10 年以后的情形，并考察竞争优势能否持久。<cite>《巴菲特语录》·选择长期竞争力公司</cite></li>
+        </ul>
+
+
+      <h3 id="c2-note">2.4 缺口说明</h3>
+      <p class="note">《读懂财报》等书本次已提取文本但未逐章提炼观点；财报具体科目与估值公式资料本次未展开，故不补写。</p>
+
+      <div class="pager"><a href="#c1">← 上一篇：交易心理</a><a href="#c3">下一篇：基金 →</a></div>
+    </article>
+
+    <article class="chapter" id="c3">
+      <h2>3. 基金</h2>
+      <p class="lead">公募、ETF 与资产配置工具</p>
+
+      <h3 id="c3-intro">3.1 本章导读</h3>
+      <p>本章对应资料库中的「基金」分类，共收录 10 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c3-books">3.2 本类书目</h3>
+      <ol class="books">
+          <li>《共同基金常识》(10周年纪念版)</li>
+          <li>《ETF投资：从入门到精通》</li>
+          <li>《ETF全球投资指南》</li>
+          <li>《债券及债券基金精要》</li>
+          <li>《3小时快学ETF》</li>
+          <li>《买基金为自己加薪》</li>
+          <li>《共同基金入门》</li>
+          <li>《做自己的基金经理》</li>
+          <li>《一位私募总监的投资逻辑》</li>
+          <li>《ETF基金：我为什么总能跑赢大盘》</li>
+      </ol>
+
+      <h3 id="c3-points">3.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 本次可读取文本中，没有对基金品类、费率、ETF 机制的系统论述。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 本次可读取文本中，没有对基金品类、费率、ETF 机制的系统论述。。</p>
+
+      <h3 id="c3-note">3.4 缺口说明</h3>
+      <p class="note">此分类书籍多为加密或扫描版 PDF，正文未能提取；按「不补充未经资料支持的内容」原则，本类不列具体观点。</p>
+
+      <div class="pager"><a href="#c2">← 上一篇：基本面分析</a><a href="#c4">下一篇：技术分析 →</a></div>
+    </article>
+
+    <article class="chapter" id="c4">
+      <h2>4. 技术分析</h2>
+      <p class="lead">K线、成交量与图表工具</p>
+
+      <h3 id="c4-intro">4.1 本章导读</h3>
+      <p>本章对应资料库中的「技术分析」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c4-books">4.2 本类书目</h3>
+      <ol class="books">
+          <li>YTC 进阶篇 卷一～卷六（课程总览/市场分析/交易策略/交易业务/交易者成长/交易总结）</li>
+          <li>《技术分析A-Z》(第二版)</li>
+          <li>《1250均线系统法则：三线开花》</li>
+          <li>《28个技术指标速查速用》</li>
+          <li>《42天学会分时绝技》</li>
+          <li>《7步学会看盘》</li>
+          <li>《期货市场技术分析》</li>
+          <li>《股市基础知识》课件</li>
+      </ol>
+
+      <h3 id="c4-points">4.3 要点与来源</h3>
+        <ul class="points">
+          <li>「成交量越大、价格越涨」是错误看法；成交量异常放大只说明该价位人们分歧很大。<cite>《股市基础知识》·成交量篇</cite></li>
+          <li>成交量分析必须配合均线、股价趋势和 K 线，不能只看成交量。<cite>《股市基础知识》·成交量篇</cite></li>
+          <li>外盘为主动性买盘、内盘为主动性卖盘；量比为当天成交总手数与近期均值之比。<cite>《股市基础知识》·分时图篇</cite></li>
+        </ul>
+
+
+      <h3 id="c4-note">4.4 缺口说明</h3>
+      <p class="note">YTC 卷一至卷六等本次未逐卷读取；指标参数与买卖点位类内容按合规要求不纳入。</p>
+
+      <div class="pager"><a href="#c3">← 上一篇：基金</a><a href="#c5">下一篇：投资大师 →</a></div>
+    </article>
+
+    <article class="chapter" id="c5">
+      <h2>5. 投资大师</h2>
+      <p class="lead">价值投资的经典与大师思想</p>
+
+      <h3 id="c5-intro">5.1 本章导读</h3>
+      <p>本章对应资料库中的「投资大师」分类，共收录 11 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c5-books">5.2 本类书目</h3>
+      <ol class="books">
+          <li>《巴菲特语录》</li>
+          <li>《聪明的投资者》</li>
+          <li>《证券分析》</li>
+          <li>《漫步华尔街》</li>
+          <li>《金融炼金术》</li>
+          <li>《超越金融：索罗斯的哲学》</li>
+          <li>《江恩股市定律》</li>
+          <li>《华尔街幽灵》</li>
+          <li>《战胜华尔街》</li>
+          <li>《戴维斯王朝》</li>
+          <li>《穷查理宝典——芒格的投资哲学》</li>
+      </ol>
+
+      <h3 id="c5-points">5.3 要点与来源</h3>
+        <ul class="points">
+          <li>成功投资的关键：常识、纪律和耐心。<cite>《巴菲特语录》</cite></li>
+          <li>所谓冒险就是不知道自己在做什么。<cite>《巴菲特语录》·规避投资风险</cite></li>
+          <li>正确决策必须局限在能力圈内；不能界定边界的能力不是真正的能力。<cite>《穷查理宝典》·导读</cite></li>
+          <li>逆向思考：研究企业如何衰败、多数人为何失败，而非只研究如何成功。<cite>《穷查理宝典》·导读</cite></li>
+          <li>分散投资：芒格明确反对「越分散越好」，认为高度分散难产生好结果。<cite>《穷查理宝典》·分散投资</cite></li>
+        </ul>
+
+
+      <h3 id="c5-note">5.4 缺口说明</h3>
+      <p class="note">《聪明的投资者》《漫步华尔街》为扫描版，文字层不可提取，本次未采用其原文观点。</p>
+
+      <div class="pager"><a href="#c4">← 上一篇：技术分析</a><a href="#c6">下一篇：教学笔记 →</a></div>
+    </article>
+
+    <article class="chapter" id="c6">
+      <h2>6. 教学笔记</h2>
+      <p class="lead">筹码与操盘实战课堂记录</p>
+
+      <h3 id="c6-intro">6.1 本章导读</h3>
+      <p>本章对应资料库中的「教学笔记」分类，共收录 6 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c6-books">6.2 本类书目</h3>
+      <ol class="books">
+          <li>7月8日第一节·无延迟筹码课笔记</li>
+          <li>7月9日第二节·筹码结构结合把握买点</li>
+          <li>7月10日第三节·大跌之后第一波上涨寻找入场机会</li>
+          <li>7月11日第四节·主力试盘回踩黄金坑</li>
+          <li>7月12日第五节·主力洗盘结束的重要信号</li>
+          <li>7月13日第六节·主力洗盘结束的重要信号</li>
+      </ol>
+
+      <h3 id="c6-points">6.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 本分类为课堂笔记 PDF，内容为具体买卖时点教学，按合规要求不纳入教程正文。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 本分类为课堂笔记 PDF，内容为具体买卖时点教学，按合规要求不纳入教程正文。。</p>
+
+      <h3 id="c6-note">6.4 缺口说明</h3>
+      <p class="note">本次未读取这些笔记正文；其中涉及具体买卖点位的内容不属于知识科普范畴，故不展开。</p>
+
+      <div class="pager"><a href="#c5">← 上一篇：投资大师</a><a href="#c7">下一篇：理财规划 →</a></div>
+    </article>
+
+    <article class="chapter" id="c7">
+      <h2>7. 理财规划</h2>
+      <p class="lead">财富积累与人生财务安排</p>
+
+      <h3 id="c7-intro">7.1 本章导读</h3>
+      <p>本章对应资料库中的「理财规划」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c7-books">7.2 本类书目</h3>
+      <ol class="books">
+          <li>《巴比伦富翁》</li>
+          <li>《克罗谈投资策略》</li>
+          <li>《30年后，你拿什么养活自己》</li>
+          <li>《100位顶尖投资家的理财智慧》</li>
+          <li>《35岁前要上的33堂理财课》</li>
+          <li>《FQ财商》</li>
+          <li>《一分钟百万富翁》</li>
+          <li>《低风险理财让你赚100万的投资技巧》</li>
+      </ol>
+
+      <h3 id="c7-points">7.3 要点与来源</h3>
+        <ul class="points">
+          <li>生活中所有的回报，无论是财富、人际关系，还是知识，都来自复利。<cite>《纳瓦尔宝典》·第一章</cite></li>
+          <li>获得财富的途径是为社会提供有需求但无从获得的东西，并实现规模化。<cite>《纳瓦尔宝典》·第一章</cite></li>
+        </ul>
+
+
+      <h3 id="c7-note">7.4 缺口说明</h3>
+      <p class="note">《纳瓦尔宝典》讲财富创造，与证券投资有区别；引用时保留其原语境，未套用到具体产品。</p>
+
+      <div class="pager"><a href="#c6">← 上一篇：教学笔记</a><a href="#c8">下一篇：综合投资 →</a></div>
+    </article>
+
+    <article class="chapter" id="c8">
+      <h2>8. 综合投资</h2>
+      <p class="lead">跨市场的投资通识与经典书单</p>
+
+      <h3 id="c8-intro">8.1 本章导读</h3>
+      <p>本章对应资料库中的「综合投资」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c8-books">8.2 本类书目</h3>
+      <ol class="books">
+          <li>《30部必读的投资学经典》</li>
+          <li>《50部必读的投资经典》</li>
+          <li>《88条股市老经验》</li>
+          <li>《88种股市陷阱》</li>
+          <li>《12套交易理论》</li>
+          <li>《90个交易公式》</li>
+          <li>《100个世界著名企业投资故事》</li>
+          <li>《纳瓦尔宝典》</li>
+      </ol>
+
+      <h3 id="c8-points">8.3 要点与来源</h3>
+        <ul class="points">
+          <li>世界上不存在确保成功的神奇公式；本书最多提高「冒有限风险而获得投资成功的可能性」。<cite>《安全边际》·导言</cite></li>
+          <li>投资者只要能够避免大的错误，就很少再需要做其它事情。<cite>《巴菲特语录》</cite></li>
+        </ul>
+
+
+      <h3 id="c8-note">8.4 缺口说明</h3>
+      <p class="note">《88种股市陷阱》等为加密 PDF，正文未提取；公式、陷阱清单类内容本次未纳入。</p>
+
+      <div class="pager"><a href="#c7">← 上一篇：理财规划</a><a href="#c9">下一篇：炒股入门 →</a></div>
+    </article>
+
+    <article class="chapter" id="c9">
+      <h2>9. 炒股入门</h2>
+      <p class="lead">看盘基础与实操入门</p>
+
+      <h3 id="c9-intro">9.1 本章导读</h3>
+      <p>本章对应资料库中的「炒股入门」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c9-books">9.2 本类书目</h3>
+      <ol class="books">
+          <li>股市操练大全 第一册～第十册</li>
+          <li>《7天成为炒股高手》</li>
+          <li>《7步入门学炒股》</li>
+          <li>《N字操盘法》</li>
+          <li>《天才机械操盘术》</li>
+          <li>《81句炒股口诀》</li>
+          <li>《股市基础知识》课件</li>
+          <li>《中国股市历史》课件</li>
+      </ol>
+
+      <h3 id="c9-points">9.3 要点与来源</h3>
+        <ul class="points">
+          <li>炒股前有三问：心理能否承受风险、知识与技分析是否过关、过程中需注意什么。<cite>《股市基础知识》·PPT</cite></li>
+          <li>公司开会都会安排在三点闭市之后——课件以此描述 2007 年全民炒股的氛围。<cite>《中国股市历史》·PPT</cite></li>
+        </ul>
+
+
+      <h3 id="c9-note">9.4 缺口说明</h3>
+      <p class="note">两份课件含具体买卖点位与「稳赚不赔」式表述，已剔除；《中国股市历史》数据为课件自述、未独立核实。</p>
+
+      <div class="pager"><a href="#c8">← 上一篇：综合投资</a><a href="#c10">下一篇：经济学 →</a></div>
+    </article>
+
+    <article class="chapter" id="c10">
+      <h2>10. 经济学</h2>
+      <p class="lead">宏观、危机与市场史</p>
+
+      <h3 id="c10-intro">10.1 本章导读</h3>
+      <p>本章对应资料库中的「经济学」分类，共收录 9 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c10-books">10.2 本类书目</h3>
+      <ol class="books">
+          <li>《1929年大崩盘》</li>
+          <li>《1907年金融大恐慌》</li>
+          <li>《伟大的博弈》</li>
+          <li>《金融学》</li>
+          <li>《金融怪杰》</li>
+          <li>《新金融怪杰》</li>
+          <li>《1997香港金融保卫战》</li>
+          <li>《通向金融王国的自由之路》</li>
+          <li>《中国股市历史》课件</li>
+      </ol>
+
+      <h3 id="c10-points">10.3 要点与来源</h3>
+        <ul class="points">
+          <li>如果失败的代价过于沉重、难以承受，那么成功的概率多高根本无关紧要。<cite>《随机漫步的傻瓜》·第一篇</cite></li>
+          <li>课件记录 1904–1941 年上海橡胶股票交易中的人为操纵、浮夸宣传、饥饿营销、疯狂杠杆。<cite>《中国股市历史》·PPT</cite></li>
+        </ul>
+
+
+      <h3 id="c10-note">10.4 缺口说明</h3>
+      <p class="note">《1929年大崩盘》《伟大的博弈》等为扫描版 PDF，本次未读取正文；历史数据仅作背景参考。</p>
+
+      <div class="pager"><a href="#c9">← 上一篇：炒股入门</a><a href="#c11">下一篇：短线交易 →</a></div>
+    </article>
+
+    <article class="chapter" id="c11">
+      <h2>11. 短线交易</h2>
+      <p class="lead">日内与超短线技法</p>
+
+      <h3 id="c11-intro">11.1 本章导读</h3>
+      <p>本章对应资料库中的「短线交易」分类，共收录 9 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c11-books">11.2 本类书目</h3>
+      <ol class="books">
+          <li>《短线交易大师：工具和策略》</li>
+          <li>《短线是银》系列(之一～之八)</li>
+          <li>《T+0分时图交易技巧大全》</li>
+          <li>《T+0战法从入门到精通》</li>
+          <li>《7步学会炒短线》</li>
+          <li>《当冲高手》</li>
+          <li>《外汇短线交易的24堂精品课》</li>
+          <li>《短线交易秘诀》</li>
+          <li>《10步秒杀黑马股》</li>
+      </ol>
+
+      <h3 id="c11-points">11.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 本分类以具体买卖技法为主，按合规要求不纳入操作建议；可读文本中缺乏可引用的概念性论述。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 本分类以具体买卖技法为主，按合规要求不纳入操作建议；可读文本中缺乏可引用的概念性论述。。</p>
+
+      <h3 id="c11-note">11.4 缺口说明</h3>
+      <p class="note">本次未读取这些书籍正文；短线点位、战法类内容不属于本教程范围。</p>
+
+      <div class="pager"><a href="#c10">← 上一篇：经济学</a><a href="#c12">下一篇：波段操作 →</a></div>
+    </article>
+
+    <article class="chapter" id="c12">
+      <h2>12. 波段操作</h2>
+      <p class="lead">趋势与中线的持有方法</p>
+
+      <h3 id="c12-intro">12.1 本章导读</h3>
+      <p>本章对应资料库中的「波段操作」分类，共收录 9 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c12-books">12.2 本类书目</h3>
+      <ol class="books">
+          <li>《趋势交易法》(鹿希武)</li>
+          <li>《趋势跟踪》(卡沃尔)</li>
+          <li>《高明的波段交易师》</li>
+          <li>《中线为王：波段操作技巧》</li>
+          <li>《以趋势交易为生》</li>
+          <li>《伟大的趋势交易》</li>
+          <li>《在波段中赚钱》</li>
+          <li>《T+0波段操作入门与实战技巧》</li>
+          <li>《三步掌握波段买卖》</li>
+      </ol>
+
+      <h3 id="c12-points">12.3 要点与来源</h3>
+        <ul class="points">
+          <li>《走进我的交易室》批评「亏了钱就想做长线，期望时间会拯救他们」，并写下「最初的亏损是最便宜的亏损」。<cite>《走进我的交易室》·第7章</cite></li>
+        </ul>
+
+
+      <h3 id="c12-note">12.4 缺口说明</h3>
+      <p class="note">波段类书籍本次未逐本读取；上条观点来自可读文本，用于说明「长期≠掩盖亏损」的边界。</p>
+
+      <div class="pager"><a href="#c11">← 上一篇：短线交易</a><a href="#c13">下一篇：每日复盘 →</a></div>
+    </article>
+
+    <article class="chapter" id="c13">
+      <h2>13. 每日复盘</h2>
+      <p class="lead">复盘记录与图片资料</p>
+
+      <h3 id="c13-intro">13.1 本章导读</h3>
+      <p>本章对应资料库中的「每日复盘」分类，共收录 1 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c13-books">13.2 本类书目</h3>
+      <ol class="books">
+          <li>复盘图片(子目录)</li>
+      </ol>
+
+      <h3 id="c13-points">13.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 本分类仅含复盘图片，无正文文本可供提炼。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 本分类仅含复盘图片，无正文文本可供提炼。。</p>
+
+      <h3 id="c13-note">13.4 缺口说明</h3>
+      <p class="note">本次未读取图片内容，不补写任何观点。</p>
+
+      <div class="pager"><a href="#c12">← 上一篇：波段操作</a><a href="#c14">下一篇：缠论 →</a></div>
+    </article>
+
+    <article class="chapter" id="c14">
+      <h2>14. 缠论</h2>
+      <p class="lead">缠中说禅理论体系</p>
+
+      <h3 id="c14-intro">14.1 本章导读</h3>
+      <p>本章对应资料库中的「缠论」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c14-books">14.2 本类书目</h3>
+      <ol class="books">
+          <li>《缠中说禅：教你炒股票108课》(文字插图版/配图版)</li>
+          <li>《缠论解析：缠中说禅技术理论图解》</li>
+          <li>《缠中说禅全集》(3157页)</li>
+          <li>《教你炒股票108课学习大纲》</li>
+          <li>《K均交易法》</li>
+          <li>《MACD实战操盘用法研究：基于传统技术和缠论对比》</li>
+          <li>《中枢扩张与扩展的异同点》</li>
+          <li>《全球第一博客——缠中说禅全文及回复》</li>
+      </ol>
+
+      <h3 id="c14-points">14.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 本分类以具体买卖结构与点位教学为主，按合规要求不纳入操作建议。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 本分类以具体买卖结构与点位教学为主，按合规要求不纳入操作建议。。</p>
+
+      <h3 id="c14-note">14.4 缺口说明</h3>
+      <p class="note">注：本机另有缠论K线应用项目(E:\chan-kline-app)，但其中内容不属于本资料库分类，本页未引用。</p>
+
+      <div class="pager"><a href="#c13">← 上一篇：每日复盘</a><a href="#c15">下一篇：其他 →</a></div>
+    </article>
+
+    <article class="chapter" id="c15">
+      <h2>15. 其他</h2>
+      <p class="lead">规则、定律与跨领域杂项</p>
+
+      <h3 id="c15-intro">15.1 本章导读</h3>
+      <p>本章对应资料库中的「其他」分类，共收录 7 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c15-books">15.2 本类书目</h3>
+      <ol class="books">
+          <li>《21条颠扑不破的交易真理》</li>
+          <li>《14种市场法则与差价技术批判》</li>
+          <li>《ACD逻辑交易法》</li>
+          <li>《AH股溢价之谜解析》</li>
+          <li>《3G资本帝国》</li>
+          <li>《600位富商的经营之道》</li>
+          <li>《MBA教不了的创富课》</li>
+      </ol>
+
+      <h3 id="c15-points">15.3 要点与来源</h3>
+        <p class="empty">本类暂无可引用的正文观点： 大卫·李嘉图之外的市场规律类书目较多，本次未逐本读取；可引用观点有限。。</p>
+        <p class="empty">本类暂无可引用的正文观点： 大卫·李嘉图之外的市场规律类书目较多，本次未逐本读取；可引用观点有限。。</p>
+
+      <h3 id="c15-note">15.4 缺口说明</h3>
+      <p class="note">本分类为杂项合集，未逐本读取正文，故不展开具体观点。</p>
+
+      <div class="pager"><a href="#c14">← 上一篇：缠论</a><a href="#c16">下一篇：期货期权 →</a></div>
+    </article>
+
+    <article class="chapter" id="c16">
+      <h2>16. 期货期权</h2>
+      <p class="lead">期货、期权与外汇交易</p>
+
+      <h3 id="c16-intro">16.1 本章导读</h3>
+      <p>本章对应资料库中的「期货期权」分类，共收录 9 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c16-books">16.2 本类书目</h3>
+      <ol class="books">
+          <li>《期货市场技术分析》</li>
+          <li>《外汇交易圣经》</li>
+          <li>《2周攻克期权策略》</li>
+          <li>《3小时快学期权》</li>
+          <li>《28条期货交易法则》</li>
+          <li>《1000%的男人：期货冠军》</li>
+          <li>《专业商品交易者》(斯坦利·克罗)</li>
+          <li>《外汇交易三部曲》</li>
+          <li>《黄金高胜算交易》</li>
+      </ol>
+
+      <h3 id="c16-points">16.3 要点与来源</h3>
+        <ul class="points">
+          <li>交易是「负和游戏」：赢家所得小于输家损失，佣金与滑移价差是不可避免的负担。<cite>《以交易为生》·负和游戏</cite></li>
+          <li>赌场轮盘约有 3%–6% 抽头；一笔 10 美元赌局经经纪人安排，输家付 13、赢家得 7。<cite>《以交易为生》·负和游戏</cite></li>
+        </ul>
+
+
+      <h3 id="c16-note">16.4 缺口说明</h3>
+      <p class="note">期货期权类书籍本次未逐本读取；上条观点来自可读文本，用于说明交易成本，不构成交易建议。</p>
+
+      <div class="pager"><a href="#c15">← 上一篇：其他</a><a href="#c17">下一篇：量化交易 →</a></div>
+    </article>
+
+    <article class="chapter" id="c17">
+      <h2>17. 量化交易</h2>
+      <p class="lead">系统交易、概率与博弈</p>
+
+      <h3 id="c17-intro">17.1 本章导读</h3>
+      <p>本章对应资料库中的「量化交易」分类，共收录 8 本（条）资料。下面先列书目，再给出本次从可读文本中提取的要点与出处，最后说明资料缺口。</p>
+
+      <h3 id="c17-books">17.2 本类书目</h3>
+      <ol class="books">
+          <li>《精明交易者：系统交易指南》</li>
+          <li>《创建自己的交易系统》</li>
+          <li>《制胜交易系统》</li>
+          <li>《交易状态分析：波动性的概率分析》</li>
+          <li>《伟大的博弈》</li>
+          <li>《博弈论的诡计》</li>
+          <li>《与羊群博弈》</li>
+          <li>《中长期趋势系统交易》</li>
+      </ol>
+
+      <h3 id="c17-points">17.3 要点与来源</h3>
+        <ul class="points">
+          <li>塔勒布以黑天鹅与稀有事件说明：随机性在市场中被系统性低估。<cite>《随机漫步的傻瓜》·第一篇</cite></li>
+          <li>卡拉曼称「数学等式或计算机程序无法带来成功的投资」，强调理解规则背后的原理。<cite>《安全边际》·导言</cite></li>
+        </ul>
+
+
+      <h3 id="c17-note">17.4 缺口说明</h3>
+      <p class="note">量化类书籍本次未逐本读取；上两条观点来自可读文本，用于说明概率与模型的边界。</p>
+
+      <div class="pager"><a href="#c16">← 上一篇：期货期权</a><span>已是最后一章</span></div>
+    </article>
+
+    <section class="docinfo" id="sources" style="padding:24px 0;">
+      <h2 style="font-size:22px;">附：资料说明</h2>
+      <h3>一、已读取并用于本页观点的资料</h3>
+      <table>
+        <tr><th>资料</th><th>用于章节</th></tr>
+        <tr><td>《安全边际》塞思·卡拉曼</td><td>交易心理、基本面分析、综合投资、量化交易</td></tr>
+        <tr><td>《巴菲特语录》</td><td>基本面分析、投资大师、综合投资</td></tr>
+        <tr><td>《穷查理宝典——芒格的投资哲学》</td><td>交易心理、投资大师</td></tr>
+        <tr><td>《以交易为生》</td><td>交易心理、期货期权</td></tr>
+        <tr><td>《走进我的交易室》</td><td>交易心理、波段操作</td></tr>
+        <tr><td>《随机漫步的傻瓜》</td><td>交易心理、经济学、量化交易</td></tr>
+        <tr><td>《纳瓦尔宝典》</td><td>理财规划、综合投资</td></tr>
+        <tr><td>《股市基础知识》课件</td><td>技术分析、炒股入门</td></tr>
+        <tr><td>《中国股市历史》课件</td><td>炒股入门、经济学</td></tr>
+      </table>
+      <h3>二、资料冲突与处理</h3>
+      <table>
+        <tr><th>冲突点</th><th>本页处理</th></tr>
+        <tr><td>分散投资：芒格反对「越分散越好」</td><td>如实呈现原话，不给配置比例</td></tr>
+        <tr><td>「长期」：长期视角 vs 批评「亏钱做长线」</td><td>两者并列，区分视角与掩盖亏损</td></tr>
+        <tr><td>课件含具体买卖点位与收益承诺式表述</td><td>只取概念性定义，剔除操作建议</td></tr>
+        <tr><td>历史课件数据为自述、未核实</td><td>标明未独立核实，不作精确数据引用</td></tr>
+      </table>
+      <h3>三、资料缺口</h3>
+      <p>《漫步华尔街》《聪明的投资者》《共同基金常识》等为扫描版或加密 PDF，正文未能提取；基金、短线、缠论、量化等分类本次未逐本读取正文。以上均在对应章节中明示，未按常识补写。</p>
+      <div class="disclaimer"><b>免责声明：</b>本页为资料整理与教学化改写，不构成任何投资建议、买卖推荐或收益承诺。资料观点不代表本页立场，市场有风险，决策请独立判断并自行承担后果。</div>
+    </section>
+  </main>
+</div>
+
+<div class="utilbar">
+  <button type="button" id="themeBtn" title="主题：跟随系统 / 亮色 / 暗色">主题</button>
+  <button type="button" id="installBtn" title="把教程装到手机桌面">装桌面</button>
+</div>
+
+<script>
+(function(){
+  /* 主题切换：auto -> light -> dark 循环，持久化到 localStorage */
+  var KEY = 'invest.theme';
+  var ORDER = ['auto','light','dark'];
+  var LABEL = {auto:'主题·跟随',light:'主题·亮',dark:'主题·暗'};
+  var btn = document.getElementById('themeBtn');
+  function current(){
+    try{ return localStorage.getItem(KEY) || 'auto'; }catch(e){ return 'auto'; }
+  }
+  function apply(p){
+    var light = !!(window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.dataset.theme = p === 'auto' ? (light ? 'light' : 'dark') : p;
+    btn.textContent = LABEL[p];
+    document.querySelector('meta[name="theme-color"]').setAttribute('content',
+      document.documentElement.dataset.theme === 'dark' ? '#0b0e14' : '#f5f7fa');
+  }
+  apply(current());
+  btn.addEventListener('click', function(){
+    var next = ORDER[(ORDER.indexOf(current()) + 1) % ORDER.length];
+    try{ localStorage.setItem(KEY, next); }catch(e){}
+    apply(next);
+  });
+
+  /* 装桌面：优先用 beforeinstallprompt，否则提示浏览器菜单路径 */
+  var deferred = null, installBtn = document.getElementById('installBtn');
+  window.addEventListener('beforeinstallprompt', function(e){
+    e.preventDefault(); deferred = e; installBtn.title = '安装到手机桌面';
+  });
+  installBtn.addEventListener('click', function(){
+    if (deferred){
+      deferred.prompt();
+      deferred.userChoice.then(function(){ deferred = null; });
+      return;
+    }
+    var ua = navigator.userAgent || '';
+    var tip = /iPhone|iPad|iPod/i.test(ua)
+      ? '请在 Safari 底部「分享」→「添加到主屏幕」'
+      : '请在浏览器右上角菜单 →「安装应用 / 添加到主屏幕」';
+    alert(tip + '\n（需通过 https 链接打开）');
+  });
+})();
+</script>
+<script>
+(function(){
+  var mb=document.getElementById('menuBtn'), side=document.getElementById('side');
+  mb.addEventListener('click',function(){ side.classList.toggle('open'); });
+  side.addEventListener('click',function(e){ if(e.target.tagName==='A'){ side.classList.remove('open'); } });
+})();
+</script>
+
+</body>
+</html>

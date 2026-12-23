@@ -1,0 +1,29 @@
+# 本地大数据与运行产物
+数据源/
+.tmp/
+dist/
+data/
+holdings/
+__pycache__/
+*.pyc
+*.pyo
+.workbuddy/
+
+# 密钥、证书与私有配置
+tools/certs/
+tools/dispatcher.json
+tools/wecom.json
+tools/phone_url.txt
+tools/datasources.json
+tools/chan.txt
+*.key
+*.crt
+*.pem
+*.csr
+*.srl
+
+# 二进制工具与日志
+tools/*.exe
+tools/*.msi
+tools/*.log
+*.log

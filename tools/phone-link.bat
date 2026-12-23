@@ -1,0 +1,6 @@
+@echo off
+REM  Print the current phone URL (Tailscale MagicDNS name), and copy it.
+REM  Works on WiFi, 5G, anywhere - as long as Tailscale is logged in on the phone.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ts='C:\Program Files\Tailscale\tailscale.exe'; if(-not (Test-Path $ts)){Write-Host 'Tailscale is not installed.' -ForegroundColor Red; exit}; $j = (& $ts status --json 2>$null) | ConvertFrom-Json; if($j.BackendState -ne 'Running'){Write-Host 'Tailscale is not running or not logged in.' -ForegroundColor Red; exit}; $d = ($j.Self.DNSName).TrimEnd('.'); if(-not $d){Write-Host 'No MagicDNS name. Enable MagicDNS in the Tailscale admin console.' -ForegroundColor Red; exit}; $u = 'https://' + $d + ':8443/kline.html'; Write-Host ''; Write-Host 'Tailscale URLs (tailnet only, same account):' -ForegroundColor Cyan; Write-Host ('  chan-kline       ' + $u) -ForegroundColor Green; Write-Host ('  DeepSeek Harness https://' + $d + ':3444/') -ForegroundColor Green; Write-Host ('  WeKnora          https://' + $d + ':8444/') -ForegroundColor Green; Set-Clipboard -Value $u; Write-Host ''; Write-Host 'chan-kline link copied. Tailscale must be on, on the phone.' -ForegroundColor DarkGray"
+echo.
+pause

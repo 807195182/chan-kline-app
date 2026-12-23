@@ -1,0 +1,7 @@
+{
+  "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=群机器人key（填了就走群机器人，优先于下面四项）",
+  "corp_id": "ww... 企业微信「我的企业」企业ID（可选）",
+  "agent_id": "1000002 自建应用 AgentId（可选）",
+  "secret": "自建应用 Secret（可选）",
+  "touser": "你自己的企业微信 UserID（可选）"
+}
