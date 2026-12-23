@@ -27842,7 +27842,12 @@ const ms = merged[sa.i], me = merged[eb.i];
     }
     if (!R || !st || !bars || !bars.length || !ITEMS || !ITEMS.length) return null;
     const n = bars.length, lastK = n - 1, px = bars[lastK].c;
-    const segs = ITEMS;
+    // 线段级推演也必须纳入「进行中的线段」候选：它尚未被特征序列分型确认，
+    // 只能用于提示离开/回抽正在形成，不能单独确认三买或三卖。
+    const segTailOn = L === 'seg' && !!(R.pendingSeg && R.pendingSeg.start != null);
+    const segs = (segTailOn
+      ? ITEMS.concat([{ start: R.pendingSeg.start, end: R.pendingSeg.ext, dir: R.pendingSeg.dir, pending: true }])
+      : ITEMS);
     // 走势类型只有线段级才有（buildTrends 建在段上）；笔级别没有走势类型，四档直接挂在最近笔中枢上
     const trs = L === 'seg' ? (R.segTrends || []) : [];
     const tr = trs.length ? trs[trs.length - 1] : null;
@@ -27852,7 +27857,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     const ongoing = L === 'bi'
       ? (biTailOn || !!(R.pendingBi && R.pendingBi.length)
         || !!(segs.length && segs[segs.length - 1] && segs[segs.length - 1].pending))
-      : (st.trend ? st.trend.ongoing : (tr ? tr.e >= segs.length - 1 : false));
+      : (segTailOn || (st.trend ? st.trend.ongoing : (tr ? tr.e >= ITEMS.length - 1 : false)));
     // 中枢取「图上正在画的那一套」（图例里选中的算法），且必须落在本走势内——
     // 走势刚切换时，最后一个中枢常常已经是下一个走势的，拿它当确认线会错位。
     const fcTierKey = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
@@ -27909,10 +27914,14 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 做结构判定必须先按它覆盖的笔重新取极值，否则 `sg.hi > ZG` 恒 false、三买永远判不出来。
     const segExt = it => {
       if (L === 'bi') return { hi: it.hi, lo: it.lo };   // 笔自带区间极值
+      // segments / pendingSeg 的 start、end 都是 segBis 下标，不能用 bis；
+      // segBis 才是线段划分实际使用的 withPendingTail 后笔序列。
+      const SB = (R && R.segBis) || segBis || bis;
       let hi = -Infinity, lo = Infinity;
-      for (let k = it.start; k <= it.end && k < bis.length; k++) {
-        if (bis[k].hi > hi) hi = bis[k].hi;
-        if (bis[k].lo < lo) lo = bis[k].lo;
+      for (let k = it.start; k <= it.end && k < SB.length; k++) {
+        if (!SB[k]) continue;
+        if (SB[k].hi > hi) hi = SB[k].hi;
+        if (SB[k].lo < lo) lo = SB[k].lo;
       }
       return { hi, lo };
     };
@@ -27926,13 +27935,19 @@ const ms = merged[sa.i], me = merged[eb.i];
       }
       if (brk.lv >= 0) {
         const p = segs[brk.lv + 1];
-        if (!p || (brk.lv >= segs.length - 1 && ongoing)) brk.pending = true;   // 还在离开，回抽段没出现
-        else {
+        if (!p) brk.pending = true;   // 离开段后尚无回抽段
+        else if (p.pending) {
+          // 进行中的回抽段只展示当前区间，不允许提前确认三买/三卖。
+          const pe = segExt(p);
+          brk.pl = brk.lv + 1; brk.plHi = pe.hi; brk.plLo = pe.lo;
+          brk.ok = false;
+          brk.pending = true;
+        } else {
           const pe = segExt(p);
           brk.pl = brk.lv + 1; brk.plHi = pe.hi; brk.plLo = pe.lo;
           brk.ok = brk.dir === 'up' ? (pe.lo > ZG) : (pe.hi < ZD);
           // 回抽段就是最后一段且还在走、又没重新进区间 → 三买/三卖「待确认」
-          brk.pending = !brk.ok && brk.pl >= segs.length - 1 && ongoing;
+          brk.pending = !brk.ok && brk.pl >= ITEMS.length - 1 && ongoing;
         }
       }
       // 中枢就是最后几段、后面还没有新段：价格已在中枢之外时，只能算「正在离开、等回抽」，
