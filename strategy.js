@@ -71,9 +71,12 @@
   // 按当前中枢状态取档：与主图 applyTierAnalysis、notify_scan.js 同口径。
   function withTier(summary, tier) {
     var t = summary && summary.tiers && tier && summary.tiers[tier];
-    if (!t || tier === 'plain') return summary;
+    if (!t) return summary;
     var o = {}, k;
     for (k in summary) if (Object.prototype.hasOwnProperty.call(summary, k)) o[k] = summary[k];
+    // 同时切换中枢区间和由该中枢推导的背驰/买卖点/走势，避免策略混用不同档位。
+    if (t.biZs) o.biZs = t.biZs;
+    if (t.segZs) o.segZs = t.segZs;
     o.biBS = t.biBS || []; o.segBS = t.segBS || [];
     o.biBei = t.biBei || []; o.segBei = t.segBei || [];
     if (t.trends) o.segTrends = t.trends;
@@ -92,7 +95,12 @@
   // score 只用于选股结果排序（越大越靠前），不参与"是否命中"。
   var RULES = {
     0: function (ctx) {
-      var s = ctx.summary, b = U.last(s.segBei);
+      var s = ctx.summary;
+      // buildBeiPairs 也会输出「延续」读数；它不是背驰，不能作为方案 0 的触发信号。
+      var validBei = (s.segBei || []).filter(function (x) {
+        return x && x.verdict && x.verdict.kind !== '延续';
+      });
+      var b = U.last(validBei);
       var seg = b && Array.isArray(s.segIt) ? s.segIt[b.c] : null;
       if (seg && isFinite(+seg.eK) && ctx.nK - seg.eK >= 0 && ctx.nK - seg.eK <= 5) {
         return { hit: true, why: '段级背驰刚出现（近 5 根内）', score: 5 };
@@ -138,7 +146,7 @@
       return { hit: false, why: '价格不在中枢内部' };
     },
     7: function (ctx) {
-      var s = ctx.summary, has1 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B1|B1c)$/);
+      var s = ctx.summary, has1 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B1|BP)$/);
       var has2 = U.hasType((s.biBS || []).concat(s.segBS || []), /^B2$/);
       var has3 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B3|B23)$/);
       var n = (has1 ? 1 : 0) + (has2 ? 1 : 0) + (has3 ? 1 : 0);
