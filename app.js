@@ -9092,14 +9092,20 @@ const ms = merged[sa.i], me = merged[eb.i];
         // 与 drawSegPending 保持同一终点价格口径：横坐标取扫描到的极值K线，
         // 纵坐标取末端笔自身的 hi/lo，避免悬停线与实际绘制虚线错位。
         const endPxP = dirUpP ? bep.hi : bep.lo;
-        const sKp = m0p.s, eKp = eBarP.s, y1p = gy(endPxP);
-        if (eKp > sKp && idx >= sKp && idx <= eKp) {
-          const lyp = y0p + (y1p - y0p) * ((idx - sKp) / (eKp - sKp));
-          const dp = Math.abs(y - lyp);
-          if (dp < bestD) {
-            best = { o: { start: segPending.start, end: segPending.ext, dir: segPending.dir, pend: true },
-                     isSeg: true, i: segments.length, pend: true };
-            bestD = dp;
+        // 绘图端点取合并K线中心；悬停也直接按屏幕横坐标插值，避免把合并K线
+        // 的原始起始下标当作线段端点，导致包含K线较多时命中区域与虚线错位。
+        if (typeof gxAt === 'function' && Number.isFinite(gcw)) {
+          const x1p = (gxAt(m0p.s) + gxAt(m0p.e) + gcw) / 2;
+          const x2p = (gxAt(eBarP.s) + gxAt(eBarP.e) + gcw) / 2;
+          const y1p = gy(endPxP);
+          if (x2p > x1p && x >= x1p && x <= x2p) {
+            const lyp = y0p + (y1p - y0p) * ((x - x1p) / (x2p - x1p));
+            const dp = Math.abs(y - lyp);
+            if (dp < bestD) {
+              best = { o: { start: segPending.start, end: segPending.ext, dir: segPending.dir, pend: true },
+                       isSeg: true, i: segments.length, pend: true };
+              bestD = dp;
+            }
           }
         }
       }
