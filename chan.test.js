@@ -864,7 +864,7 @@ describe('⑧ 一类买卖点：a/c比较、两个中枢、历史不消失', () 
       bsItem('down', 12.5, 10.5, 4, 1),
     ];
     const beis = { trend: new Set(), tentative: new Set(), pan: new Set() };
-    const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3' };
+    const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3', stopIdx: 4 };
     expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3' && p.bi === 4)).toBe(true);
     expect(CC.buildBS(items, [{ ...z, level: 2 }], [], [], beis).some(p => p.type === 'B3')).toBe(false);
     items[4].lo = 9.8;
