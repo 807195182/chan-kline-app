@@ -28127,6 +28127,18 @@ const ms = merged[sa.i], me = merged[eb.i];
         { name: '盘整线', v: Number.isFinite(+ZG) ? ZG : NaN, note: '重回区间即盘整' },
         { name: '反趋势', v: trPrev && Number.isFinite(+trPrev.hi) ? trPrev.hi : (Number.isFinite(+GG) ? GG : NaN), note: '越过即反趋势' }]
     });
+    // 没有本级别中枢时，不展示依赖 ZG/ZD 的四档买卖点分类与目标投影。
+    // 趋势方向/走势终完美等不依赖中枢的内容仍由下方保留。
+    if (!zs) {
+      B.length = 0;
+      push({ key: 'ext', no: '1', cls: '', short: '中枢未形成',
+        title: '当前走势内暂无有效中枢 · 暂不判断三买 / 三卖',
+        theo: '等待本级别中枢形成',
+        cond: '先等待本级别形成可确认的中枢；在 ZG / ZD 尚不存在时，不用价格位置推断三买、三卖或中枢延伸。',
+        next: '继续观察笔 / 线段结构及走势方向；中枢形成后，再按所选中枢口径判断离开、第一次回抽与买卖点。',
+        act: '当前不提供中枢确认线、等幅投影或三买 / 三卖结论。',
+        color: 'rgba(150,168,192,.9)', levels: [] });
+    }
     // 当前档：结构判据优先（三买/三卖成立 → 那一档），其次背驰接管，最后按位置回到延伸档。
     // 旧版只看「价在 ZG 上方/下方」，价格还没回抽就先判三买，是把「位置」当「结构」。
     let actKey;
@@ -28140,7 +28152,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     const revLo = (trPrev && Number.isFinite(+trPrev.lo)) ? +trPrev.lo : (Number.isFinite(+DD) ? +DD : NaN);
     // 每一档的「临界点」：写清什么条件下它会翻到哪一档，而不是只给条件描述
     const F = {
-      ext: (leaveDir === 'up')
+      ext: !zs ? '本级别中枢形成后，再判断离开方向与第一次回抽' : (leaveDir === 'up')
         ? '回抽不跌回 ' + f2(ZG) + ' → 第 2 档（三买）；反抽升回 ' + f2(ZD) + ' → 只是延伸；同向出现背驰 → 第 4 档'
         : (leaveDir === 'down'
           ? '反抽不升回 ' + f2(ZD) + ' → 第 3 档（三卖）；回抽跌破 ' + f2(ZG) + ' → 只是延伸；同向出现背驰 → 第 4 档'
@@ -28168,7 +28180,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 原因按「被否掉的那一档的临界价位」判：价格反向越界说明该档的结构前提没了；
     // 同向越界越过目标价位说明该档被更强的走势替代。
     let switched = '';
-    if (fcPrev && fcPrev.key !== actKey) {
+    if (zs && fcPrev && fcPrev.key !== actKey) {
       const from = B.find(b => b.key === fcPrev.key);
       const fz = FC_FAIL[fcPrev.key];
       let reason = '结构前提消失';
@@ -28190,7 +28202,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       });
       if (fcHistory.length > FC_HIST_MAX) fcHistory = fcHistory.slice(-FC_HIST_MAX);
     }
-    fcPrev = { key: actKey, title: active.title };
+    fcPrev = zs ? { key: actKey, title: active.title } : null;
     // ── 区间套（14 课「精确大转折点寻找程序定理」）：本级别定骨架 → 次级别定位置 → 次次级别定扳机。
     // 只用页面已有的周期状态：次级别取 periodStates（后台渐进填充），次次级别用本级别笔中枢。
     // 共振不是「多一个指标」，而是同一结论在不同级别上都被结构确认；级别不一致时不放大仓位。
@@ -28203,7 +28215,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       const LX = L;
       const L = [];
       L.push({ key: 'self', lv: (LX === 'bi' ? '笔级别 · 笔中枢' : '线段级别 · 线段中枢'), ttl: '本级别 · 定骨架',
-        ZG, ZD, pos, ok: true, act: active.no + ' ' + active.title.replace(/<[^>]+>/g, '') });
+        ZG, ZD, pos: zs ? pos : '—', ok: !!zs, act: zs ? (active.no + ' ' + active.title.replace(/<[^>]+>/g, '')) : '本级别中枢尚未形成，暂不作区间套确认' });
       if (LX === 'bi') {
         // 笔级别的「大一级别」就是线段：用它定方向，低级别（更细周期）本页没有数据，不硬凑
         const hz = zsSeg;
@@ -28235,6 +28247,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (LX === 'seg') L.push({ key: 'bi', lv: '笔级别 · 笔中枢', ttl: '次次级别 · 定扳机',
         ZG: zsBi ? zsBi.ZG : NaN, ZD: zsBi ? zsBi.ZD : NaN, pos: biPos, ok: !!zsBi,
         act: zsBi ? (biPos === pos ? '与本级别同侧' : '与本级别不同侧') : '笔中枢未成形' });
+      // 没有本级别中枢就没有区间套的「本级别骨架」；下级别即使有中枢，也不能单独冒充共振。
+      if (!zs) return { levels: L, agree: 0, total: 0, verdict: '数据不足', devZG: NaN,
+        note: '本级别中枢尚未形成，区间套缺少定骨架的前提，暂不判断多级别共振。',
+        depDir: '', trigOk: false, trigWhy: '等待本级别中枢形成后再确认方向与下级扳机' };
       const use = L.filter(x => x.ok && x.pos !== '—');
       const agree = use.filter(x => x.pos === pos).length;
       const h1 = ZG - ZD;
@@ -28542,7 +28558,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       histHtml = '<div class="fc-ttl">证伪台账 <span class="muted">（最近 ' + fcHistory.length
         + ' 次切换，只作复盘，不参与判定）</span></div><div class="fc-hist">' + rows + '</div>';
     }
-    h += '<div class="fc-ttl">完全分类 · 后续只有这四档 <span class="muted">（同一时间只有「当前」这一档生效，其余按价位待确认或未触发）</span></div>'
+    h += '<div class="fc-ttl">' + (zs ? '完全分类 · 后续四档' : '中枢形成前 · 暂不进行四档分类') + ' <span class="muted">' + (zs ? '（同一时间只有「当前」这一档生效，其余按价位待确认或未触发）' : '（三买、三卖及中枢目标价位均暂不判断）') + '</span></div>'
       + (switched ? '<div class="fc-switch">' + switched + '</div>' : '')
       + histHtml
       + '<div class="fc-grid">' + cards + '</div>';
