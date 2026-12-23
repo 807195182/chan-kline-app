@@ -8366,7 +8366,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     ctx.restore();
   }
 
-  // ---------- 线段（末段兜底用虚线） ----------
+  // ---------- 线段（尚未确认的兜底段用虚线） ----------
   function drawSeg(merged, segBis, segments, xAt, cw, y, plotW, mainH) {
   if (showSeg && segments.length) {
     ctx.save();
