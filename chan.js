@@ -2158,9 +2158,13 @@
       const beiSeg = buildBeiPairs(segIt, macdArr, szArr);
       reversalOf(beiBi, biIt, bzArr);
       reversalOf(beiSeg, segIt, szArr);
-      // 区间套同样按本档重算：段级背驰点的末笔若也是本档的笔级背驰点，标 nested
+      // 区间套同样按本档重算：段级背驰点的末笔若也是本档的笔级背驰点，标 nested。
+      // 与默认档保持一致：已确认未兑现的段级背驰不参与区间套共振。
       const confirmed = new Set(beiBi.filter(p => !p.der.dead && (p.verdict.kind === '趋势背驰' || p.verdict.kind === '盘整背驰')).map(p => p.c));
-      for (const p of beiSeg) { const sg = segArr[p.c]; p.der.nested = !!(sg && confirmed.has(sg.end)); }
+      for (const p of beiSeg) {
+        const sg = segArr[p.c];
+        p.der.nested = !!(!p.der.dead && sg && confirmed.has(sg.end));
+      }
       const biBS = buildBS(biIt, bzArr, macdArr, rawBars, beiSets(beiBi));
       const segBS = buildBS(segIt, szArr, macdArr, rawBars, beiSets(beiSeg));
       // 走势分解点随本档中枢/背驰/买卖点重算，不能沿用默认档的全局 segCuts。
