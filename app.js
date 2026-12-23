@@ -23727,7 +23727,7 @@ const ms = merged[sa.i], me = merged[eb.i];
           const bars = d.bars; if (!u.name && d.name) u.name = d.name;
           const evs = [], labels = [];
           advKeys.forEach(k => {
-            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: advTier });
+            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: advTier, macdMult });
             if (ev && ev.hit) { evs.push(ev); labels.push(PICK_ADVS[k] || k); }
           });
           if (!labels.length) return null;
