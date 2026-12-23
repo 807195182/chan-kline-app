@@ -324,9 +324,23 @@ def _notify_save(d):
     try:
         os.makedirs(os.path.dirname(NOTIFY_STATE), exist_ok=True)
         tmp = NOTIFY_STATE + '.tmp'
+        # 先把临时文件内容刷到操作系统，再原子替换正式文件；降低断电/系统崩溃
+        # 时出现“推送已成功但刚保存的去重水位线丢失”的概率。
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(d, f, ensure_ascii=False, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, NOTIFY_STATE)
+        # POSIX 上再同步目录项，尽量确保 rename 本身也持久化；Windows 不支持目录 fsync。
+        if os.name != 'nt':
+            try:
+                dir_fd = os.open(os.path.dirname(NOTIFY_STATE), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
     except Exception as e:
         print('[notify] 保存设置失败：%s' % e, flush=True)
         return False
