@@ -1996,7 +1996,8 @@
       .map(p => p.c));
     for (const p of segBeiArr) {
       const sg = segArr[p.c];
-      p.der.nested = !!(sg && biConfirm.has(sg.end));
+      // 段级背驰若已确认未兑现，不参与区间套共振。
+      p.der.nested = !!(!p.der.dead && sg && biConfirm.has(sg.end));
     }
     if (typeof window !== 'undefined' && window.__CHK && window.__CHK.dbg) {
       window.__CHK.rev = { bi: biBeiArr.filter(p => p.der.rev).map(p => p.c + 1 + ':' + p.der.rev), seg: segBeiArr.filter(p => p.der.rev).map(p => p.c + 1 + ':' + p.der.rev) };
