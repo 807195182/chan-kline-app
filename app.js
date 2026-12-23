@@ -28103,15 +28103,20 @@ const ms = merged[sa.i], me = merged[eb.i];
     push({
       key: 'bei', no: '4', cls: 'fc-up',
       short: '背驰·待转折',
-      title: '背驰 → 转折三分类', theo: '24 课背驰 · 29 课背驰-转折定理',
+      title: (bei && beiKindOf(bei) !== '趋势背驰') ? '背驰信号 · 暂不套用趋势背驰三分类' : '背驰 → 转折三分类',
+      theo: (bei && beiKindOf(bei) !== '趋势背驰') ? '24 课背驰 · 非趋势背驰类型' : '24 课背驰 · 29 课背驰-转折定理',
       cond: beiNear
         ? '同向比较段 MACD 柱面积缩小，最近一段已判为 <b>' + E(beiKindOf(bei)) + '</b>（'
           + (bei.dir === 'up' ? '向上' : '向下') + '离开段）'
           + (beiKindOf(bei) === '类趋势背驰' ? '，五段类中枢序列、比较同向离开段 c 与 e' : '')
           + (beiKindOf(bei) === '类盘整背驰' ? '，三段里没有中枢参与，只属能量衰减' : '')
-          + ((bei.der && bei.der.rev) ? '，回抽落在「' + E(bei.der.rev) + '」档' : '，转折尚未确认')
+          + (beiKindOf(bei) === '趋势背驰'
+            ? ((bei.der && bei.der.rev) ? '，回抽落在「' + E(bei.der.rev) + '」档' : '，趋势背驰的回抽分类尚未确认')
+            : '；该类型不适用29课趋势背驰三分类')
         : '本级别同向段力度衰竭（24 课：离开段 MACD 柱面积 &lt; 进入段/前同向段）——<b>当下没有背驰，本档未触发</b>',
-      next: '29 课（按原文由弱到强）：① 只触及 ' + f2(DD) + '~' + f2(ZD) + ' / ' + f2(ZG) + '~' + f2(GG)
+      next: (bei && beiKindOf(bei) !== '趋势背驰')
+        ? '当前识别为「' + E(beiKindOf(bei)) + '」。29 课三分类只用于趋势背驰；本类型不根据 DD / GG 推断级别扩展、更大级别盘整或反趋势。'
+        : '29 课（按原文由弱到强）：① 只触及 ' + f2(DD) + '~' + f2(ZD) + ' / ' + f2(ZG) + '~' + f2(GG)
         + ' 波动带、没进中枢区间 ＝ 最后一个中枢的<b>级别扩展</b>；'
         + '② 回抽重新进入 [' + f2(ZD) + ', ' + f2(ZG) + '] ＝<b>更大级别盘整</b>（原文「当反弹至少要重新触及最后一个中枢…将发生转折」）；'
         + '③ 越过 ' + (trPrev && Number.isFinite(+trPrev.hi) ? f2(trPrev.hi) : f2(GG)) + ' / '
@@ -28123,9 +28128,11 @@ const ms = merged[sa.i], me = merged[eb.i];
           : '已突破走势通道，变盘条件成立') : '')
   
         + (wide ? '。本中枢波动界距现价超过 50%，三档按原文定性，实盘确认以 ZG / ZD 的第三类买卖点为准' : ''),
-      act: '一类买 / 卖点后按回抽幅度分档：只有反趋势才谈反转，级别扩展仍按同级别震荡做；背驰没兑现就不认这个买卖点',
+      act: (bei && beiKindOf(bei) !== '趋势背驰')
+        ? '先按对应背驰类型观察同级别后续结构，不套用29课趋势背驰的三分类。'
+        : '一类买 / 卖点后按回抽幅度分档：只有反趋势才谈反转，级别扩展仍按同级别震荡做；背驰没兑现就不认这个买卖点',
       color: 'rgba(224,168,58,.95)',
-      levels: [{ name: '扩展带', v: Number.isFinite(+ZD) ? ZD : NaN, note: wide ? '只作定性' : '触及即扩展' },
+      levels: (bei && beiKindOf(bei) !== '趋势背驰') ? [] : [{ name: '扩展带', v: Number.isFinite(+ZD) ? ZD : NaN, note: wide ? '只作定性' : '触及即扩展' },
         { name: '盘整线', v: Number.isFinite(+ZG) ? ZG : NaN, note: '重回区间即盘整' },
         { name: '反趋势', v: trPrev && Number.isFinite(+trPrev.hi) ? trPrev.hi : (Number.isFinite(+GG) ? GG : NaN), note: '越过即反趋势' }]
     });
@@ -28161,7 +28168,7 @@ const ms = merged[sa.i], me = merged[eb.i];
           : '向上突破 ' + f2(ZG) + ' 后第一次回抽不跌回 → 第 2 档；向下跌破 ' + f2(ZD) + ' 后第一次反抽不升回 → 第 3 档'),
       b3: '回抽跌破 ' + f2(ZG) + ' → 退回第 1 档（三买失败）；同向出现背驰 → 第 4 档',
       s3: '反抽升回 ' + f2(ZD) + ' → 退回第 1 档（三卖失败）；同向出现背驰 → 第 4 档',
-      bei: '回抽重回 [' + f2(ZD) + ', ' + f2(ZG) + '] → 更大级别盘整'
+      bei: (bei && beiKindOf(bei) !== '趋势背驰') ? '该背驰类型不适用29课趋势背驰三分类' : '回抽重回 [' + f2(ZD) + ', ' + f2(ZG) + '] → 更大级别盘整'
         + ((Number.isFinite(revHi) || Number.isFinite(revLo))
           ? '；越过 ' + (Number.isFinite(revHi) ? f2(revHi) : '—') + ' / ' + (Number.isFinite(revLo) ? f2(revLo) : '—') + ' → 反趋势'
           : '')
