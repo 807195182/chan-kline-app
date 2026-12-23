@@ -28013,6 +28013,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (b && b.der && b.der.dead) continue;
       if (BEI_KINDS.indexOf(beiKindOf(b)) < 0) continue;
       if (tr && (b.c < tr.s || b.c > tr.e)) continue;
+      // 当前推演只接受「当前离开段」本身的背驰：
+      // 仅限制在本走势/最近窗口内仍可能捡到前一段反方向背驰，不能代表眼下这次离开。
+      // brk.lv 与 buildBeiPairs 的 c 都是当前级别构件（笔/线段）的序号，必须精确对应。
+      if (brk.lv < 0 || b.c !== brk.lv || b.dir !== brk.dir) continue;
       if (segs.length - 1 - b.c > FC_P.beiWin) continue;
       bei = b; break;
     }
