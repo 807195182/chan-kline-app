@@ -500,7 +500,8 @@
     //   等价于形成高一级别中枢。
     //   高一级区间取两中枢波动区间的交集 [max(DD), min(GG)]；本级别 [ZD,ZG] 保留不动，
     const zOv = Math.max(p.ZD, cur.ZD) < Math.min(p.ZG, cur.ZG);
-    const wOv = Math.max(p.DD, cur.DD) < Math.min(p.GG, cur.GG);
+    // 波动区间端点相接也视为重叠（闭区间）；否则 DD === GG 的边界会漏掉扩张。
+    const wOv = Math.max(p.DD, cur.DD) <= Math.min(p.GG, cur.GG);
     let mergeKind = '', expandHiZD = NaN, expandHiZG = NaN;
     // 定理一：区间又回到原中枢里 → 这根本不是新中枢，是原中枢的延伸（级别不变）。
     //   不并回去就会出现「两个框互相重叠」的图上错觉（用户 2026-11-17 报的就是这个）。
