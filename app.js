@@ -23681,6 +23681,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   const PICK_ITEM_TIMEOUT = 8000, PICK_ADV_WORKERS = 12;
   async function pickRunAdv(btn, hint, runSeq, ctl) {
     const advKeys = PICK.adv.slice(), advLv = PICK.advLevel;
+    const advTier = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
     const advTxt = advKeys.map(k => PICK_ADVS[k]).filter(Boolean).join(' + ') + ' · ' + (PICK_LV_TXT[advLv] || '笔级别');
     const started = Date.now();
     try {
@@ -23693,7 +23694,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       } else PICK._advPool = pickUniverse() || [];
       const pool = PICK._advPool;
       if (!pool.length) throw new Error('候选为空：请刷新行情列表后重试');
-      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advKeys.slice().sort().join(',')
+      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advTier + '|' + advKeys.slice().sort().join(',')
         + '|' + pool.map(x => x.cat + ':' + x.market + ':' + x.code).join(',');
       const cached = PICK._cache.get(cacheKey);
       if (cached && Date.now() - cached.at < 60000) {
@@ -23726,7 +23727,7 @@ const ms = merged[sa.i], me = merged[eb.i];
           const bars = d.bars; if (!u.name && d.name) u.name = d.name;
           const evs = [], labels = [];
           advKeys.forEach(k => {
-            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: (typeof zsTierKey === 'function') ? zsTierKey() : 'plain' });
+            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: advTier });
             if (ev && ev.hit) { evs.push(ev); labels.push(PICK_ADVS[k] || k); }
           });
           if (!labels.length) return null;
