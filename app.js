@@ -20483,6 +20483,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     macdMult = kk;
     try { localStorage.setItem('chan.macdm', String(kk)); } catch (err) {}
     try { load(lastCode); } catch (err) {}
+    try { notifySyncServer(); } catch (err) {}
   });
   $('indBtn').addEventListener('click', () => {
     origRelease();
@@ -23530,7 +23531,11 @@ const ms = merged[sa.i], me = merged[eb.i];
       let d = null;
       try { d = await res.json(); } catch (e) {}
       if (!res.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + res.status));
-      if (!_notifyDirty) notifyApplyServer(d);
+      if (!_notifyDirty) {
+        notifyApplyServer(d);
+        // 页面当前 MACD 倍数是通知扫描的唯一设置来源；同步到后台，避免后台继续用旧值。
+        setTimeout(notifyPushSettings, 0);
+      }
       return true;
     }).catch(e => {
       toast('通知设置读取失败：' + String((e && e.message) || '接口不可达').slice(0, 100) + '；已保留本地设置', 4000);
@@ -23547,6 +23552,7 @@ const ms = merged[sa.i], me = merged[eb.i];
         on: NOTIFY_ON,
         periods: notifyPeriods(),
         level: NOTIFY_LEVEL === 'seg' ? 'seg' : 'bi',
+        macdMult: (macdMult === 2 || macdMult === 3) ? macdMult : 1,
         tier: (typeof zsTierKey === 'function') ? zsTierKey() : 'plain',
         fq: fqMode || 0,
         dsrc: typeof dsrcMode === 'string' ? dsrcMode : 'auto',
