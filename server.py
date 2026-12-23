@@ -34,6 +34,7 @@ import base64
 import bisect
 import contextlib
 import datetime
+import errno
 import glob
 import gzip
 import hashlib
@@ -886,8 +887,58 @@ def _notify_scan_once_unlocked(now=None, tag=''):
 
 
 
+@contextlib.contextmanager
+def _notify_scan_file_lock():
+    """跨进程扫描锁；锁文件保留在 data 目录，不随扫描结束删除。"""
+    lock_path = NOTIFY_STATE + '.scan.lock'
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    f = open(lock_path, 'a+b')
+    locked = False
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b'0')
+                f.flush()
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EAGAIN) or getattr(e, 'winerror', None) in (33, 36):
+                    yield False
+                    return
+                raise
+            locked = True
+        else:
+            import fcntl
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EAGAIN):
+                    yield False
+                    return
+                raise
+            locked = True
+        yield True
+    finally:
+        if locked:
+            try:
+                f.seek(0)
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            finally:
+                f.close()
+        else:
+            f.close()
+
+
 def notify_scan_once(now=None, tag=''):
-    """同一服务进程内串行执行扫描，避免并发任务同时读取旧水位线并重复推送。"""
+    """同一进程用线程锁、不同进程用文件锁，避免并发扫描重复推送。"""
     lock = _NOTIFY.get('scanLock')
     if lock is None:
         lock = threading.Lock()
@@ -895,7 +946,13 @@ def notify_scan_once(now=None, tag=''):
     if not lock.acquire(False):
         return {'ok': False, 'skipped': 'busy', 'error': '已有通知扫描正在执行'}
     try:
-        return _notify_scan_once_unlocked(now, tag)
+        try:
+            with _notify_scan_file_lock() as acquired:
+                if not acquired:
+                    return {'ok': False, 'skipped': 'busy', 'error': '其他进程正在执行通知扫描'}
+                return _notify_scan_once_unlocked(now, tag)
+        except Exception as e:
+            return {'ok': False, 'error': '通知扫描锁异常：%s' % e}
     finally:
         lock.release()
 
