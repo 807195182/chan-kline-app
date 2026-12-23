@@ -512,6 +512,14 @@
     //   GG/DD 取并集只用于画完整波动范围；扩张档高一级区间用交集 [expandHiZD, expandHiZG]。
     p.GG = Math.max(p.GG, cur.GG);
     p.DD = Math.min(p.DD, cur.DD);
+    // 扩张/合并是更高层级中枢的形成，不应抹掉前一独立中枢在合并前
+    // 已确认的三买/三卖。把旧结束事件作为历史记录保留；当前 endBy/stopIdx
+    // 则继续代表合并后中枢最新的结束状态，供当前推演使用。
+    const historyEnds = Array.isArray(p.historyEnds) ? p.historyEnds.slice() : [];
+    if ((p.endBy === 'B3' || p.endBy === 'S3') && Number.isInteger(p.stopIdx)) {
+      historyEnds.push({ endBy: p.endBy, stopIdx: p.stopIdx });
+    }
+    p.historyEnds = historyEnds;
     p.endBi = cur.endBi;
     p.endBy = cur.endBy;
     p.stopIdx = cur.stopIdx;
@@ -1735,17 +1743,23 @@
     //   plain/up9/expand 各自传入本档 scanZs 的中枢对象，因此仍按当前档的 ZG/ZD 与结束口径判断。
     for (const z of zs) {
       if (itemLv != null && z.level != null && z.level !== itemLv) continue;
-      const kind = z.endBy === 'B3' ? 'B3' : (z.endBy === 'S3' ? 'S3' : null);
-      if (!kind || !Number.isInteger(z.stopIdx)) continue;
-      const cand = z.stopIdx;
-      if (cand < 0 || cand >= n) continue;
-      const c = items[cand];
-      // scanZs 的结束标记可能先由尾部候选结构产生；回抽构件未完成时不生成信号。
-      // 后续只有该构件完成后，才在同一确认位置生成三买/三卖。
-      if (!c || c.pending) continue;
-      // 标注点落在回抽段内实际极值所在的原始 K 线上。
-      out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
-        k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
+      // 普通中枢只有当前结束事件；扩张档合并中枢还携带合并前已确认的历史结束事件。
+      // 历史事件保留用于历史买卖点标注，当前推演仍只读取 z.endBy/z.stopIdx。
+      const events = (Array.isArray(z.historyEnds) ? z.historyEnds : [])
+        .concat([{ endBy: z.endBy, stopIdx: z.stopIdx }]);
+      for (const ev of events) {
+        const kind = ev.endBy === 'B3' ? 'B3' : (ev.endBy === 'S3' ? 'S3' : null);
+        if (!kind || !Number.isInteger(ev.stopIdx)) continue;
+        const cand = ev.stopIdx;
+        if (cand < 0 || cand >= n) continue;
+        const c = items[cand];
+        // scanZs 的结束标记可能先由尾部候选结构产生；回抽构件未完成时不生成信号。
+        // 后续只有该构件完成后，才在同一确认位置生成三买/三卖。
+        if (!c || c.pending) continue;
+        // 标注点落在回抽段内实际极值所在的原始 K 线上。
+        out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
+          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
+      }
     }
 
     // 历史信号按确认时点固定：后续出现的 S3 不得回头删除此前已经确认的 B2。
