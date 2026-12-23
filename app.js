@@ -28009,6 +28009,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     let bei = null;
     if (BEI_ARR.length) for (let i = BEI_ARR.length - 1; i >= 0; i--) {
       const b = BEI_ARR[i];
+      // reversalOf 已确认「未兑现」的趋势背驰只保留历史记录，不再作为当前推演信号。
+      if (b && b.der && b.der.dead) continue;
       if (BEI_KINDS.indexOf(beiKindOf(b)) < 0) continue;
       if (tr && (b.c < tr.s || b.c > tr.e)) continue;
       if (segs.length - 1 - b.c > FC_P.beiWin) continue;
