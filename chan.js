@@ -2006,9 +2006,10 @@
     const beiSets = arr => ({
       // 一类买卖点看 a/c 比较与两个中枢，不再因后续「未兑现」确认而删掉历史一类点。
       trend: new Set(arr.filter(p => p.verdict.kind === '趋势背驰').map(p => p.c)),
-      // 反向构件尚未完成，或第一段回抽未触及波动界但后续原方向尚未创新极值时，
-      // p.rev 保持空值。这类先不生成一类点：buildBS 用 tentative 等待后续结构确认。
-      tentative: new Set(arr.filter(p => p.verdict.kind === '趋势背驰' && !p.der.dead && !p.der.rev).map(p => p.c)),
+      // 反向构件尚未完成、回抽未触及波动界仍在等待，或后来确认「未兑现」时，
+      // 都不生成一类点。尤其 dead 只能影响确认时点之后的当前推演，不能因未来数据
+      // 反向补生成过去曾被暂缓的一类点；历史信号只保留当时已经成立的结果。
+      tentative: new Set(arr.filter(p => p.verdict.kind === '趋势背驰' && (!p.der.rev || p.der.dead)).map(p => p.c)),
       // 盘整背驰 → BP/SP。类盘整背驰（没有中枢）不上买卖点：力度对比缺少中枢依托，只作展示与读数。
       pan: new Set(arr.filter(p => p.verdict.kind === '盘整背驰').map(p => p.c)),
     });
