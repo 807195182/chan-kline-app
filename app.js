@@ -2770,7 +2770,8 @@ function sanitizeBars(arr) {
   function freezeBSHistoryArray(arr, bars, scope, level) {
     const source = Array.isArray(arr) ? arr : [];
     let saved, dirty = false;
-    let storageKey = BS_HISTORY_PREFIX + scope;
+    const storageKey = BS_HISTORY_PREFIX + scope;
+    const signalTypes = ['B2', 'B3', 'S2', 'S3'];
     try {
       const raw = localStorage.getItem(storageKey);
       const parsed = raw ? JSON.parse(raw) : null;
@@ -2780,36 +2781,39 @@ function sanitizeBars(arr) {
 
     const records = new Map();
     for (const p of saved) {
-      if (!p || !['B3', 'S3'].includes(p.type) || !p.eventDate || !Number.isFinite(+p.price)) continue;
+      if (!p || !signalTypes.includes(p.type) || !p.eventDate || !p.confirmDate || !Number.isFinite(+p.price)) continue;
       const eventDate = barTimeKey(p.eventDate);
-      const confirmDate = p.confirmDate ? barTimeKey(p.confirmDate) : '';
+      const confirmDate = barTimeKey(p.confirmDate);
       if (!eventDate || !confirmDate) continue;
       if (eventDate !== p.eventDate || confirmDate !== p.confirmDate) dirty = true;
-      records.set(p.type + '@' + eventDate, {
-        type: p.type, price: +p.price, eventDate,
-        confirmDate
-      });
+      records.set(p.type + '@' + eventDate, { type: p.type, price: +p.price, eventDate, confirmDate });
     }
+
     const passthrough = [];
     const currentById = new Map();
     for (const p of source) {
-      if (!p || (p.type !== 'B3' && p.type !== 'S3')) { passthrough.push(p); continue; }
-      const eventDate = bsHistoryDate(bars, p.k);
-      const confirmDate = p.confirmDate ? barTimeKey(p.confirmDate) : bsHistoryDate(bars, p.confirmK);
-      if (!eventDate || !confirmDate || !Number.isFinite(+p.price)) {
-        passthrough.push(p); continue;
+      if (!p) continue;
+      const atoms = Array.isArray(p.parts) && p.parts.length ? p.parts : [p];
+      if (!atoms.every(x => x && signalTypes.includes(x.type))) {
+        passthrough.push(p);
+        continue;
       }
-      const id = p.type + '@' + eventDate;
-      currentById.set(id, p);
-      // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
-      if (!records.has(id)) {
-        records.set(id, { type: p.type, price: +p.price, eventDate, confirmDate: String(confirmDate) });
-        dirty = true;
+      for (const atom of atoms) {
+        const eventDate = bsHistoryDate(bars, atom.k != null ? atom.k : p.k);
+        const confirmDate = atom.confirmDate ? barTimeKey(atom.confirmDate)
+          : bsHistoryDate(bars, atom.confirmK);
+        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
+        const id = atom.type + '@' + eventDate;
+        currentById.set(id, atom);
+        // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
+        if (!records.has(id)) {
+          records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
+          dirty = true;
+        }
       }
     }
-    const all = [...records.values()].sort((a, b) =>
-      String(a.confirmDate).localeCompare(String(b.confirmDate)));
-    // 限制单一档位/级别的存储体积，保留最近确认的 3000 条。
+
+    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
     const kept = all.slice(-3000);
     if (kept.length !== all.length || records.size !== saved.length) dirty = true;
     if (dirty) {
@@ -2825,21 +2829,36 @@ function sanitizeBars(arr) {
     const restored = [];
     for (const p of kept) {
       const k = dateIndex.get(p.eventDate);
-      const confirmK = p.confirmDate ? dateIndex.get(p.confirmDate) : null;
-      // 信号发生K线与确认K线必须同时存在于当前数据窗口。
-      // 若当前窗口截断在确认之前，不能把未来才确认的信号提前显示到过去。
+      const confirmK = dateIndex.get(p.confirmDate);
+      // 事件K线与确认K线都必须在当前数据窗口内，且确认不能早于信号发生。
       if (!Number.isInteger(k) || !Number.isInteger(confirmK) || confirmK < k) continue;
       const id = p.type + '@' + p.eventDate;
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
         bi: live && Number.isInteger(live.bi) ? live.bi : null,
-        confirmK: Number.isInteger(confirmK) ? confirmK : null,
-        confirmDate: p.confirmDate, frozenHistory: true,
+        confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
     }
-    return passthrough.concat(restored).sort((a, b) => (+a.k || 0) - (+b.k || 0));
+
+    // 恢复原子信号后，仅在事件K线与确认日期都相同的情况下重建 B23/S23。
+    const grouped = new Map();
+    for (const p of restored) {
+      const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      const key = pairType ? p.k + '@' + p.type[0] + '@' + p.confirmDate : p.k + '@' + p.type;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(p);
+    }
+    const result = [];
+    for (const group of grouped.values()) {
+      const b2 = group.find(p => p.type === 'B2'), b3 = group.find(p => p.type === 'B3');
+      const s2 = group.find(p => p.type === 'S2'), s3 = group.find(p => p.type === 'S3');
+      if (b2 && b3) result.push(Object.assign({}, b3, { type: 'B23', parts: [b2, b3], sig: 'L' + level + ':B23@' + b3.k }));
+      else if (s2 && s3) result.push(Object.assign({}, s3, { type: 'S23', parts: [s2, s3], sig: 'L' + level + ':S23@' + s3.k }));
+      else result.push(...group);
+    }
+    return passthrough.concat(result).sort((a, b) => (+a.k || 0) - (+b.k || 0));
   }
   function freezeBSHistory(r, data, opts) {
     if (!r || !r.tiers || !data || !data.code) return;
