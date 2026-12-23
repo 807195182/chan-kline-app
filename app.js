@@ -2754,7 +2754,7 @@ function sanitizeBars(arr) {
     if (!Number.isInteger(k) || k < 0 || k >= (bars || []).length) return '';
     const b = bars[k];
     const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-    return d == null ? '' : String(d).trim();
+    return d == null ? '' : barTimeKey(d);
   }
   function bsHistoryScope(data, opts, tier, level) {
     return [
@@ -2781,9 +2781,13 @@ function sanitizeBars(arr) {
     const records = new Map();
     for (const p of saved) {
       if (!p || !['B3', 'S3'].includes(p.type) || !p.eventDate || !Number.isFinite(+p.price)) continue;
-      records.set(p.type + '@' + p.eventDate, {
-        type: p.type, price: +p.price, eventDate: String(p.eventDate),
-        confirmDate: String(p.confirmDate || '')
+      const eventDate = barTimeKey(p.eventDate);
+      const confirmDate = p.confirmDate ? barTimeKey(p.confirmDate) : '';
+      if (!eventDate || !confirmDate) continue;
+      if (eventDate !== p.eventDate || confirmDate !== p.confirmDate) dirty = true;
+      records.set(p.type + '@' + eventDate, {
+        type: p.type, price: +p.price, eventDate,
+        confirmDate
       });
     }
     const passthrough = [];
@@ -2791,7 +2795,7 @@ function sanitizeBars(arr) {
     for (const p of source) {
       if (!p || (p.type !== 'B3' && p.type !== 'S3')) { passthrough.push(p); continue; }
       const eventDate = bsHistoryDate(bars, p.k);
-      const confirmDate = p.confirmDate || bsHistoryDate(bars, p.confirmK);
+      const confirmDate = p.confirmDate ? barTimeKey(p.confirmDate) : bsHistoryDate(bars, p.confirmK);
       if (!eventDate || !confirmDate || !Number.isFinite(+p.price)) {
         passthrough.push(p); continue;
       }
@@ -2816,15 +2820,17 @@ function sanitizeBars(arr) {
     const dateIndex = new Map();
     (bars || []).forEach((b, i) => {
       const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-      if (d != null) dateIndex.set(String(d).trim(), i);
+      if (d != null) dateIndex.set(barTimeKey(d), i);
     });
     const restored = [];
     for (const p of kept) {
       const k = dateIndex.get(p.eventDate);
-      if (!Number.isInteger(k)) continue; // 当前图表没有该历史K线时只保留在存储中
+      const confirmK = p.confirmDate ? dateIndex.get(p.confirmDate) : null;
+      // 信号发生K线与确认K线必须同时存在于当前数据窗口。
+      // 若当前窗口截断在确认之前，不能把未来才确认的信号提前显示到过去。
+      if (!Number.isInteger(k) || !Number.isInteger(confirmK) || confirmK < k) continue;
       const id = p.type + '@' + p.eventDate;
       const live = currentById.get(id);
-      const confirmK = p.confirmDate ? dateIndex.get(p.confirmDate) : null;
       restored.push({
         type: p.type, price: p.price, k,
         bi: live && Number.isInteger(live.bi) ? live.bi : null,
