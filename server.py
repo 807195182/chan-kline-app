@@ -4476,24 +4476,36 @@ def _origin_ok(origin):
 
 
 def _host_ok(host):
-    """防 DNS rebinding：本机模式下 Host 必须是回环地址。
+    """防 DNS rebinding：Host 只允许本机地址或本机 Tailscale 证书中的域名。
 
-    攻击者把 evil.com 解析到 127.0.0.1，再用同源策略去读端口 8000——只要 Host 校验
-    拦住非回环名字，这条路就走不通；页面上绑的域名与实际监听地址也对不上。
+    LAN 模式必须允许手机通过本机局域网 IP 访问；但不能接受任意 Host，
+    否则恶意域名解析到本机 IP 时，浏览器可能把它当作同源页面读取本地 API。
     """
     h = (host or '').strip().lower()
     if not h:
         return False
-    if h.startswith('['):                       # [::1]:8000
+    if h.startswith('['):                       # [IPv6]:8443
         h = h[1:].split(']', 1)[0]
-    elif h.count(':') == 1:                     # 127.0.0.1:8000
+    elif h.count(':') == 1:                     # IPv4:8443 或 hostname:8443
         h = h.rsplit(':', 1)[0]
+    h = h.rstrip('.')
     if h in ('localhost', '127.0.0.1', '::1'):
         return True
     try:
-        return ipaddress.ip_address(h.split('%')[0]).is_loopback
+        ip = ipaddress.ip_address(h.split('%')[0])
+        if ip.is_loopback:
+            return True
+        local_ips = set(_LOCAL_IPS)
+        try:
+            local_ips.update(_cur_lan_ips())
+        except Exception:
+            pass
+        return str(ip) in local_ips
     except ValueError:
-        return False
+        try:
+            return h in _ts_san_names(os.path.join(CERT_DIR, 'tailscale.crt'))
+        except Exception:
+            return False
 
 
 def _safe_rel(base, rel):
@@ -5574,8 +5586,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Vary', 'Origin')
 
     def _guard(self):
-        """统一前置校验。返回 False 表示已经回过错误响应。"""
-        if LOCAL_ONLY and not _host_ok(self.headers.get('Host')):
+        """统一前置校验：无论本机还是 LAN 模式，都拒绝未知 Host，防止 DNS rebinding。"""
+        if not _host_ok(self.headers.get('Host')):
             self._send({'error': 'forbidden host: ' + str(self.headers.get('Host'))}, 403)
             return False
         return True
@@ -5620,7 +5632,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         # 自定义头（X-Chan-Action）会触发预检；只对白名单来源放行，其余一律 204 无头。
-        if LOCAL_ONLY and not _host_ok(self.headers.get('Host')):
+        if not _host_ok(self.headers.get('Host')):
             self.send_response(403)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -5737,6 +5749,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         one = lambda k, d='': (q.get(k) or [d])[0]
+
+        if u.path in ('/api/notify/settings', '/api/fav', '/api/holdings', '/api/trades', '/api/holdings/open'):
+            # 私人账本与通知/自选接口只允许本站页面读取或触发；Host 校验另行防 DNS rebinding。
+            if not self._same_site():
+                return self._send({'ok': False, 'error': '仅允许本站页面访问此接口'}, 403)
 
         if u.path == '/api/notify/settings':
             return self._send(notify_status())
