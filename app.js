@@ -27870,7 +27870,9 @@ const ms = merged[sa.i], me = merged[eb.i];
     const own = p => (L === 'seg' && tr ? p.filter(z => z.idxStart >= tr.s && z.idxEnd <= tr.e) : p);
     const owned = own(pool);
     const lastOf = a => (a.length ? a[a.length - 1] : null);
-    const zs = lastOf(owned) || lastOf(pool);
+    // 当前走势存在时，只能使用走势范围内的中枢；owned 为空就保持「无当前走势中枢」，
+    // 不能回退到全局 pool，否则会把其他走势的中枢误当成本走势确认线。
+    const zs = tr ? lastOf(owned) : lastOf(pool);
     const zsSeg = L === 'seg' ? zs : lastOf(segPoolAll);
     const zsBi = L === 'bi' ? zs : lastOf(biPoolAll);
     // 级别口径（本轮修正）：本级别＝走势类型（日线上的线段），次级别＝笔。
