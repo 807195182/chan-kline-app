@@ -27874,7 +27874,21 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 不能回退到全局 pool，否则会把其他走势的中枢误当成本走势确认线。
     const zs = tr ? lastOf(owned) : lastOf(pool);
     const zsSeg = L === 'seg' ? zs : lastOf(segPoolAll);
-    const zsBi = L === 'bi' ? zs : lastOf(biPoolAll);
+    // 线段级走势 tr.s/tr.e 是线段序号；笔中枢 idxStart/idxEnd 是笔序号，
+    // 不能直接比较。先用走势覆盖的首尾线段映射到笔序号，再筛选本走势内的笔中枢。
+    // 若当前走势没有完整映射或范围内没有笔中枢，就不借用其他走势的笔中枢。
+    let zsBiPool = biPoolAll;
+    if (L === 'seg' && tr) {
+      const trendSegs = R.segments || [];
+      const firstTrendSeg = trendSegs[tr.s];
+      const lastTrendSeg = trendSegs[tr.e];
+      const biStart = firstTrendSeg && Number.isInteger(firstTrendSeg.start) ? firstTrendSeg.start : null;
+      const biEnd = lastTrendSeg && Number.isInteger(lastTrendSeg.end) ? lastTrendSeg.end : null;
+      zsBiPool = (biStart != null && biEnd != null && biEnd >= biStart)
+        ? biPoolAll.filter(z => z && z.idxStart >= biStart && z.idxEnd <= biEnd)
+        : [];
+    }
+    const zsBi = L === 'bi' ? zs : lastOf(zsBiPool);
     // 级别口径（本轮修正）：本级别＝走势类型（日线上的线段），次级别＝笔。
     // 20 课「中枢是被至少三个连续次级别走势类型所重叠的部分」——日线的走势中枢必须由
     // 线段构成；笔中枢只是次级别的中枢，只能做区间套确认，不能替换本级别的确认线。
