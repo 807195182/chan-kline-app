@@ -342,14 +342,12 @@ describe('④ 有缺口破坏（第二种情况）：端点不得被后处理改
     }
   });
 
-  test('后处理只放开「历史兜底段」的 prov：case=fb 且 prov=false ⇒ 后面必须已有新段', () => {
+  test('后续出现新段不能自动确认此前的 fb 暂定段', () => {
     const segs = CC.buildSegments(GAP2_BIS);
     const fb = segs.filter(s => s.case === 'fb');
     expect(fb.length).toBeGreaterThan(0);
-    segs.forEach((s, i) => {
-      // chan.js:1100-1102「虚线只留末段」：中途兜底段的端点已被后续段证明，故放开 prov
-      if (s.case === 'fb' && s.prov === false) expect(i).toBeLessThan(segs.length - 1);
-    });
+    // fb 表示终点尚未满足理论确认条件；仅仅因为后面还有段，不能清除 prov。
+    fb.forEach(s => expect(s.prov).toBe(true));
   });
 
   test('补缝逻辑 fillSegGaps 只补缝，不改写既有段的端点与 case', () => {
