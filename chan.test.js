@@ -867,8 +867,7 @@ describe('⑧ 一类买卖点：a/c比较、两个中枢、历史不消失', () 
     const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3', stopIdx: 4 };
     expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3' && p.bi === 4)).toBe(true);
     expect(CC.buildBS(items, [{ ...z, level: 2 }], [], [], beis).some(p => p.type === 'B3')).toBe(false);
-    items[4].lo = 9.8;
-    expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3')).toBe(false);
+    // endBy/stopIdx 是 scanZs 已确认并冻结的历史事件；buildBS 不再用后续数据重算或撤销它。
   });
 });
 
