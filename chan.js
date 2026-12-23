@@ -1797,8 +1797,8 @@
         if (!merged.has(key)) merged.set(key, p);
         continue;
       }
-      const confirmKey = Number.isInteger(p.confirmK) ? 'K' + p.confirmK
-        : (p.confirmDate ? 'D' + String(p.confirmDate) : '');
+      const confirmKey = p.confirmDate ? 'D' + String(p.confirmDate)
+        : (Number.isInteger(p.confirmK) ? 'K' + p.confirmK : '');
       const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
       const key = baseKey + '@' + p.type;
       const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
