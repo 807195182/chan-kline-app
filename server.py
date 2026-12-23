@@ -704,6 +704,22 @@ def _notify_scan_ctx():
             set(_notify_norm_periods(cur.get('periods'), NOTIFY_PERIOD_DEF)))
 
 
+def _notify_scan_config_key(st):
+    """只包含会影响本轮扫描输入或信号筛选的设置，用于识别扫描期间的配置变更。"""
+    stocks = tuple(sorted(
+        (_notify_stock_key(s.get('code'), s.get('market'), s.get('cat')), str(s.get('name') or ''))
+        for s in (st.get('stocks') or [])
+        if isinstance(s, dict) and s.get('notify') and s.get('code')
+    ))
+    tier = st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain'
+    fq = st.get('fq') if st.get('fq') in (0, 1, 2) else 0
+    dsrc = st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto'
+    macd_mult = st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1
+    return (stocks, tuple(_notify_norm_periods(st.get('periods'), NOTIFY_PERIOD_DEF)),
+            tuple(sorted(_notify_norm_on(st.get('on')).items())),
+            _notify_norm_level(st.get('level')), tier, fq, dsrc, macd_mult)
+
+
 def _notify_scan_once_unlocked(now=None, tag=''):
     now = now or datetime.datetime.now()
     with _NOTIFY['lock']:
@@ -788,6 +804,12 @@ def _notify_scan_once_unlocked(now=None, tag=''):
         return summary
     with _NOTIFY['lock']:
         cur, cur_on, cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
+        # K线获取和 Node 计算期间可能有人修改通知设置；旧配置产生的结果不能
+        # 按新配置落水位线或推送，直接丢弃并交由下一轮重新扫描。
+        if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+            summary.update(ok=False, skipped='settings_changed',
+                           error='扫描期间通知设置已变化，本轮旧结果已丢弃，等待重新扫描')
+            return summary
         dirty = False
         for res in results:
             if not isinstance(res, dict):
