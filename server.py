@@ -131,7 +131,7 @@ def _notify_norm_on(raw):
         else:
             on[k] = bool(raw.get(k))
     return on
-_NOTIFY = {'lock': threading.Lock(), 'last': '', 'close': '', 'node': None, 'err': '',
+_NOTIFY = {'lock': threading.Lock(), 'scanLock': threading.Lock(), 'last': '', 'close': '', 'node': None, 'err': '',
            'started': 0.0, 'beat': 0.0, 'busy': False, 'lastTry': '', 'lastOk': '',
            'lastError': '', 'failCount': 0, 'retryAt': 0.0, 'lastSummary': {}}
 
@@ -688,7 +688,7 @@ def _notify_scan_ctx():
             set(_notify_norm_periods(cur.get('periods'), NOTIFY_PERIOD_DEF)))
 
 
-def notify_scan_once(now=None, tag=''):
+def _notify_scan_once_unlocked(now=None, tag=''):
     now = now or datetime.datetime.now()
     with _NOTIFY['lock']:
         st = _notify_load()
@@ -878,6 +878,20 @@ def notify_scan_once(now=None, tag=''):
             summary['failed'], (' 错误:' + '; '.join(errs[:2])) if errs else ''), flush=True)
     return summary
 
+
+
+def notify_scan_once(now=None, tag=''):
+    """同一服务进程内串行执行扫描，避免并发任务同时读取旧水位线并重复推送。"""
+    lock = _NOTIFY.get('scanLock')
+    if lock is None:
+        lock = threading.Lock()
+        _NOTIFY['scanLock'] = lock
+    if not lock.acquire(False):
+        return {'ok': False, 'skipped': 'busy', 'error': '已有通知扫描正在执行'}
+    try:
+        return _notify_scan_once_unlocked(now, tag)
+    finally:
+        lock.release()
 
 def _notify_in_session(now):
     wd = now.weekday()
