@@ -386,7 +386,7 @@
 
   function advCheck(key, barsArr, opt) {
     if (!barsArr || !barsArr.length) return { hit: false, why: '无数据', score: 0 };
-    var s = core().computeSummary(barsArr, 1);
+    var s = core().computeSummary(barsArr, opt && opt.macdMult != null ? opt.macdMult : 1);
     return advEvaluate(key, ctxOf(s, { bars: barsArr, tier: opt && opt.tier }), (opt && opt.level) || 'bi');
   }
 
