@@ -27842,8 +27842,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       : (st.trend ? st.trend.ongoing : (tr ? tr.e >= segs.length - 1 : false));
     // 中枢取「图上正在画的那一套」（图例里选中的算法），且必须落在本走势内——
     // 走势刚切换时，最后一个中枢常常已经是下一个走势的，拿它当确认线会错位。
-    const segPoolAll = (segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []);
-    const biPoolAll = (biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []);
+    const fcTierKey = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
+    const fcTier = R.tiers && R.tiers[fcTierKey] ? R.tiers[fcTierKey] : null;
+    const segPoolAll = fcTier && fcTier.segZs ? fcTier.segZs : ((segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []));
+    const biPoolAll = fcTier && fcTier.biZs ? fcTier.biZs : ((biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []));
     const pool = L === 'bi' ? biPoolAll : segPoolAll;
     // 只有线段级能按「本走势」筛（走势区间是段下标）；笔级别直接取最近一个笔中枢
     const own = p => (L === 'seg' && tr ? p.filter(z => z.idxStart >= tr.s && z.idxEnd <= tr.e) : p);
@@ -27926,6 +27928,29 @@ const ms = merged[sa.i], me = merged[eb.i];
         if (pos === '下方') { brk.dir = 'down'; brk.pending = true; }
         else if (pos === '上方') { brk.dir = 'up'; brk.pending = true; }
       }
+      // 已确认三买/三卖以核心 buildBS 结果为准，避免推演自行重判与图上标签不一致。
+      // 仅采用当前档、当前中枢之后且下一个中枢之前的信号；未确认结构仍由上面的 pending 逻辑显示。
+      const tierBS = L === 'bi'
+        ? ((fcTier && fcTier.biBS) || R.biBS || [])
+        : ((fcTier && fcTier.segBS) || R.segBS || []);
+      const nextZ = pool.find(q => q.idxStart > zs.idxEnd);
+      const signal = tierBS.filter(p => p && (p.type === 'B3' || p.type === 'B23' || p.type === 'S3' || p.type === 'S23')
+        && p.bi > zs.idxEnd && (!nextZ || p.bi < nextZ.idxStart)).slice(-1)[0];
+      if (signal) {
+        const isBuy = signal.type === 'B3' || signal.type === 'B23';
+        const at = signal.bi;
+        const leave = at - 1;
+        const leaveItem = segs[leave], pullItem = segs[at];
+        const le = leaveItem ? segExt(leaveItem) : null;
+        const pe = pullItem ? segExt(pullItem) : null;
+        brk.dir = isBuy ? 'up' : 'down';
+        brk.lv = leave;
+        brk.pl = at;
+        brk.ok = true;
+        brk.pending = false;
+        if (le) { brk.lvHi = le.hi; brk.lvLo = le.lo; }
+        if (pe) { brk.plHi = pe.hi; brk.plLo = pe.lo; }
+      }
     }
     // 背驰必须落在本走势内、且在最后一个离开段之后不远：24 课背驰只对同一走势的
     // 进入段 / 离开段成立，拿上一走势的背驰当「最近一段已判为…」是错的。
@@ -27933,7 +27958,9 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 六问这里只认「出了结论」的前三档，判定与读数都在 pair.verdict / pair.read 里。
     const beiKindOf = b => (b && b.verdict && b.verdict.kind) || '';
     const BEI_KINDS = ['趋势背驰', '盘整背驰', '类趋势背驰', '类盘整背驰'];
-    const BEI_ARR = L === 'bi' ? (R.biBei || []) : (R.segBei || []);
+    const BEI_ARR = L === 'bi'
+      ? ((fcTier && fcTier.biBei) || R.biBei || [])
+      : ((fcTier && fcTier.segBei) || R.segBei || []);
     let bei = null;
     if (BEI_ARR.length) for (let i = BEI_ARR.length - 1; i >= 0; i--) {
       const b = BEI_ARR[i];
