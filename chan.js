@@ -1058,9 +1058,9 @@
   // 调大 → 末段更容易被当成「未完成」；调小 → 末端更容易冒出 prov 兜底段。
   const SEG_TAIL_WINDOW = 12;
 
-  // 「一笔成段」（资料 67 课：缺口可看作三个缺口迭加）默认关闭。
-  // 「线段至少由连续的三笔构成」是定义级约束（62/65 课），一笔独段在主图上必然表现为
-  // 「段=一笔」且段号与笔号挤在同一端点。确需恢复该特殊口径时改 true。
+  // 普通兜底「一笔成段」默认关闭；但紧接前段的「逆向缺口」是独立特例，不受此开关限制。
+  // 依据资料 67 课「缺口可看作三个缺口迭加」：judgeSegments 前面的 reverseGapOK 分支
+  // 保留该特例；本开关只控制 findSegEnd 返回 end===i 时的普通兜底分支。
   const ALLOW_ONE_STROKE_SEG = false;
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -2156,6 +2156,9 @@
       // 走势分解点随本档中枢/背驰/买卖点重算，不能沿用默认档的全局 segCuts。
       const trendCuts = sparseCuts(decSet(segBS, beiSeg), 3, segIt.length);
       return {
+        // 中枢数组与本档的背驰、买卖点、走势绑定；策略层必须读取同一档的 ZG/ZD。
+        biZs: bzArr,
+        segZs: szArr,
         biBei: beiBi,
         segBei: beiSeg,
         biBS: biBS,
