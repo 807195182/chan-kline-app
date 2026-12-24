@@ -2867,6 +2867,15 @@ function sanitizeBars(arr) {
       if (!t) continue;
       t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
       t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2);
+      // 买卖点历史快照可能恢复出本次全量重算已不再生成的旧信号。
+      // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
+      // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
+      if (typeof ChanCore !== 'undefined' && typeof ChanCore.buildTrends === 'function'
+          && Array.isArray(t.segZs) && Array.isArray(r.segments) && Array.isArray(r.segIt)) {
+        t.trends = ChanCore.buildTrends(t.segZs, r.segments, 3, {
+          beis: t.segBei || [], bs: t.segBS || [], items: r.segIt
+        });
+      }
     }
     const base = r.tiers.plain;
     if (base) { r.biBS = base.biBS; r.segBS = base.segBS; }
