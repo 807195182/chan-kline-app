@@ -1629,9 +1629,21 @@ def kline_tx(code, market, minutes):
     return out, '', '腾讯财经'
 
 
+_SD_DOWN_UNTIL = 0.0
+
+
 def _sd_rows(table, code):
     """本机库（E:\\chan-kline-app\\数据源）读一组记录。sdk 用法是 rd.vals(表, '600000*')，返回 dict 列表；
     rd.vals(表, code, '2026*') 这种三参形式会返回「Missing required parameters」，别用。"""
+    global _SD_DOWN_UNTIL
+    if time.time() < _SD_DOWN_UNTIL:
+        raise RuntimeError('本机行情库 stockdb 未启动（127.0.0.1:7899 无监听）')
+    try:
+        with socket.create_connection(('127.0.0.1', 7899), timeout=0.25):
+            pass
+    except OSError:
+        _SD_DOWN_UNTIL = time.time() + 5.0
+        raise RuntimeError('本机行情库 stockdb 未启动（127.0.0.1:7899 无监听）')
     from stockdb import rd
     return list(rd.vals(table, str(code) + '*'))
 
@@ -2805,23 +2817,28 @@ def _tail_count(period):
     return 1400
 
 
+def _latest_done_trade_day():
+    """最近一个应当已有收盘K线的交易日（按工作日估算；15:05 前算上一工作日）。"""
+    now = datetime.datetime.now()
+    d = now.date()
+    if now.hour < 15 or (now.hour == 15 and now.minute < 5):
+        d -= datetime.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= datetime.timedelta(days=1)
+    return d.isoformat()
+
+
 def kline_online_pref(code, market, period, fq=0, count=None):
-    """「在线源」这一路的顺序：通达信在线 → 腾讯 → 东财 → 新浪。
-
-    为什么把通达信在线放到最前：它走 TCP 7709，不吃网站限流、不带 key，日线默认取 4000 根
-    （≈16 年，比东财/新浪稳、比腾讯的 800 根长得多），并且自带前/后复权，复权能覆盖全部历史。
-    只有在它取不到时（没装 pytdxdata、服务器连不上、这只票它没有）才退回原来的 HTTP 源，
-    失败一律静默，别把 TDX 的报错盖在真正的线上源失败信息上。
-
-    只对 6 位 A 股/指数代码尝试：外盘、港股、金十那类代码（hf_GC / hkHSI …）通不通过达信的符号体系。
+    """「在线源」这一路：指数优先通达信在线，个股走东财/新浪/腾讯；取不到再互相兜底。
+    通达信在线放最前是因为它走 TCP 7709、不吃 HTTP 限流且自带复权；个股标准通道已知
+    整体故障会白等十几秒，所以个股直接走 HTTP 在线源，需要强制通达信在线时用 dsrc=tonline。
     """
     if _src_on('tonline') and tdxon_avail() and re.match(r'^\d{6}$', str(code or '')):
-        # auto 拼尾（带 count）只补最近几根：个股不走通达信标准通道（该通道已知整体故障，
-        # 一次失败白等十几秒），指数通道正常仍优先走它；显式「在线/通达信在线」不受影响。
-        tail_only = count is not None
+        # 个股不走通达信标准通道（该通道已知整体故障，一次失败白等十几秒），
+        # 指数通道正常仍优先走它；需要强制走通达信在线时用 dsrc=tonline。
         sym0 = tdxon_symbol(code, market)
         is_idx0 = bool(re.match(r'^(sh(000|880|881|999)|sz399)\d{3}$', sym0, re.I))
-        if tail_only and not is_idx0:
+        if not is_idx0:
             return kline_online(code, market, period, fq)
         try:
             # 分钟线多要一点：通达信本身给得动（4000 根 ≈ 0.3 秒），
@@ -2972,6 +2989,9 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
                     # 本地按自然季/年聚合成 12-31，同一根价格也不同（实测差 0.3 元），
                     # 按日期切会把整段历史乘上一个假比例（实测 ×0.8252）。
                     # 本地最后一根本来就随日线推进到最新，不需要在线替换。
+                    return bars, name, source
+                _lastd = str((bars[-1] or {}).get('d') or '')[:10]
+                if period in ('4', '5', '6') and _lastd and _lastd >= _latest_done_trade_day():
                     return bars, name, source
                 ob, oname, osrc = [], '', ''
                 try:
