@@ -484,6 +484,27 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.ready).toBe(false);
     expect(r.segments).toEqual([]);
   });
+
+  test('前面追加更早行情后，能用新前缀接回原冻结线段', () => {
+    const rows = [
+      ['up', 13.68, 14.13], ['down', 13.93, 14.13], ['up', 13.93, 15.9],
+      ['down', 15.07, 15.9], ['up', 15.07, 15.42], ['down', 14.8, 15.42],
+    ];
+    const extendedBis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i, e: i + 1 }));
+    const extendedBars = Array.from({ length: 7 }, (_, i) => ({
+      d: '2026-01-' + String(i + 1).padStart(2, '0'),
+    }));
+    const extendedMerged = Array.from({ length: 7 }, (_, i) => ({ hiI: i, loI: i }));
+    const saved = [{
+      startDate: '2026-01-04', endDate: '2026-01-07',
+      dir: 'down', case: 'gap2', level: 2,
+    }];
+    const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, [], saved);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir]))
+      .toEqual([[0, 2, 'up'], [3, 5, 'down']]);
+    expect(r.segments.inv.hard).toEqual([]);
+  });
 });
 
 /* ============================== ⑥ 黄金样本 ============================== */
