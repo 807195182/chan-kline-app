@@ -498,6 +498,17 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.segments).toBe(fresh);
   });
 
+  test('数据源滚动窗口移除最早历史后，跳过窗口左侧过期快照并恢复可见记录', () => {
+    const stale = {
+      startDate: '2025-12-28', endDate: '2025-12-30',
+      dir: 'up', case: 'gap2', level: 2,
+    };
+    const r = CC.restoreSegmentHistory(bis, merged, bars, [], [stale, history[0]]);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.prov]))
+      .toEqual([[0, 2, 'down', 'gap2', false]]);
+  });
+
   test('端点日期重复导致映射歧义时安全回退，不抛异常', () => {
     const duplicateBars = bars.concat([{ d: bars[0].d }]);
     const duplicateMerged = merged.concat([{ hiI: 4, loI: 4 }]);
