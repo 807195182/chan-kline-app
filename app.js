@@ -26332,7 +26332,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     { bi: '用笔级买卖点分段进出，一段一段做', seg: '段级定反弹在中枢的位置与终点，到目标位就减' },
     { bi: '有时间、有技术才做，级别越小要求越高', seg: '这是主仓级别：资金小、没时间就只做这一级' },
     { bi: 'Zn 在中轴 Z 之上（偏强）才做，在 Z 之下不做', seg: '等最终超越 A 或 B 的那次三类买卖点，中途的超越不算' },
-    { bi: '用笔级三类点试仓 / 做短差，档位不超过段级给的额度', seg: '段级三类点决定加仓档位：一买试、二买加、三买满' },
+    { bi: '只按笔级中枢核对笔级一类 / 二类 / 三类点；至少两类且包含三类才算完备', seg: '本方案只判定笔级三类点完备性；线段级买卖点不参与判定' },
     { bi: '看笔状态（延伸 / 转折分型构建）决定今天动没动手', seg: '段状态定持有；转折分型构建中不动作' },
     { bi: '中阴里只做确认性的短差，不猜方向', seg: '等段级三买 / 三卖确认（或 BOLL 收口）再谈仓位' },
     { bi: '第二段下跌的一买后，买后首个盘整一出现就退出', seg: '段级定「下跌+盘整+下跌」，只在第二段下跌的一买介入' }
@@ -28079,6 +28079,10 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 走势刚切换时，最后一个中枢常常已经是下一个走势的，拿它当确认线会错位。
     const fcTierKey = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
     const fcTier = R.tiers && R.tiers[fcTierKey] ? R.tiers[fcTierKey] : null;
+    // 日志最近买卖点与推演级别、当前中枢档位共用同一份结构数据。
+    const fcastBS = L === 'bi'
+      ? ((fcTier && fcTier.biBS) || R.biBS || [])
+      : ((fcTier && fcTier.segBS) || R.segBS || []);
     const segPoolAll = fcTier && fcTier.segZs ? fcTier.segZs : ((segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []));
     const biPoolAll = fcTier && fcTier.biZs ? fcTier.biZs : ((biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []));
     const pool = L === 'bi' ? biPoolAll : segPoolAll;
@@ -28193,9 +28197,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       // 信号必须对应当前中枢自身在 scanZs 中记录的 stopIdx/endBy；
       // 不再用「下一个中枢的 idxStart」筛选，否则未来中枢可能回头排除旧中枢已确认的信号。
       // B23/S23 是同 K 线二、三类点的展示合并，仍视为对应的 B3/S3 确认。
-      const tierBS = L === 'bi'
-        ? ((fcTier && fcTier.biBS) || R.biBS || [])
-        : ((fcTier && fcTier.segBS) || R.segBS || []);
+      const tierBS = fcastBS;
       const expectedTypes = zs.endBy === 'B3' ? ['B3', 'B23']
         : zs.endBy === 'S3' ? ['S3', 'S23'] : [];
       const signal = Number.isInteger(zs.stopIdx) && expectedTypes.length
@@ -28533,7 +28535,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     })();
     return {
       lv: L, LVN, px, lastK, n, tr, trPrev, ongoing, zs, zsSeg, zsBi, zLevel, zUp, ZG, ZD, GG, DD, pos, subPos, subSame,
-      useBi, bei, beiNear, wide, zFresh, zEK, extLen, switched, brk, nest,
+      bsList: fcastBS, useBi, bei, beiNear, wide, zFresh, zEK, extLen, switched, brk, nest,
       branches: B, active, ghost
     };
   }
@@ -28679,8 +28681,9 @@ const ms = merged[sa.i], me = merged[eb.i];
     const f2 = v => (v === v && Number.isFinite(+v)) ? fmt(v) : '--';
     const pct = v => (v === v && Number.isFinite(+v) && px > 0) ? ((v / px - 1) * 100).toFixed(1) + '%' : '';
     const dateOf = k => { const b = bars[k]; return b ? (b.d.length > 10 ? b.d.slice(5, 16) : b.d.slice(2, 10)) : ''; };
-    // 段级买卖点：仍取最后一个（k 是段序号，跨走势比较没有意义），文案里标明日期
-    const bs = (R.segBS && R.segBS.length) ? R.segBS[R.segBS.length - 1] : null;
+    // 最近买卖点按当前推演级别及 fcastState 选定的中枢档位取值。
+    const bsList = Array.isArray(M.bsList) ? M.bsList : [];
+    const bs = bsList.length ? bsList[bsList.length - 1] : null;
     const zNote = (useBi && zsSeg)
       ? '线段中枢 <b>' + f2(zsSeg.ZD) + '~' + f2(zsSeg.ZG) + '</b>（波动界 '
         + f2(zsSeg.DD != null ? zsSeg.DD : zsSeg.ZD) + '~' + f2(zsSeg.GG != null ? zsSeg.GG : zsSeg.ZG)
@@ -28921,7 +28924,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     h += '<div class="fc-ttl">关键价位 · 确认阈值 <span class="muted">当下' + zLevel
       + '中枢；破哪条线就走哪一档，括号内为距现价</span></div>';
     h += '<div class="fc-px">' + (pxHtml || '<span class="fc-p">暂无中枢价位，等中枢成形</span>') + '</div>';
-    // 结构参考单独一组：大级别中枢、整个走势的极值、最近段级买卖点。
+    // 结构参考单独一组：大级别中枢、整个走势的极值、当前推演级别的最近买卖点。
     // 这些可能离现价很远（单边离开段能走几十个点），不能和上面的确认线混在一起。
     let refHtml = '';
     if (useBi && zsSeg) {
@@ -28932,12 +28935,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       refHtml += lvl('走势前高', tr.hi, '本走势极值，跨年参考位');
       refHtml += lvl('走势前低', tr.lo, '本走势极值，跨年参考位');
     }
-    // 「最近段级买卖点」只在还算得上「最近」时给：原来是 2021-07-30 的段级 B3 拿来当
-    // 2026-11 的结构参考（而且恰好与现价同价），既误导又和当下的中枢毫无关系。
-    // 口径：离最后一根 K 线 250 根以内才算最近（日线≈一年，其它周期按同口径缩放）。
+    // 最近买卖点只在离最后一根 K 线 250 根以内时作为结构参考（日线约一年，其它周期按同口径缩放）。
     if (bs && (bars.length - 1 - bs.k) <= 250) {
       refHtml += lvl(E(bs.type) + ' 点', bs.price,
-        '最近段级买卖点 ' + E(dateOf(bs.k)) + '，破位即该点失效');
+        '最近' + (M.lv === 'bi' ? '笔级' : '段级') + '买卖点 ' + E(dateOf(bs.k)) + '，破位即该点失效');
     }
     if (refHtml) {
       h += '<div class="fc-sub">结构参考（大级别 / 历史位，不是当下的确认线）</div>';
