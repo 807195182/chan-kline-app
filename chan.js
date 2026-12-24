@@ -2313,6 +2313,7 @@
       if (ed) ends.set(ed, ends.has(ed) ? -1 : i);
     }
     const frozen = [];
+    let firstStart = -1;
     for (let i = 0; i < history.length; i++) {
       const h = history[i];
       if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
@@ -2322,10 +2323,26 @@
           || !Number.isInteger(end) || end < 0 || end >= bis.length
           || end < start || ((end - start) & 1)
           || bis[start].dir !== h.dir || bis[end].dir !== h.dir
-          || (i === 0 ? start !== 0 : start !== frozen[i - 1].end + 1)) {
+          || (i > 0 && start !== frozen[i - 1].end + 1)) {
         return { segments: source, ready: false };
       }
+      if (i === 0) firstStart = start;
       frozen.push({ start, end, dir: h.dir, case: h.case, prov: false, level: h.level || 2 });
+    }
+    // 用户向前加载更早K线后，旧快照的首段不再从笔0开始。
+    // 此时仅接受「新算出的前缀能完整接到旧快照首段之前」的情况；前缀不完整、
+    // 末段仍 prov 或方向不交替都会被后面的不变量检查挡下，安全退回全量计算。
+    let prefix = [];
+    if (firstStart > 0) {
+      const prefixBis = bis.slice(0, firstStart);
+      if (prefixBis.length < 3) return { segments: source, ready: false };
+      prefix = buildSegments(prefixBis, merged);
+      const lastPrefix = prefix[prefix.length - 1];
+      if (!prefix.length || prefix[0].start !== 0
+          || !lastPrefix || lastPrefix.end !== firstStart - 1 || lastPrefix.prov
+          || (prefix.inv && prefix.inv.hard && prefix.inv.hard.length)) {
+        return { segments: source, ready: false };
+      }
     }
     const offset = frozen[frozen.length - 1].end + 1;
     const tail = bis.slice(offset);
@@ -2334,7 +2351,7 @@
           start: s.start + offset, end: s.end + offset
         }))
       : [];
-    const combined = frozen.concat(suffix);
+    const combined = prefix.concat(frozen, suffix);
     const inv = assertSegInvariants(bis, combined);
     if (inv.hard.length) return { segments: source, ready: false };
     Object.defineProperty(combined, 'inv', { value: inv, enumerable: false });
