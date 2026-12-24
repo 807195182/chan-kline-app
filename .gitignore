@@ -27,3 +27,17 @@ tools/*.exe
 tools/*.msi
 tools/*.log
 *.log
+
+# 依赖、数据库、环境变量与文档原件（防再次入库）
+node_modules/
+stockdb/
+vipdoc/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.docx
+*.p12
+*.pfx
+缠中说禅大全_可复用.md
