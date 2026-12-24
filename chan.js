@@ -2915,6 +2915,7 @@
     SEG_TAIL_WINDOW,
     buildSegments,
     confirmedSegmentPrefix,
+    restoreSegmentHistory,
     judgeSegments,
     postProcessSegments,
     assertSegInvariants,
