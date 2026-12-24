@@ -16,6 +16,9 @@
    修改约定：这里的每条口径都对应原文课次（见各函数上方注释）。
    ============================================================ */
 (function (root) {
+  // 缠论核心算法/数据结构版本：仅当判笔/线段/中枢/买卖点口径或快照、结果结构发生不兼容变化时递增；
+  // 与页面 UI 版本（app.js 的 window.__CHAN_VER）解耦，避免无关 UI 更新导致历史快照全部失效。
+  const CHAN_ALGO_VER = '1';
   // 缠论K线包含处理（与后端 kline_inclusion 同规则）：
   // 向上取「高高」，向下取「低低」；方向由前两根非包含K线判定，首根默认向上。
   function chanMerge(list) {
@@ -500,7 +503,8 @@
     //   等价于形成高一级别中枢。
     //   高一级区间取两中枢波动区间的交集 [max(DD), min(GG)]；本级别 [ZD,ZG] 保留不动，
     const zOv = Math.max(p.ZD, cur.ZD) < Math.min(p.ZG, cur.ZG);
-    const wOv = Math.max(p.DD, cur.DD) < Math.min(p.GG, cur.GG);
+    // 波动区间端点相接也视为重叠（闭区间）；否则 DD === GG 的边界会漏掉扩张。
+    const wOv = Math.max(p.DD, cur.DD) <= Math.min(p.GG, cur.GG);
     let mergeKind = '', expandHiZD = NaN, expandHiZG = NaN;
     // 定理一：区间又回到原中枢里 → 这根本不是新中枢，是原中枢的延伸（级别不变）。
     //   不并回去就会出现「两个框互相重叠」的图上错觉（用户 2026-11-17 报的就是这个）。
@@ -511,6 +515,14 @@
     //   GG/DD 取并集只用于画完整波动范围；扩张档高一级区间用交集 [expandHiZD, expandHiZG]。
     p.GG = Math.max(p.GG, cur.GG);
     p.DD = Math.min(p.DD, cur.DD);
+    // 扩张/合并是更高层级中枢的形成，不应抹掉前一独立中枢在合并前
+    // 已确认的三买/三卖。把旧结束事件作为历史记录保留；当前 endBy/stopIdx
+    // 则继续代表合并后中枢最新的结束状态，供当前推演使用。
+    const historyEnds = Array.isArray(p.historyEnds) ? p.historyEnds.slice() : [];
+    if ((p.endBy === 'B3' || p.endBy === 'S3') && Number.isInteger(p.stopIdx)) {
+      historyEnds.push({ endBy: p.endBy, stopIdx: p.stopIdx });
+    }
+    p.historyEnds = historyEnds;
     p.endBi = cur.endBi;
     p.endBy = cur.endBy;
     p.stopIdx = cur.stopIdx;
@@ -820,24 +832,18 @@
   //   -1：暂时无法确认（线段延伸到当前可见极值）
   //   -2：起点本身不成立（前三笔无重叠），由调用方后移一笔重找起点
   //
-  // 算法依据「线段划分的步骤和算法」（特征序列分型法），
-  // 而不是把整段特征序列一次性合并后找分型——那样会犯资料点名的「先有鸡还是先有蛋」的错：
-  //   ① 假定转折点取第 2n+1 笔的结束点（k = start+2, start+4 …，与起点同向），线段至少三笔；
-  //   ② 第一特征序列以转折点为界分左右。左半（start+1…k-1 的反向笔）按原线段方向标准化，
-  //      末元素为 Y1；右半从拐点后第一笔 k+1 起，同样按原线段方向标准化。
-  //      左右各自标准化、绝不跨转折点合并——这正是第一种情况「笔破坏力度大」的体现；
-  //   ③ Y2 = 转折点后第一笔（k+1）。Y1/Y2 有缺口 → 第二种情况；无缺口 → 第一种情况。
-  //      有缺口 ≡ Y2 没能笔破坏原线段（资料 1.4.10：缺口与笔破坏是一件事的两面）；
-  //   ④ 第一种情况：Y2 破坏了 Y1，且 Y3（右半标准化后的第二个元素）不再创同向新极值，
-  //      说明反向走势已发展成线段 → 原线段在 k 结束；
-  //   ⑤ 第二种情况：构造第二特征序列（从 k+2 起隔笔取），包含方向由「能否回补第一特征序列
-  //      缺口」决定（不能回补取原线段方向，能回补取相反方向），并迭代到无包含为止
-  //      （资料 1.4.12 第三步）；第二序列出现反方向分型 → 原线段结束。
-  //      第二序列只取到「原线段被创新极值」之前，否则会拿很多年后的走势来确认当下的转折；
-  //   ⑥ 线段终结的充要条件是形成新的反向线段（线段分解定理），候选终点还要通过
-  //      「从 k+1 起能真的划出一条反向线段」的验证；不通过即 78 课的古怪线段，线段继续；
-  //   ⑦ 段的两端必须一顶一底：起点是段内一端的极值（向上线段的回调不破起点），
-  //      终点是另一端的极值（向上线段结束于段内最高点）。
+  // 算法依据用户确认的特征序列分型法口径：
+  //   ① 线段至少三笔；第一特征序列从起点后的第一根反向笔开始，隔笔取元素；
+  //   ② 第一特征序列先按原线段方向做包含处理，再检查标准特征序列的分型。
+  //      当前实现将整条第一特征序列统一处理，包含关系可以跨越假想转折点；
+  //   ③ 向上笔开始的线段只检查顶分型，向下笔开始的线段只检查底分型；
+  //   ④ 第一、第二特征序列元素之间无缺口时，按第一种情况检查；
+  //      有缺口时，构造第二特征序列，必须出现相应的反向分型，才满足第二种情况；
+  //   ⑤ 第二特征序列同样先按原线段方向做包含处理。当前实现从候选终点之后扫描到
+  //      当前可用笔序列末端；不把「缺口是否回补」当作第二序列分型成立的必要条件；
+  //   ⑥ shapeOK 与 reverseOK 是现有实现中的端点形态和反向结构校验；
+  //      fallback 仅表示暂定候选，不等于已经满足特征序列分型的理论确认条件。
+  //   ⑦ 段的两端仍须满足一顶一底及段内极值约束。
   function findSegEnd(bis, start, depth, info) {
     depth = depth || 0;
     const up = bis[start].dir === 'up';
@@ -899,12 +905,6 @@
       if (up ? bis[k].dir !== 'up' : bis[k].dir !== 'down') continue;
       const gap = up ? (Y1.hi < Y2.lo) : (Y2.hi < Y1.lo);
 
-      // 反向一笔直接吞掉整段（跌破/升破线段起点）：段必然结束于此。
-      // 但仅限「此后不再有同向新极值」的情形：若破坏笔之后又创新高/新低，
-      // 说明只是一次深幅回抽，段还在延续。
-      const broke = (up ? (bis[k + 1].lo < bis[start].lo) : (bis[k + 1].hi > bis[start].hi))
-                    && !extendable(k);
-
       if (!gap) {
         // ④ 第一种情况：特征序列无缺口，分型成立即可确认
         if (!shapeOK(k)) continue;
@@ -935,7 +935,8 @@
         if (up ? (b.lo < a.lo && b.lo < c.lo && b.hi < a.hi && b.hi < c.hi)
                : (b.hi > a.hi && b.hi > c.hi && b.lo > a.lo && b.lo > c.lo)) { ok2 = true; break; }
       }
-      if (!ok2 && !broke) continue;
+      // 第二种情况必须出现第二特征序列反向分型；突破起点不能替代该条件。
+      if (!ok2) continue;
       if (reverseOK(k)) { if (info) info.case = filled ? 'gap2' : 'gap'; return k; }
       if (!extendable(k)) fallback = k;
     }
@@ -1058,9 +1059,9 @@
   // 调大 → 末段更容易被当成「未完成」；调小 → 末端更容易冒出 prov 兜底段。
   const SEG_TAIL_WINDOW = 12;
 
-  // 「一笔成段」（资料 67 课：缺口可看作三个缺口迭加）默认关闭。
-  // 「线段至少由连续的三笔构成」是定义级约束（62/65 课），一笔独段在主图上必然表现为
-  // 「段=一笔」且段号与笔号挤在同一端点。确需恢复该特殊口径时改 true。
+  // 普通兜底「一笔成段」默认关闭；但紧接前段的「逆向缺口」是独立特例，不受此开关限制。
+  // 依据资料 67 课「缺口可看作三个缺口迭加」：judgeSegments 前面的 reverseGapOK 分支
+  // 保留该特例；本开关只控制 findSegEnd 返回 end===i 时的普通兜底分支。
   const ALLOW_ONE_STROKE_SEG = false;
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1121,7 +1122,7 @@
   // ══════════════════════════════════════════════════════════════════════════
   // 线段后处理（repair）：工程修复，只允许「向前合并 / 延长端点 / 回填起点」，
   //   禁止凭空生成新段，也禁止让段与段之间出现空隙或重叠。
-  //   顺序固定：fillSegGaps（补缝）→ A 校验（逆时间传递）→ prov 清理 →
+  //   顺序固定：fillSegGaps（补缝）→ A 校验（逆时间传递）→
   //             normalizeSegments（同向伪段并回）→ pullBackStarts（起点回填）
   //   收尾用 assertSegInvariants 严格校验：后处理改了端点，必须仍然满足结构不变量。
   // ══════════════════════════════════════════════════════════════════════════
@@ -1170,9 +1171,9 @@
       if (!changed) break;
     }
 
-    // 虚线只留末段：中途的段即便当初是兜底确认的，后面既然已经走出新的一段，
-    //   它的端点就已经成立，图上按实线画；虚线只用于「最后一段还没走完」。
-    for (let i = 0; i + 1 < filled.length; i++) if (filled[i].prov) filled[i].prov = false;
+    // prov 表示该段终点来自末端兜底、尚未满足理论确认条件。
+    // 后面出现新段本身不能证明这个暂定终点正确，因此这里不自动清除 prov；
+    // 只有后续独立结构校验明确撤销/改写该段时，才由对应逻辑处理其状态。
     // 78课形态自检：顶必须高于底、每一段必须被后一段破坏，不满足的按「A、B、C
     // 只能算一个线段」并入前一段（否则会出现"向上线段最高点低于起点"这类明显错误）。
 
@@ -1515,10 +1516,10 @@
       // pw：结构极值 + 合并K线区间 + MACD 柱面积（原文 24 课的力度口径）
       const pw = b.pw || null;
       if (b.dir === 'up') {
-        return { dir: 'up', hi: b.hi, lo: b.lo, hiK: eK, loK: sK, sK, eK, pw, level: b.level || 1,
+        return { dir: 'up', hi: b.hi, lo: b.lo, hiK: eK, loK: sK, sK, eK, sRaw: sM.s, eRaw: eM.e, pw, level: b.level || 1,
                  hiRaw: rawOf(eM, false, b.hi), loRaw: rawOf(sM, true, b.lo) };
       }
-      return { dir: 'down', hi: b.hi, lo: b.lo, hiK: sK, loK: eK, sK, eK, pw, level: b.level || 1,
+      return { dir: 'down', hi: b.hi, lo: b.lo, hiK: sK, loK: eK, sK, eK, sRaw: sM.s, eRaw: eM.e, pw, level: b.level || 1,
                hiRaw: rawOf(sM, false, b.hi), loRaw: rawOf(eM, true, b.lo) };
     });
   }
@@ -1568,10 +1569,12 @@
       const lv = seg.level || 2;
       if (seg.dir === 'up') {
         // 向上线段：起点=底分型（低点），终点=顶分型（高点）
-        return { dir: 'up', lo: b0.lo, hi: b1.hi, loK: sK, hiK: eK, sK, eK, pw, level: lv, ...X };
+        return { dir: 'up', lo: b0.lo, hi: b1.hi, loK: sK, hiK: eK, sK, eK,
+                 sRaw: m[b0.s].s, eRaw: m[b1.e].e, pw, level: lv, ...X };
       }
       // 向下线段：起点=顶分型（高点），终点=底分型（低点）
-      return { dir: 'down', hi: b0.hi, lo: b1.lo, hiK: sK, loK: eK, sK, eK, pw, level: lv, ...X };
+      return { dir: 'down', hi: b0.hi, lo: b1.lo, hiK: sK, loK: eK, sK, eK,
+               sRaw: m[b0.s].s, eRaw: m[b1.e].e, pw, level: lv, ...X };
     });
   }
 
@@ -1634,6 +1637,8 @@
   function buildBS(items, zs, macdArr, barsArr, beis) {
     const out = [];
     const n = items.length;
+    // 与 main 原有级别过滤口径保持一致：按当前 items 首项级别筛选中枢。
+    const itemLv = items[0] && items[0].level;
     // macdArr / barsArr 必传（六个调用点都传了）；早期版本会回退到 app.js 闭包里的
     // macd / bars，抽成独立文件后那两个变量已不存在，回退即 ReferenceError。
     const M = macdArr || [], B = barsArr || [];
@@ -1694,16 +1699,28 @@
         // a、c 不必同向；这里不再另加“相邻同向笔创新低且力度缩小”的事后门槛。
         if (!it.pending && posOk1('B1', it, i) && beis && beis.trend.has(i)
             && !(beis.tentative && beis.tentative.has(i))) {
-          out.push({ type: 'B1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it) });
+          const confirm = items[i + 1];
+          out.push({ type: 'B1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it),
+            // 趋势背驰一类点在第一根已完成的反向构件确认后成立。
+            confirmK: confirm && Number.isInteger(confirm.eRaw) ? confirm.eRaw : null,
+            confirmDate: confirm && Number.isInteger(confirm.eRaw) && B[confirm.eRaw] && B[confirm.eRaw].d != null ? String(B[confirm.eRaw].d) : '' });
         } else if (!it.pending && posOk1('B1', it, i) && beis && beis.pan.has(i)) {
-          out.push({ type: 'BP', tag: '盘买1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it) });
+          out.push({ type: 'BP', tag: '盘买1', price: extLo(it), k: ptK(it, true), bi: i, zeroWarn: zeroWarn(it),
+            // 盘整背驰点本身的构件完成时即为信号确认时点。
+            confirmK: Number.isInteger(it.eRaw) ? it.eRaw : null,
+            confirmDate: Number.isInteger(it.eRaw) && B[it.eRaw] && B[it.eRaw].d != null ? String(B[it.eRaw].d) : '' });
         }
       } else {
         if (!it.pending && posOk1('S1', it, i) && beis && beis.trend.has(i)
             && !(beis.tentative && beis.tentative.has(i))) {
-          out.push({ type: 'S1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it) });
+          const confirm = items[i + 1];
+          out.push({ type: 'S1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it),
+            confirmK: confirm && Number.isInteger(confirm.eRaw) ? confirm.eRaw : null,
+            confirmDate: confirm && Number.isInteger(confirm.eRaw) && B[confirm.eRaw] && B[confirm.eRaw].d != null ? String(B[confirm.eRaw].d) : '' });
         } else if (!it.pending && posOk1('S1', it, i) && beis && beis.pan.has(i)) {
-          out.push({ type: 'SP', tag: '盘卖1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it) });
+          out.push({ type: 'SP', tag: '盘卖1', price: extHi(it), k: ptK(it, false), bi: i, zeroWarn: zeroWarn(it),
+            confirmK: Number.isInteger(it.eRaw) ? it.eRaw : null,
+            confirmDate: Number.isInteger(it.eRaw) && B[it.eRaw] && B[it.eRaw].d != null ? String(B[it.eRaw].d) : '' });
         }
       }
     }
@@ -1730,107 +1747,103 @@
       // 一类点已有 !it.pending，二类点原来漏了（审查条目 M3-1）。
       if (c.pending) continue;
       if ((p1.type === 'B1' || p1.type === 'BP') && c.dir === 'down' && extLo(c) > p1.price) {
-        out.push({ type: 'B2', price: extLo(c), k: ptK(c, true), bi: i + 2 });
+        out.push({ type: 'B2', price: extLo(c), k: ptK(c, true), bi: i + 2,
+          // 二类点在第一次回调构件完成时确认；后续行情不得改变这个确认时点。
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       } else if ((p1.type === 'S1' || p1.type === 'SP') && c.dir === 'up' && extHi(c) < p1.price) {
-        out.push({ type: 'S2', price: extHi(c), k: ptK(c, false), bi: i + 2 });
+        out.push({ type: 'S2', price: extHi(c), k: ptK(c, false), bi: i + 2,
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       }
     }
 
-    // 三类买卖点：中枢结束后，第一次「真正离开」的走势 + 它的第一根反向回抽。
-    //   原实现只盯 j0 这一笔：若中枢末端是回抽段、j0 还在中枢里磨，或第一笔离开又回到中枢，
-    //   后面的三买三卖就整段漏掉（45 段的伦敦金只标出 5 个三买）。这里改成向后找第一次成功离开。
-    //   每个中枢最多给一个三买/三卖：原文「必须是第一次」。
-    const itemLv = items[0] && items[0].level;
+    // 三类买卖点：只使用 scanZs 在该中枢结束时记录的确认信息。
+    //   scanZs 在确认「离开段 + 第一根未回到中枢的反向回抽段」时，
+    //   已写入 endBy(B3/S3) 与 stopIdx（回抽段在 items 中的索引）。
+    //   这里不再用未来的下一个中枢 idxStart 反推旧中枢的搜索上限，也不向后扫描候选；
+    //   否则未来中枢一旦以更早的 idxStart 被识别，就可能缩短旧中枢的搜索窗口，
+    //   回头改变此前已经完成的三类点判断。
+    //   plain/up9/expand 各自传入本档 scanZs 的中枢对象，因此仍按当前档的 ZG/ZD 与结束口径判断。
     for (const z of zs) {
       if (itemLv != null && z.level != null && z.level !== itemLv) continue;
-      // z.idxEnd 是该中枢末元素在 items（笔或线段）中的索引；不能拿 endBi（K线/分型索引）来切数组
-      const j0 = (z.idxEnd != null ? z.idxEnd : z.endBi) + 1;
-      if (j0 >= n) continue;
-      // 三类点只在中枢结束到「下一个中枢形成」之间有效。再往后价格早已进入新中枢，
-      // 旧中枢的 ZG/ZD 已经失效；不设这条上限，会把多年后的暴跌低点拿去和旧中枢的 ZG 比，
-      // 判成「回抽不破 ZG」的三买（创业板 2015 年 4037 的一卖就是这样被误判的三买反噬掉的）。
-      const nz = zs.find(q => q.idxStart > z.idxEnd);
-      const limit = nz ? nz.idxStart : n;
-      let cand = -1, kind = null;
-      // 情形 A：j0 本身就是回抽笔——中枢末段已离开到区间之外，j0 整笔不回中枢。
-      //   这里必须允许 j0 == limit：新中枢正好从这根回抽段起算时，这根段既是旧中枢的
-      //   三买回抽、又是新中枢的第一段（原文「上涨中的中枢从回落的高点算起」），
-      //   若按 j0 < limit 把它排除，恰恰会把「三买段=新中枢首段」的那一批点全删掉
-      //   （实测茅台日线 39 个三类点里 29 个正是这种，改前只剩 10 个）。
-      //   注意几何比较一律用 extLo/extHi（段内实际极值），不能用 c.lo/c.hi（端点）：
-      //   ZG/ZD 本身是 buildSegZs 用段内极值算的，用端点去比等于两个坐标系混用，
-      //   端点 1228、段内最低 1151 的「古怪线段」就会判出「没跌破 ZG」的假三买。
-      if (j0 <= limit) {
-        if (items[j0].dir === 'down' && extLo(items[j0]) > z.ZG) { cand = j0; kind = 'B3'; }
-        else if (items[j0].dir === 'up' && extHi(items[j0]) < z.ZD) { cand = j0; kind = 'S3'; }
-      }
-      // 情形 B：从 j0 起找第一次离开段，再看紧随其后的反向笔是否回到中枢。
-      //   上限同样取 <= limit：中枢末段退到 Z 段后，回抽段往往正好是下一个中枢的第一段
-      //   （idxStart===limit），若按 k+1 < limit 截断，正好把「离开段+回抽段」这一对切掉。
-      for (let k = j0; cand < 0 && k + 1 <= limit && k + 1 < n; k++) {
-        const a = items[k], b = items[k + 1];
-        if (a.dir === 'up' && extHi(a) > z.ZG) {
-          if (b.dir === 'down' && extLo(b) > z.ZG) { cand = k + 1; kind = 'B3'; }
-          else if (b.dir === 'down') k += 1;   // 回抽回到中枢：这轮离开失败，从回抽之后继续找
-        } else if (a.dir === 'down' && extLo(a) < z.ZD) {
-          if (b.dir === 'up' && extHi(b) < z.ZD) { cand = k + 1; kind = 'S3'; }
-          else if (b.dir === 'up') k += 1;
-        }
-      }
-      if (cand >= 0) {
+      // 普通中枢只有当前结束事件；扩张档合并中枢还携带合并前已确认的历史结束事件。
+      // 历史事件保留用于历史买卖点标注，当前推演仍只读取 z.endBy/z.stopIdx。
+      const events = (Array.isArray(z.historyEnds) ? z.historyEnds : [])
+        .concat([{ endBy: z.endBy, stopIdx: z.stopIdx }]);
+      for (const ev of events) {
+        const kind = ev.endBy === 'B3' ? 'B3' : (ev.endBy === 'S3' ? 'S3' : null);
+        if (!kind || !Number.isInteger(ev.stopIdx)) continue;
+        const cand = ev.stopIdx;
+        if (cand < 0 || cand >= n) continue;
         const c = items[cand];
-        // 三买/三卖的回抽必须是**已完成**的构件：45 课要求「次级别回抽结束」。
-        // 末段由 withPendingTail 补尾笔撑出来时它是未完成段，此时打三买等于在下跌半途喊回抽结束
-        // （一类点早已有 !it.pending，三买路径原来漏了这一条，审查条目 M3-1）。
-        if (c.pending) continue;
-        // 标注点同样落在段内极值那根 K 线上，否则标签会画在一根明显不是最低点的分型上
+        // scanZs 的结束标记可能先由尾部候选结构产生；回抽构件未完成时不生成信号。
+        // 后续只有该构件完成后，才在同一确认位置生成三买/三卖。
+        if (!c || c.pending) continue;
+        // 标注点落在回抽段内实际极值所在的原始 K 线上。
         out.push({ type: kind, price: kind === 'B3' ? extLo(c) : extHi(c),
-          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand });
+          k: kind === 'B3' ? ptK(c, true) : ptK(c, false), bi: cand,
+          // 信号发生点 k 与确认点 confirmK 分开：确认点是第一根未回到中枢的反向构件结束处。
+          confirmK: Number.isInteger(c.eRaw) ? c.eRaw : null,
+          confirmDate: Number.isInteger(c.eRaw) && B[c.eRaw] && B[c.eRaw].d != null ? String(B[c.eRaw].d) : '' });
       }
     }
 
-    // 同段两端的位置互斥：一条向上线段若起点是一买（或还在中枢下方的二买）、终点是三卖，
-    // 这整段反弹连中枢都没回到，说明前面的下跌趋势根本没完成，那个买点是中继背驰、不是一买。
-    // 这是「同类买卖点可枚举组合」里被位置关系直接排除的一种（买点卖点同在中枢下方）；
-    // 反向的「三买—一卖」不能一起删：三买后的主升浪终点正是一卖，那是最标准的上涨结构。
-    const drop = new Set();
-    // 一类买卖点一旦出现即为历史事实，后续走势不采用事后删除/降级；二类点随一类保留。
-    for (const s3 of out) {
-      if (s3.type !== 'S3' || s3.bi <= 0) continue;
-      const k = s3.bi;                                  // 段 k 向上，终点才是三卖
-      if (!items[k] || items[k].dir !== 'up') continue;
-      for (const b of out) {
-        if (b.bi !== k - 1) continue;                   // 段 k 的起点 = 段 k-1 的终点
-        if (b.type === 'B2') {
-          const z = prevZsOf(b.bi);
-          if (z && b.price < z.ZD) drop.add(b);         // 只有「中枢之下的纯二买」才排除
-        }
-      }
-    }
-    const kept = drop.size ? out.filter(p => !drop.has(p)) : out;
+    // 历史信号按确认时点固定：后续出现的 S3 不得回头删除此前已经确认的 B2。
+    // 即使 B2 与后续 S3 落在相邻构件、且都位于旧中枢下方，也只能把这种组合
+    // 作为后续结构信息呈现，不能用后来的信号撤销先前已经成立的历史信号。
+    // 若要表达「同段两端互斥」，必须在 B2 首次确认的当时就能由已知结构判定，
+    // 不能等未来 S3 出现后再回写过去。
+    const kept = out;
 
-    // 去重：同一根K线、同一方向只保留一个；再按 K 线时间排序（一/二/三类是分批推入的，
-    // 不排序会让绘制与「最新买卖点」按类别而非按时间取用）。
-    // 二买与三买可以合一是原文明确允许的唯一「重合」情形（一买后次级别直接上破前中枢，
-    // 回抽不触及 ZG，二买位置落在中枢之上即与三买合一；卖点对称）。同 K 同向同时成立时
-    // 合成 B23 / S23，只画一个标签——否则「段买2」「段买3」两个标签会叠在同一根K线上。
+    // 同一根 K 线的同向二、三类点，只有确认时点相同才合并。
+    // 不同确认时点必须各自保留，不能让后来确认的三类点覆盖早先二类点。
     const dedup = new Map();
     for (const p of kept) {
-      const key = p.k + '@' + p.type[0];       // 同 K 同方向（同一根K线的高低点可以各有一个点）
-      const cur = dedup.get(key);
-      if (!cur) { dedup.set(key, p); continue; }
-      const s = new Set([cur.type, p.type]);
-      if (s.has('B2') && s.has('B3')) {
-        dedup.set(key, Object.assign({}, p.type === 'B3' ? p : cur, { type: 'B23' }));
-      } else if (s.has('S2') && s.has('S3')) {
-        dedup.set(key, Object.assign({}, p.type === 'S3' ? p : cur, { type: 'S23' }));
+      const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      const key = p.k + '@' + p.type[0] + (pairType ? '@' + p.type : '');
+      if (!dedup.has(key)) dedup.set(key, p);
+      // 其他同向同 K 的信号仍按原规则保留先到者。
+    }
+    const unique = [...dedup.values()];
+    const merged = new Map();
+    for (const p of unique) {
+      const isPair = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      if (!isPair) {
+        const key = p.k + '@' + p.type[0];
+        if (!merged.has(key)) merged.set(key, p);
+        continue;
       }
-      // 其余同向同 K：保留先到的（一类先入，二类次之，三类最后）
+      // 一类点与二/三类点若落在同一方向同一 K 线上，维持原有优先级：一类点先保留。
+      if (merged.has(p.k + '@' + p.type[0])) continue;
+      const confirmKey = p.confirmDate ? 'D' + String(p.confirmDate)
+        : (Number.isInteger(p.confirmK) ? 'K' + p.confirmK : '');
+      const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const key = baseKey + '@' + p.type;
+      const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
+        : p.type === 'S2' ? 'S3' : 'S2';
+      const mateKey = baseKey + '@' + mateType;
+      const mate = merged.get(mateKey);
+      if (mate && confirmKey && ((p.type === 'B2' && mate.type === 'B3')
+          || (p.type === 'B3' && mate.type === 'B2')
+          || (p.type === 'S2' && mate.type === 'S3')
+          || (p.type === 'S3' && mate.type === 'S2'))) {
+        const buy = p.type[0] === 'B';
+        const two = p.type.endsWith('2') ? p : mate;
+        const three = p.type.endsWith('3') ? p : mate;
+        merged.delete(mateKey);
+        merged.set(baseKey + '@' + (buy ? 'B23' : 'S23'), Object.assign({}, three, {
+          type: buy ? 'B23' : 'S23',
+          parts: [two, three]
+        }));
+      } else if (!merged.has(key)) {
+        merged.set(key, p);
+      }
     }
     // 3.6 / M7 信号唯一键：同一根 K 线可能同时有笔级别与段级别的点（两者共用 bars 索引），
     // 也可能被多次重算——键里必须带级别，否则「笔买1」与「段买1」会在同一个 Map / 表里互吞。
     // 键 = 级别:类型@barIndex，既做幂等去重，也让上游（渲染命中框、侧栏、日志）能按同一键定位。
-    const outArr = [...dedup.values()].sort((a, b) => a.k - b.k);
+    const outArr = [...merged.values()].sort((a, b) => a.k - b.k);
     const sigLv = (items[0] && items[0].level) || 1;
     const seenSig = new Set();
     const finalArr = [];
@@ -1876,7 +1889,16 @@
   //   后面一根反向笔走完就可能延长。旧实现把它当已确认段，直接进段中枢划框、进段背驰比面积、
   //   进段买卖判一买，等于拿未定型的段当结论。
   //   这里把它从已确认段序列里摘掉，交给 pendingSegment 画虚线（未完成走势不构成操作依据）。
-  const segRaw0 = buildSegments(segBis, mergedArr);
+  const freshSegRaw0 = buildSegments(segBis, mergedArr);
+  // 历史冻结按「已形成的反向段」确认，而不是只看当前段自己的 prov。
+  // 当前段即使 prov=false，若它后面的反向段仍是 prov=true，后续新极值仍可能撤销该反向段、
+  // 并延长当前段（见 601808 15F ④b 用例）。因此只冻结「本段与下一段均非 prov」的连续前缀。
+  const restoredSegments = restoreSegmentHistory(segBis, mergedArr, rawBars,
+    freshSegRaw0, opts && opts.segmentHistory);
+  const segRaw0 = restoredSegments.segments;
+  const segHistoryReady = restoredSegments.ready;
+  const segHistory = segHistoryReady
+    ? segmentHistoryRecords(segRaw0, segBis, mergedArr, rawBars) : [];
   // 进行中的末段（prov）：终点已经由 A 校验延到最新的同向极值笔，直接拿它画虚线，
   //   不能再交给 pendingSegment 从「段后第一笔」重新起一段——那会丢掉段起点，
   //   窗口很短时还会因为不足三笔连虚线都没有（601808 5F 段4 卡在 12.69 就是这么来的）。
@@ -1945,11 +1967,9 @@
     //   越过波动界 DD/GG → 反趋势（回抽直接翻过中枢的全部波动范围）
     //   进入中枢区间 [ZD,ZG] → 更大级别盘整（原文「当反弹至少要重新触及最后一个中枢…将发生转折」）
     //   只碰到 DD/GG 而没进区间 → 级别扩展（原文「只触及最后一个中枢的 DD=min(dn) 的反弹」，最弱的一种转折）
-    //   连 DD/GG 都不到 → 原文没有这一种：反弹连中枢边缘都没碰上、随后又创了新极值，
-    //                    说明这个背驰点没兑现。标成「未兑现」并从走势分解点里剔除，
-    //                    否则一个还在走的走势会被切成两截（伦敦金 60F 的 38 就是这样：
-    //                    反弹 4217.2 连前中枢 DD 4253.5 都没碰到，之后跌到 3870.2）。
-    // 必须在 buildBS 之前算：没兑现的背驰不能再生出一类买卖点（那个一买/一卖本来就是假的）。
+    //   连 DD/GG 都不到 → 不能仅凭第一段反向回抽就认定未兑现；还要等后续已完成的原方向构件
+    //                    重新创出背驰构件的极值，才标记 dead（例如伦敦金 60F 的 38）。
+    // dead 是后续确认状态：保留历史一类点与走势分解点，只从当前推演和区间套确认中排除。
     const reversalOf = (pairs, items, zsList) => {
       const lastZs = k => {
         let best = null;
@@ -1959,22 +1979,43 @@
       for (const p of pairs) {
         if (p.verdict.kind !== '趋势背驰') continue;
         const nx = items[p.c + 1], z = lastZs(p.c);
-        if (!nx || !z) { p.der.rev = ''; continue; }
+        // 第一段反向构件尚未完成时，不作 29 课分类，也不判断未兑现。
+        if (!nx || nx.pending || !z) { p.der.rev = ''; continue; }
         const down = p.dir === 'down';
-        const ext = down ? nx.hi : nx.lo;                 // 回抽段的极值
+        const ext = down ? nx.hi : nx.lo;                 // 第一段反向回抽的极值
         const dd = z.DD != null ? z.DD : z.ZD, gg = z.GG != null ? z.GG : z.ZG;
-        // 分档只看两件事（29 课原文：「关键就是看反弹中第 1 个前趋势最后一个中枢级别的次级别走势，
-        // 是否重新回抽最后一个中枢里，如果不能，那第一种情况的可能就很大了」）：
-        //   ① 回抽有没有**进入中枢区间 [ZD, ZG]** —— 原文用「重新触及最后一个中枢」分「转折」与「级别扩展」，
-        //      所以下沿是 ZD / ZG（中枢边界），不是 ZG / ZD（那是把半个中枢也算成没回去，会漏判转弯）；
-        //   ② 转折之后是盘整还是反趋势 —— 原文按后续走势级别区分，图上没有未来数据，用「越过整个
-        //      波动区间 DD~GG」作代理：翻过中枢成立以来所有的波动，就按反趋势记。
-        // 连波动界 DD/GG 都没碰到，是原文排除的情况（那说明在下面又形成了新中枢），
-        // 实测里它对应「背驰没兑现」：标 dead 仅记录后续确认状态，不删除已生成的一类点；
-        // 一类点是否成立仍由 a/c 力度比较与两个中枢决定。
-        if (down) p.der.rev = ext > gg ? '反趋势' : (ext >= z.ZD ? '更大级别盘整' : (ext >= dd ? '级别扩展' : '未兑现'));
-        else p.der.rev = ext < dd ? '反趋势' : (ext <= z.ZG ? '更大级别盘整' : (ext <= gg ? '级别扩展' : '未兑现'));
-        if (p.der.rev === '未兑现') p.der.dead = true;
+        // 分档只看第一段反向回抽是否触及最后一个中枢的区间与波动界：
+        //   ① 进入中枢区间 [ZD, ZG] → 更大级别盘整；
+        //   ② 只触及 DD/GG 而未进入区间 → 级别扩展；
+        //   ③ 越过整个波动区间 DD~GG → 反趋势。
+        // 第一段反向回抽连 DD/GG 都未触及，不能立即认定未兑现：
+        // 还必须等后续已完成的原方向构件重新创出背驰构件的极值，才确认 dead。
+        if (down) {
+          if (ext > gg) p.der.rev = '反趋势';
+          else if (ext >= z.ZD) p.der.rev = '更大级别盘整';
+          else if (ext >= dd) p.der.rev = '级别扩展';
+        } else {
+          if (ext < dd) p.der.rev = '反趋势';
+          else if (ext <= z.ZG) p.der.rev = '更大级别盘整';
+          else if (ext <= gg) p.der.rev = '级别扩展';
+        }
+        if (p.der.rev) continue;
+
+        // 反向回抽未触及波动界：继续等待原方向的已完成构件。
+        // 只有它重新突破背驰构件自身的极值，才把背驰确认标记为「未兑现」。
+        const origin = items[p.c];
+        for (let j = p.c + 2; j < items.length; j++) {
+          const next = items[j];
+          // pending 构件尚未完成；后续数据不能越过它提前作确认。
+          if (!next || next.pending) break;
+          if (next.dir !== p.dir) continue;
+          const madeNewExtreme = down ? next.lo < origin.lo : next.hi > origin.hi;
+          if (madeNewExtreme) {
+            p.der.rev = '未兑现';
+            p.der.dead = true;
+            break;
+          }
+        }
       }
     };
     reversalOf(biBeiArr, biIt, biZsRaw0);
@@ -1987,7 +2028,8 @@
       .map(p => p.c));
     for (const p of segBeiArr) {
       const sg = segArr[p.c];
-      p.der.nested = !!(sg && biConfirm.has(sg.end));
+      // 段级背驰若已确认未兑现，不参与区间套共振。
+      p.der.nested = !!(!p.der.dead && sg && biConfirm.has(sg.end));
     }
     if (typeof window !== 'undefined' && window.__CHK && window.__CHK.dbg) {
       window.__CHK.rev = { bi: biBeiArr.filter(p => p.der.rev).map(p => p.c + 1 + ':' + p.der.rev), seg: segBeiArr.filter(p => p.der.rev).map(p => p.c + 1 + ':' + p.der.rev) };
@@ -1996,10 +2038,10 @@
     const beiSets = arr => ({
       // 一类买卖点看 a/c 比较与两个中枢，不再因后续「未兑现」确认而删掉历史一类点。
       trend: new Set(arr.filter(p => p.verdict.kind === '趋势背驰').map(p => p.c)),
-      // 末段还没回抽可比（reversalOf 里 p.rev === ''）的趋势背驰：面积式已经满足，但 29 课
-      // 的三分类（级别扩展/更大级别盘整/反趋势）还没定。这类先不给一类点：buildBS 用
-      // tentative 把它们挡掉，等回抽走出来再定，避免未确认就提前标一买/一卖。
-      tentative: new Set(arr.filter(p => p.verdict.kind === '趋势背驰' && !p.der.dead && !p.der.rev).map(p => p.c)),
+      // 反向构件尚未完成、回抽未触及波动界仍在等待，或后来确认「未兑现」时，
+      // 都不生成一类点。尤其 dead 只能影响确认时点之后的当前推演，不能因未来数据
+      // 反向补生成过去曾被暂缓的一类点；历史信号只保留当时已经成立的结果。
+      tentative: new Set(arr.filter(p => p.verdict.kind === '趋势背驰' && (!p.der.rev || p.der.dead)).map(p => p.c)),
       // 盘整背驰 → BP/SP。类盘整背驰（没有中枢）不上买卖点：力度对比缺少中枢依托，只作展示与读数。
       pan: new Set(arr.filter(p => p.verdict.kind === '盘整背驰').map(p => p.c)),
     });
@@ -2019,6 +2061,7 @@
     const decSet = (bsArr, beiArr) => {
       const s = new Set();
       for (const b of bsArr) if (isP1(b) && b.bi > 0) s.add(b.bi);
+      // dead 只记录后续未兑现，不回溯删除历史走势分解点。
       for (const p of beiArr) if (CUT_KINDS[p.verdict.kind] && p.c > 0) s.add(p.c);
       return s;
     };
@@ -2148,14 +2191,21 @@
       const beiSeg = buildBeiPairs(segIt, macdArr, szArr);
       reversalOf(beiBi, biIt, bzArr);
       reversalOf(beiSeg, segIt, szArr);
-      // 区间套同样按本档重算：段级背驰点的末笔若也是本档的笔级背驰点，标 nested
+      // 区间套同样按本档重算：段级背驰点的末笔若也是本档的笔级背驰点，标 nested。
+      // 与默认档保持一致：已确认未兑现的段级背驰不参与区间套共振。
       const confirmed = new Set(beiBi.filter(p => !p.der.dead && (p.verdict.kind === '趋势背驰' || p.verdict.kind === '盘整背驰')).map(p => p.c));
-      for (const p of beiSeg) { const sg = segArr[p.c]; p.der.nested = !!(sg && confirmed.has(sg.end)); }
+      for (const p of beiSeg) {
+        const sg = segArr[p.c];
+        p.der.nested = !!(!p.der.dead && sg && confirmed.has(sg.end));
+      }
       const biBS = buildBS(biIt, bzArr, macdArr, rawBars, beiSets(beiBi));
       const segBS = buildBS(segIt, szArr, macdArr, rawBars, beiSets(beiSeg));
       // 走势分解点随本档中枢/背驰/买卖点重算，不能沿用默认档的全局 segCuts。
       const trendCuts = sparseCuts(decSet(segBS, beiSeg), 3, segIt.length);
       return {
+        // 中枢数组与本档的背驰、买卖点、走势绑定；策略层必须读取同一档的 ZG/ZD。
+        biZs: bzArr,
+        segZs: szArr,
         biBei: beiBi,
         segBei: beiSeg,
         biBS: biBS,
@@ -2203,11 +2253,147 @@
       biCuts: biCuts, segCuts: segCuts,
       tiers: tierSets,
       biZsRaw0: biZsRaw0, segZsRaw0: segZsRaw0,
-      biIt: biIt, segIt: segIt,
+      biIt: biIt, segIt: segIt, segParts: segParts,
       // 三套中枢算法的产物（画框用；分析仍用上面的 biZs/segZs）
       biZsPlain: biZsPlain, biZsUp9: biZsUp9, biZsExpand: biZsExpand,
       segZsPlain: segZsPlain, segZsUp9: segZsUp9, segZsExpand: segZsExpand,
+      // 段级历史快照仅包含已由后续非暂定反向段确认的连续前缀。
+      segmentHistory: segHistory,
+      segmentHistoryReady: segHistoryReady,
     };
+  }
+
+  // 统一日期身份：与 app.js 的 barTimeKey 一致，忽略秒并补齐月/日/时前导零。
+  function segmentDateKey(value) {
+    const t = String(value == null ? '' : value).trim().replace('T', ' ');
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/.exec(t);
+    if (!m) return t.slice(0, 16);
+    const p2 = x => String(x).length < 2 ? '0' + x : String(x);
+    let key = m[1] + '-' + p2(m[2]) + '-' + p2(m[3]);
+    if (m[4] != null) key += ' ' + p2(m[4]) + ':' + p2(m[5]);
+    return key;
+  }
+
+  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的日期身份。
+  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
+    if (!bi) return '';
+    const mi = isStart ? bi.s : bi.e;
+    const mm = merged && merged[mi];
+    if (!mm) return '';
+    const rawK = isStart
+      ? (bi.dir === 'up' ? mm.loI : mm.hiI)
+      : (bi.dir === 'up' ? mm.hiI : mm.loI);
+    const b = bars && bars[rawK];
+    const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+    return d == null ? '' : segmentDateKey(d);
+  }
+
+  // 只有当前段和下一段都不是末端兜底段，当前段才算有独立的反向结构作确认。
+  // 必须取连续前缀：遇到第一条未确认边界就停止，不能越过它冻结后面的段。
+  function confirmedSegmentPrefix(segs) {
+    const out = [];
+    if (!Array.isArray(segs)) return out;
+    for (let i = 0; i + 1 < segs.length; i++) {
+      const current = segs[i], next = segs[i + 1];
+      if (!current || !next || current.prov || next.prov) break;
+      out.push(current);
+    }
+    return out;
+  }
+
+  function segmentHistoryRecords(segs, bis, merged, bars) {
+    const stable = confirmedSegmentPrefix(segs);
+    if (!stable.length || stable[0].start !== 0) return [];
+    const records = [];
+    for (const s of stable) {
+      const startDate = segmentStrokeEndpointDate(bis[s.start], merged, bars, true);
+      const endDate = segmentStrokeEndpointDate(bis[s.end], merged, bars, false);
+      if (!startDate || !endDate || !s.dir || !SEG_CASES.has(s.case)) return [];
+      records.push({ startDate, endDate, dir: s.dir, case: s.case, level: s.level || 2 });
+    }
+    return records;
+  }
+
+  // 只在快照可以从当前数据起点完整、连续地映射回笔序列时恢复。
+  // 若行情窗口缺少旧端点、日期重复或新旧结构无法拼接，就退回本次全量计算，不强行拼接。
+  function restoreSegmentHistory(bis, merged, bars, fresh, history) {
+    const source = Array.isArray(fresh) ? fresh : [];
+    if (!Array.isArray(history) || !history.length) return { segments: source, ready: true };
+    // 数据源可能只保留最近 N 根 K 线：快照最前面的线段会整体落到当前窗口左侧。
+    // 这类过期前缀不再参与恢复；当前窗口内的后续记录仍按端点严格映射。
+    // 若某条记录日期仍在可见窗口内却映射失败，不能跳过，必须安全回退。
+    const firstBar = bars && bars[0];
+    const firstRawDate = firstBar && (firstBar.d != null ? firstBar.d
+      : (firstBar.date != null ? firstBar.date : firstBar.datetime));
+    const firstVisibleDate = firstRawDate == null ? '' : segmentDateKey(firstRawDate);
+    let historyOffset = 0;
+    if (firstVisibleDate) {
+      while (historyOffset < history.length) {
+        const h = history[historyOffset];
+        if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
+            || (h.dir !== 'up' && h.dir !== 'down')) {
+          return { segments: source, ready: false };
+        }
+        if (segmentDateKey(h.startDate) >= firstVisibleDate) break;
+        historyOffset++;
+      }
+    }
+    const activeHistory = history.slice(historyOffset);
+    if (!activeHistory.length) return { segments: source, ready: true };
+    const starts = new Map(), ends = new Map();
+    for (let i = 0; i < (bis || []).length; i++) {
+      const sd = segmentStrokeEndpointDate(bis[i], merged, bars, true);
+      const ed = segmentStrokeEndpointDate(bis[i], merged, bars, false);
+      if (sd) starts.set(sd, starts.has(sd) ? -1 : i);
+      if (ed) ends.set(ed, ends.has(ed) ? -1 : i);
+    }
+    const frozen = [];
+    let firstStart = -1;
+    for (let i = 0; i < activeHistory.length; i++) {
+      const h = activeHistory[i];
+      if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
+          || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
+      const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
+      if (!Number.isInteger(start) || start < 0 || start >= bis.length
+          || !Number.isInteger(end) || end < 0 || end >= bis.length
+          || end < start || ((end - start) & 1)
+          || bis[start].dir !== h.dir || bis[end].dir !== h.dir
+          || (i > 0 && start !== frozen[i - 1].end + 1)) {
+        return { segments: source, ready: false };
+      }
+      if (i === 0) firstStart = start;
+      frozen.push({ start, end, dir: h.dir, case: h.case, prov: false, level: h.level || 2 });
+    }
+    // 用户向前加载更早K线后，旧快照的首段不再从笔0开始。
+    // 此时仅接受「新算出的前缀能完整接到旧快照首段之前」的情况；前缀不完整、
+    // 末段仍 prov 或方向不交替都会被后面的不变量检查挡下，安全退回全量计算。
+    let prefix = [];
+    if (firstStart > 0) {
+      const prefixBis = bis.slice(0, firstStart);
+      if (prefixBis.length < 3) return { segments: source, ready: false };
+      prefix = buildSegments(prefixBis, merged);
+      const lastPrefix = prefix[prefix.length - 1];
+      if (!prefix.length || prefix[0].start !== 0
+          || !lastPrefix || lastPrefix.end !== firstStart - 1 || lastPrefix.prov
+          || (prefix.inv && prefix.inv.hard && prefix.inv.hard.length)) {
+        return { segments: source, ready: false };
+      }
+    }
+    const offset = frozen[frozen.length - 1].end + 1;
+    const tail = bis.slice(offset);
+    const suffix = tail.length >= 3
+      ? buildSegments(tail, merged).map(s => Object.assign({}, s, {
+          start: s.start + offset, end: s.end + offset
+        }))
+      : [];
+    const combined = prefix.concat(frozen, suffix);
+    const inv = assertSegInvariants(bis, combined);
+    if (inv.hard.length) return { segments: source, ready: false };
+    Object.defineProperty(combined, 'inv', { value: inv, enumerable: false });
+    Object.defineProperty(combined, 'rawCount', {
+      value: frozen.length + (suffix.rawCount || suffix.length), enumerable: false
+    });
+    return { segments: combined, ready: true };
   }
 
   // 当前笔「进行中」状态（缠中说禅笔定理·第91课：方向变量 × 位置变量 → 四状态）
@@ -2759,6 +2945,7 @@
   }
 
   root.ChanCore = {
+    CHAN_ALGO_VER,
     chanMerge,
     findFractals,
     biGapOk,
@@ -2781,6 +2968,8 @@
     oneStrokeSegOK,
     SEG_TAIL_WINDOW,
     buildSegments,
+    confirmedSegmentPrefix,
+    restoreSegmentHistory,
     judgeSegments,
     postProcessSegments,
     assertSegInvariants,

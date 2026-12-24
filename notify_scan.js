@@ -184,9 +184,10 @@ function scanStock(st) {
   const pname = String(st.pname || '日');
   const raw = (st.bars || []).map(b => ({ d: String(b.d || ''), o: +b.o, h: +b.h, l: +b.l, c: +b.c, v: +b.v || 0 }));
   if (raw.length < 8) return { key: st.key, stock: st.stock, period: st.period, error: 'K线不足(' + raw.length + ')', events: [] };
-  const r = CC.computeSummary(raw, 1);
+  const macdMult = (st.macdMult === 2 || st.macdMult === 3) ? st.macdMult : 1;
+  const r = CC.computeSummary(raw, macdMult);
   const bars = r.bars || raw;
-  const macd = r.macd || CC.computeMacd(bars, 1);
+  const macd = r.macd || CC.computeMacd(bars, macdMult);
   const bis = r.bis || [];
   const merged = r.merged || [];
   const tier = (st.tier === 'up9' || st.tier === 'expand') ? st.tier : 'plain';

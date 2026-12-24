@@ -342,14 +342,12 @@ describe('④ 有缺口破坏（第二种情况）：端点不得被后处理改
     }
   });
 
-  test('后处理只放开「历史兜底段」的 prov：case=fb 且 prov=false ⇒ 后面必须已有新段', () => {
+  test('后续出现新段不能自动确认此前的 fb 暂定段', () => {
     const segs = CC.buildSegments(GAP2_BIS);
     const fb = segs.filter(s => s.case === 'fb');
     expect(fb.length).toBeGreaterThan(0);
-    segs.forEach((s, i) => {
-      // chan.js:1100-1102「虚线只留末段」：中途兜底段的端点已被后续段证明，故放开 prov
-      if (s.case === 'fb' && s.prov === false) expect(i).toBeLessThan(segs.length - 1);
-    });
+    // fb 表示终点尚未满足理论确认条件；仅仅因为后面还有段，不能清除 prov。
+    fb.forEach(s => expect(s.prov).toBe(true));
   });
 
   test('补缝逻辑 fillSegGaps 只补缝，不改写既有段的端点与 case', () => {
@@ -403,6 +401,147 @@ describe('④b 临时反向段被后续跌破起点时，应撤销并延长前�
     expect(segs[1].end).toBe(31);
     expect(segs[1].dir).toBe('up');
     expect(segs[1].prov).toBe(true);
+  });
+
+  test('暂定反向段未被确认期间，前一段不进入历史快照候选', () => {
+    const early = CC.postProcessSegments(REV_BIS.slice(0, 16), raw.slice(0, 2));
+    expect(CC.confirmedSegmentPrefix(early)).toEqual([]);
+    const extended = CC.postProcessSegments(REV_BIS, raw);
+    expect(extended[0].end).toBe(18);
+    expect(CC.confirmedSegmentPrefix(extended)).toEqual([]);
+  });
+});
+
+/* ============================== ④c 历史线段冻结边界 ============================== */
+describe('④c 历史线段冻结边界：必须由后续非暂定反向段确认', () => {
+  const seg = (start, end, dir, prov) => ({
+    start, end, dir, prov, case: prov ? 'fb' : 'gap2', level: 2,
+  });
+
+  test('当前段自身 prov=false 但下一段 prov=true 时，仍不得冻结当前段', () => {
+    const rows = [seg(0, 4, 'down', false), seg(5, 15, 'up', true)];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual([]);
+  });
+
+  test('只有后续反向段也非暂定时，才冻结前一段的连续前缀', () => {
+    const rows = [
+      seg(0, 4, 'down', false),
+      seg(5, 9, 'up', false),
+      seg(10, 14, 'down', false),
+      seg(15, 19, 'up', true),
+    ];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual(rows.slice(0, 2));
+  });
+
+  test('遇到第一处暂定边界后停止，不越过它冻结后面的段', () => {
+    const rows = [
+      seg(0, 4, 'down', false),
+      seg(5, 9, 'up', true),
+      seg(10, 14, 'down', false),
+      seg(15, 19, 'up', false),
+    ];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual([]);
+  });
+
+});
+
+/* ============================== ④d 历史线段快照映射 ============================== */
+describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
+  const bars = [0, 1, 2, 3].map(i => ({ d: '2026-01-0' + (i + 1) }));
+  const merged = [0, 1, 2, 3].map(i => ({ hiI: i, loI: i }));
+  const bis = [
+    { dir: 'down', lo: 9, hi: 11, s: 0, e: 1 },
+    { dir: 'up', lo: 9, hi: 12, s: 1, e: 2 },
+    { dir: 'down', lo: 8, hi: 12, s: 2, e: 3 },
+  ];
+  const history = [{
+    startDate: '2026-01-01', endDate: '2026-01-04',
+    dir: 'down', case: 'gap2', level: 2,
+  }];
+
+  test('端点日期完整匹配时恢复已确认段', () => {
+    const fresh = [];
+    const r = CC.restoreSegmentHistory(bis, merged, bars, fresh, history);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.prov]))
+      .toEqual([[0, 2, 'down', 'gap2', false]]);
+    expect(r.segments.inv.hard).toEqual([]);
+  });
+
+  test('K线日期格式不同但同一时刻时，端点仍可规范化匹配', () => {
+    const variedBars = [
+      { d: '2026-1-1 9:05:00' },
+      { d: '2026-01-02 09:05:00' },
+      { d: '2026-1-3T9:05:00' },
+      { d: '2026-1-4 9:05:00' },
+    ];
+    const variedMerged = Array.from({ length: 4 }, (_, i) => ({ hiI: i, loI: i }));
+    const variedBis = [
+      { dir: 'down', lo: 9, hi: 11, s: 0, e: 1 },
+      { dir: 'up', lo: 9, hi: 12, s: 1, e: 2 },
+      { dir: 'down', lo: 8, hi: 12, s: 2, e: 3 },
+    ];
+    const saved = [{
+      startDate: '2026-01-01 09:05', endDate: '2026-01-04 09:05',
+      dir: 'down', case: 'gap2', level: 2,
+    }];
+    const r = CC.restoreSegmentHistory(variedBis, variedMerged, variedBars, [], saved);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end])).toEqual([[0, 2]]);
+  });
+
+  test('历史端点缺失时放弃恢复，保留全量重算结果', () => {
+    const fresh = [{ start: 0, end: 2, dir: 'down', case: 'gap2', prov: false }];
+    const missing = [{ ...history[0], endDate: '2025-12-31' }];
+    const r = CC.restoreSegmentHistory(bis, merged, bars, fresh, missing);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toBe(fresh);
+  });
+
+  test('数据源滚动窗口移除最早历史后，跳过窗口左侧过期快照并恢复可见记录', () => {
+    const stale = {
+      startDate: '2025-12-28', endDate: '2025-12-30',
+      dir: 'up', case: 'gap2', level: 2,
+    };
+    const r = CC.restoreSegmentHistory(bis, merged, bars, [], [stale, history[0]]);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.prov]))
+      .toEqual([[0, 2, 'down', 'gap2', false]]);
+  });
+
+  test('端点日期重复导致映射歧义时安全回退，不抛异常', () => {
+    const duplicateBars = bars.concat([{ d: bars[0].d }]);
+    const duplicateMerged = merged.concat([{ hiI: 4, loI: 4 }]);
+    const duplicateBis = bis.concat([{ dir: 'up', lo: 8, hi: 11, s: 0, e: 4 }]);
+    const r = CC.restoreSegmentHistory(duplicateBis, duplicateMerged, duplicateBars, [], history);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toEqual([]);
+  });
+
+  test('前面追加更早行情后，能用已确认的新前缀接回原冻结线段', () => {
+    const rows = [
+      ['down', 4103.16, 4141.65], ['up', 4103.16, 4134.08], ['down', 4048.09, 4134.08],
+      ['up', 4048.09, 4108.4], ['down', 4023.03, 4108.4], ['up', 4023.03, 4065.37],
+      ['down', 3794.68, 4065.37], ['up', 3794.68, 3932.55], ['down', 3852.09, 3932.55],
+      ['up', 3852.09, 3924.11], ['down', 3872.78, 3924.11], ['up', 3872.78, 3948.81],
+      ['down', 3904.37, 3948.81], ['up', 3904.37, 3927.71], ['down', 3891.86, 3927.71],
+      ['up', 3891.86, 3952.37], ['down', 3871.3, 3952.37], ['up', 3871.3, 3902.61],
+      ['down', 3876.98, 3902.61],
+    ];
+    const extendedBis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
+    const extendedBars = Array.from({ length: 77 }, (_, i) => ({ d: 'd' + i }));
+    const extendedMerged = Array.from({ length: 77 }, (_, i) => ({
+      h: 4150 - (i % 5), l: 3700 + (i % 7), hiI: i, loI: i,
+    }));
+    const saved = [{
+      startDate: 'd64', endDate: 'd76',
+      dir: 'down', case: 'gap2', level: 2,
+    }];
+    const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, [], saved);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir]))
+      .toEqual([[0, 6, 'down'], [7, 15, 'up'], [16, 18, 'down']]);
+    expect(r.segments.inv.hard).toEqual([]);
   });
 });
 
@@ -866,11 +1005,10 @@ describe('⑧ 一类买卖点：a/c比较、两个中枢、历史不消失', () 
       bsItem('down', 12.5, 10.5, 4, 1),
     ];
     const beis = { trend: new Set(), tentative: new Set(), pan: new Set() };
-    const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3' };
+    const z = { idxStart: 0, idxEnd: 2, ZG: 10, ZD: 8, GG: 12, DD: 5, level: 1, endBy: 'B3', stopIdx: 4 };
     expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3' && p.bi === 4)).toBe(true);
     expect(CC.buildBS(items, [{ ...z, level: 2 }], [], [], beis).some(p => p.type === 'B3')).toBe(false);
-    items[4].lo = 9.8;
-    expect(CC.buildBS(items, [z], [], [], beis).some(p => p.type === 'B3')).toBe(false);
+    // endBy/stopIdx 是 scanZs 已确认并冻结的历史事件；buildBS 不再用后续数据重算或撤销它。
   });
 });
 
@@ -1125,5 +1263,208 @@ describe('⑩ 背驰口径：盘整、类趋势、类盘整', () => {
     expect(p.five).toBe(false);
     expect(Math.abs(p.read.rArea - 4 / 6) < 1e-9).toBe(true);
     expect(pairs.some(x => x.c === 4 && x.verdict.kind === '盘整背驰')).toBe(false);
+  });
+});
+
+/* ============================== ⑪ app 历史快照与走势重建回归 ============================== */
+describe('⑪ app 历史快照与走势重建回归', () => {
+  const APP_SRC = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const VER = (/window\.__CHAN_VER\s*=\s*'([^']+)'/.exec(APP_SRC) || [])[1] || '';
+  const HISTORY_SRC = (() => {
+    const s = APP_SRC.indexOf('  const BS_HISTORY_PREFIX =');
+    const e = APP_SRC.indexOf('  function applyComputed(', s);
+    const b = APP_SRC.indexOf('  function barTimeKey(d) {', s);
+    const be = APP_SRC.indexOf('  // 两段 K 线按时间键去重合并', b);
+    if (s < 0 || e < 0 || b < 0 || be < 0) throw new Error('app.js 历史快照代码定位失败');
+    return APP_SRC.slice(s, e) + '\n' + APP_SRC.slice(b, be);
+  })();
+  function makeStore() {
+    const map = new Map();
+    return {
+      map,
+      getItem(k) { return map.has(k) ? map.get(k) : null; },
+      setItem(k, v) { map.set(k, String(v)); },
+      removeItem(k) { map.delete(k); },
+    };
+  }
+  function loadHistoryApp(store, opts) {
+    opts = opts || {};
+    const ver = opts.ver || VER;
+    const chan = opts.algo != null ? Object.assign({}, CC, { CHAN_ALGO_VER: opts.algo }) : CC;
+    const ctx = {
+      console, localStorage: store,
+      fqMode: 0, dsrcMode: 'auto', lastDataMeta: null,
+    };
+    if (!opts.noChanCore) ctx.ChanCore = chan;
+    if (!opts.noWindow) ctx.window = { __CHAN_VER: ver };
+    vm.createContext(ctx);
+    vm.runInContext(HISTORY_SRC, ctx, { filename: 'app.js#history' });
+    return ctx;
+  }
+  const DATA = { code: '000001', market: 1, cat: 'index', period: '4', source: '东财' };
+  const PIVOTS = (() => {
+    const base = [10, 12, 11, 13.5, 12, 14, 11.5, 15, 13, 16, 12, 14.5, 11, 13.5, 10, 12.5];
+    const out = [];
+    for (let i = 0; i < 4; i++) for (const x of base) out.push(x + (i % 2 ? 0.2 * i : 0));
+    return out;
+  })();
+  const BARS = zigzag(PIVOTS, 4);
+
+  test('computeSummary(..., {segmentHistory}) 全链路恢复并返回可用 segParts', () => {
+    const r = CC.computeSummary(BARS, 1);
+    expect(r.segmentHistory.length > 0).toBe(true);
+    expect(r.segParts.length).toBe(r.segments.length);
+    const r2 = CC.computeSummary(BARS, 1, { segmentHistory: r.segmentHistory });
+    expect(r2.segmentHistoryReady).toBe(true);
+    expect(r2.segments.length).toBe(r.segments.length);
+    expect(r2.segParts.length).toBe(r2.segments.length);
+    const p = r2.segParts[0];
+    expect(Number.isFinite(p.sp) && Number.isFinite(p.ep) && Number.isFinite(p.hi) && Number.isFinite(p.lo)).toBe(true);
+    expect(p.hiK != null && p.loK != null).toBe(true);
+    expect(r2.tiers.plain.trends.length).toBe(r.tiers.plain.trends.length);
+  });
+
+  test('freezeBSHistory 用 segParts 重建走势，t.trends 保持 dir/kind/p0/p1/p0K/p1K', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const before = {};
+    for (const k of ['plain', 'up9', 'expand']) before[k] = JSON.parse(JSON.stringify(r.tiers[k].trends || []));
+    const app = loadHistoryApp(makeStore(), { ver: VER });
+    app.freezeBSHistory(r, DATA, {});
+    let checked = 0;
+    for (const k of ['plain', 'up9', 'expand']) {
+      const tr = r.tiers[k].trends || [];
+      if (before[k].length) checked++;
+      expect(tr.length).toBe(before[k].length);
+      tr.forEach((t, i) => {
+        expect(t.dir).toBe(before[k][i].dir);
+        expect(t.kind).toBe(before[k][i].kind);
+        expect(t.p0).toBe(before[k][i].p0);
+        expect(t.p1).toBe(before[k][i].p1);
+        expect(t.p0K).toBe(before[k][i].p0K);
+        expect(t.p1K).toBe(before[k][i].p1K);
+      });
+    }
+    expect(checked).toBeGreaterThan(0);
+    const t = r.tiers.plain.trends[0];
+    expect(t.dir === 'up' || t.dir === 'down').toBe(true);
+    expect(t.p0 > 0 && t.p1 > 0).toBe(true);
+    expect(Number.isInteger(t.p0K) && Number.isInteger(t.p1K)).toBe(true);
+  });
+
+  test('bsHistoryScope 对带/不带「· 历史K线」来源生成同一 scope', () => {
+    const app = loadHistoryApp(makeStore(), { ver: VER });
+    const a = app.bsHistoryScope(DATA, {}, 'plain', 2);
+    const b = app.bsHistoryScope(Object.assign({}, DATA, { source: DATA.source + ' · 历史K线' }), {}, 'plain', 2);
+    const c = app.bsHistoryScope(Object.assign({}, DATA, { source: DATA.source + '|历史K线 2026' }), {}, 'plain', 2);
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(app.segmentHistoryScope(DATA, {})).toBe(app.segmentHistoryScope(
+      Object.assign({}, DATA, { source: DATA.source + ' · 历史K线' }), {}));
+  });
+
+  test('快照绑定算法版本：无关 UI 版本不失效，算法版本变化才重建', () => {
+    const r = CC.computeSummary(BARS, 1);
+    expect(typeof CC.CHAN_ALGO_VER).toBe('string');
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    expect(app.chanAlgoVer()).toBe(CC.CHAN_ALGO_VER);
+    app.freezeSegmentHistory(r, DATA, {});
+    const key = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
+    const p1 = JSON.parse(store.map.get(key));
+    expect(p1.ver).toBe(CC.CHAN_ALGO_VER);
+    expect(p1.records.length).toBe(r.segmentHistory.length);
+    expect(app.readSegmentHistory(DATA, {}).length).toBe(p1.records.length);
+    const firstRec = Object.assign({}, p1.records[0], { case: 'gap' });
+    p1.records[0] = firstRec;
+    store.setItem(key, JSON.stringify(p1));
+    app.freezeSegmentHistory(r, DATA, {});
+    const kept = JSON.parse(store.map.get(key)).records
+      .find(h => h.startDate === firstRec.startDate && h.dir === firstRec.dir);
+    expect(kept.case).toBe('gap');
+    // 无关 UI 版本递增：快照仍可读且不被重建覆盖
+    const appUI = loadHistoryApp(store, { ver: 'v-test-next' });
+    expect(appUI.readSegmentHistory(DATA, {}).length).toBe(p1.records.length);
+    appUI.freezeSegmentHistory(r, DATA, {});
+    const pUI = JSON.parse(store.map.get(key));
+    expect(pUI.ver).toBe(CC.CHAN_ALGO_VER);
+    expect(pUI.records
+      .find(h => h.startDate === firstRec.startDate && h.dir === firstRec.dir).case).toBe('gap');
+    // 算法版本变化：旧快照失效并按新版本重建
+    const appAlgo = loadHistoryApp(store, { ver: VER, algo: 'test-algo-next' });
+    expect(appAlgo.readSegmentHistory(DATA, {}).length).toBe(0);
+    appAlgo.freezeSegmentHistory(r, DATA, {});
+    const p2 = JSON.parse(store.map.get(key));
+    expect(p2.ver).toBe('test-algo-next');
+    expect(p2.records.length).toBe(r.segmentHistory.length);
+  });
+
+  test('BS 快照同样绑定算法版本，UI 版本变化保留、算法版本变化重建', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    app.freezeBSHistory(r, DATA, {});
+    const keys = [...store.map.keys()].filter(k => k.indexOf('chan.bs.history.v1:') === 0);
+    expect(keys.length > 0).toBe(true);
+    for (const k of keys) expect(JSON.parse(store.map.get(k)).ver).toBe(CC.CHAN_ALGO_VER);
+    const key = keys.find(k => /\|plain\|1$/.test(k)) || keys[0];
+    const payload = JSON.parse(store.map.get(key));
+    payload.records = [{
+      type: 'B3', price: 1.23,
+      eventDate: app.barTimeKey(BARS[0].d), confirmDate: app.barTimeKey(BARS[1].d),
+    }];
+    store.setItem(key, JSON.stringify(payload));
+    const appUI = loadHistoryApp(store, { ver: 'v-test-next' });
+    appUI.freezeBSHistory(r, DATA, {});
+    expect(JSON.parse(store.map.get(key)).records.some(p => p.price === 1.23)).toBe(true);
+    const appAlgo = loadHistoryApp(store, { ver: VER, algo: 'test-algo-next' });
+    appAlgo.freezeBSHistory(CC.computeSummary(BARS, 1), DATA, {});
+    const after = JSON.parse(store.map.get(key));
+    expect(after.ver).toBe('test-algo-next');
+    expect(after.records.some(p => p.price === 1.23)).toBe(false);
+  });
+
+  test('线段快照仅按条数上限保留，不因数据窗口误删更早历史', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    const key = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
+    const old = { startDate: '2025-12-01 09:00', endDate: '2025-12-01 10:00', dir: 'up', case: 'nogap', level: 2 };
+    store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: [old] }));
+    app.freezeSegmentHistory(r, DATA, {});
+    let saved = JSON.parse(store.map.get(key)).records;
+    expect(saved.some(h => h.startDate === old.startDate)).toBe(true);
+    const many = [];
+    for (let i = 0; i < 3005; i++) {
+      const d = new Date(Date.UTC(2026, 0, 5, 0, 0) + i * 60000).toISOString().slice(0, 16).replace('T', ' ');
+      many.push({ startDate: d, endDate: d, dir: i % 2 ? 'down' : 'up', case: 'nogap', level: 2 });
+    }
+    store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: many }));
+    app.freezeSegmentHistory(r, DATA, {});
+    saved = JSON.parse(store.map.get(key)).records;
+    expect(saved.length).toBe(3000);
+    expect(saved.some(h => h.startDate === many[0].startDate)).toBe(false);
+  });
+
+  test('无 window / 旧核心环境下算法版本安全回退', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const store = makeStore();
+    const app = loadHistoryApp(store, { noWindow: true });
+    expect(app.chanAlgoVer()).toBe(CC.CHAN_ALGO_VER);
+    let threw = false;
+    try { app.freezeSegmentHistory(r, DATA, {}); } catch (e) { threw = true; }
+    expect(threw).toBe(false);
+    expect(app.readSegmentHistory(DATA, {}).length).toBe(r.segmentHistory.length);
+    const bare = loadHistoryApp(makeStore(), { noWindow: true, noChanCore: true });
+    expect(bare.chanAlgoVer()).toBe(CC.CHAN_ALGO_VER);
+  });
+
+  test('线段快照存储异常时静默降级不影响主流程', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const bad = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+    const app = loadHistoryApp(bad, { ver: VER });
+    expect(app.readSegmentHistory(DATA, {})).toEqual([]);
+    let threw = false;
+    try { app.freezeSegmentHistory(r, DATA, {}); } catch (e) { threw = true; }
+    expect(threw).toBe(false);
   });
 });

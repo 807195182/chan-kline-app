@@ -2693,6 +2693,9 @@ function sanitizeBars(arr) {
           first: opts.keepFirst ? barTimeKey(opts.keepFirst) : '' }
       : null;
     const _chk = dropBadTail(sanitizeBars(data.bars));
+    // 历史线段快照在计算前读取，并同时传入 Worker / 主线程，确保两条路径口径一致。
+    const segmentHistory = !opts.train ? readSegmentHistory(data, opts) : [];
+    const computeOpts = segmentHistory.length ? { segmentHistory } : null;
    if (_chk.dropped && data && data.bars && data.bars.length && !opts.train) {
     // 别静默丢：告诉用户最后一根被扣下了，以及为什么
     try { toast('最后一根 K 线口径异常（复权价与原始价混在一起），已隐藏；切「不复权」可取到完整历史'); } catch (e) {}
@@ -2705,7 +2708,7 @@ function sanitizeBars(arr) {
       try {
         const coreUrl = new URL('chan.js', location.href).href;
         const glue = 'self.window=self;importScripts(' + JSON.stringify(coreUrl) + ');'
-          + 'self.onmessage=function(e){var d=e.data;try{self.postMessage({id:d.id,ok:true,r:self.ChanCore.computeSummary(d.bars,d.mult)});}'
+          + 'self.onmessage=function(e){var d=e.data;try{self.postMessage({id:d.id,ok:true,r:self.ChanCore.computeSummary(d.bars,d.mult,d.opts)});}'
           + 'catch(err){self.postMessage({id:d.id,ok:false,error:String((err&&err.stack)||err)});}};';
         url = URL.createObjectURL(new Blob([glue], { type: 'application/javascript' }));
         const w = new Worker(url);
@@ -2729,12 +2732,12 @@ function sanitizeBars(arr) {
             if (applyReject === reject) applyReject = null;
             reject(new Error((e && e.message) || '走势计算线程不可用'));
           };
-          w.postMessage({ id: token, bars: _chk.bars, mult: macdMult });
+          w.postMessage({ id: token, bars: _chk.bars, mult: macdMult, opts: computeOpts });
         }).catch(err => {
           if (token !== applySeq) return false;
           // Worker 被浏览器策略拦截时才退回主线程，仍有结果；正常环境不会走到这里。
           try { console.warn('缠论Worker计算降级：', err && err.message || err); } catch (_) {}
-          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult));
+          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts));
           return true;
         }).finally(() => { if (url) { try { URL.revokeObjectURL(url); } catch (_) {} } });
       } catch (e) {
@@ -2742,13 +2745,224 @@ function sanitizeBars(arr) {
         // 构造 Worker 失败（旧浏览器 / 严格 CSP）：同步计算，行为同旧版。
       }
     }
-    const r = computeSummary(_chk.bars, macdMult);
+    const r = computeSummary(_chk.bars, macdMult, computeOpts);
     applyComputed(data, opts, keep, _chk, r);
     return true;
   }
+  // B3/S3 历史快照：按标的/市场/周期/复权/数据源/中枢档位/级别隔离。
+  // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
+  // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
+  const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
+  // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
+  const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
+  // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
+  // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
+  const CHAN_ALGO_FALLBACK = '1';
+  function chanAlgoVer() {
+    try {
+      const cc = (typeof ChanCore !== 'undefined' && ChanCore)
+        || (typeof window !== 'undefined' && window.ChanCore);
+      if (cc && cc.CHAN_ALGO_VER != null && String(cc.CHAN_ALGO_VER).trim()) {
+        return String(cc.CHAN_ALGO_VER).trim();
+      }
+    } catch (e) {}
+    return CHAN_ALGO_FALLBACK;
+  }
+  function historySource(data, opts) {
+    // 历史翻页会把 data.source 标成「原来源 · 历史K线」，这只是展示后缀，不应产生第二份快照。
+    return String((data && data.source) || '')
+      .replace(/\s*[·|]\s*历史K线.*$/, '').trim()
+      || String((opts && opts.src) || dsrcMode || 'auto');
+  }
+  function segmentHistoryScope(data, opts) {
+    const source = historySource(data, opts);
+    return [
+      String((data && data.code) || ''),
+      String((data && data.market) || ''),
+      String((data && data.cat) || (lastDataMeta && lastDataMeta.cat) || ''),
+      String((data && data.period) || '4'),
+      String(fqMode || 0),
+      source
+    ].map(encodeURIComponent).join('|');
+  }
+  function readSegmentHistory(data, opts) {
+    if (!data || !data.code) return [];
+    try {
+      const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && parsed.v === 1 && parsed.ver === chanAlgoVer()
+        && Array.isArray(parsed.records) ? parsed.records : [];
+    } catch (e) { return []; }
+  }
+  function freezeSegmentHistory(r, data, opts) {
+    if (!r || r.segmentHistoryReady === false || !Array.isArray(r.segmentHistory)
+        || !data || !data.code) return;
+    const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
+    try {
+      const ver = chanAlgoVer();
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
+        ? parsed.records : [];
+      const records = new Map();
+      const add = (h, canReplace) => {
+        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) return;
+        const id = String(h.startDate) + '@' + h.dir;
+        if (!canReplace && records.has(id)) return;
+        records.set(id, h);
+      };
+      for (const h of saved) add(h, true);
+      // 已保存的历史记录只增不改；本轮只补入新确认的线段。
+      for (const h of r.segmentHistory) add(h, false);
+      // 与买卖点快照保留策略一致：只按条数上限保留最近 3000 条，不按当前数据窗口裁剪，
+      // 避免切短周期/短范围或分页窗口误删更早的历史线段快照。
+      const ordered = [...records.values()].sort((a, b) =>
+        String(a.startDate).localeCompare(String(b.startDate))).slice(-3000);
+      const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
+      if (next !== raw) localStorage.setItem(key, next);
+    } catch (e) { /* 存储不可用不影响正常分析 */ }
+  }
+  function bsHistoryDate(bars, k) {
+    if (!Number.isInteger(k) || k < 0 || k >= (bars || []).length) return '';
+    const b = bars[k];
+    const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+    return d == null ? '' : barTimeKey(d);
+  }
+  function bsHistoryScope(data, opts, tier, level) {
+    const source = historySource(data, opts);
+    return [
+      String((data && data.code) || ''),
+      String((data && data.market) || ''),
+      String((data && data.cat) || ''),
+      String((data && data.period) || '4'),
+      String(fqMode || 0),
+      source,
+      String(tier), String(level)
+    ].map(encodeURIComponent).join('|');
+  }
+  function freezeBSHistoryArray(arr, bars, scope, level) {
+    const source = Array.isArray(arr) ? arr : [];
+    const algoVer = chanAlgoVer();
+    let saved, dirty = false;
+    const storageKey = BS_HISTORY_PREFIX + scope;
+    const signalTypes = ['B1', 'S1', 'BP', 'SP', 'B2', 'B3', 'S2', 'S3'];
+    try {
+      const raw = localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      saved = parsed && parsed.v === 1 && parsed.ver === algoVer && Array.isArray(parsed.records)
+        ? parsed.records : [];
+      if (!parsed || parsed.v !== 1 || parsed.ver !== algoVer || !Array.isArray(parsed.records)) dirty = true;
+    } catch (e) { return source; }
+
+    const records = new Map();
+    for (const p of saved) {
+      if (!p || !signalTypes.includes(p.type) || !p.eventDate || !p.confirmDate || !Number.isFinite(+p.price)) continue;
+      const eventDate = barTimeKey(p.eventDate);
+      const confirmDate = barTimeKey(p.confirmDate);
+      if (!eventDate || !confirmDate) continue;
+      if (eventDate !== p.eventDate || confirmDate !== p.confirmDate) dirty = true;
+      records.set(p.type + '@' + eventDate, { type: p.type, price: +p.price, eventDate, confirmDate });
+    }
+
+    const passthrough = [];
+    const currentById = new Map();
+    for (const p of source) {
+      if (!p) continue;
+      const atoms = Array.isArray(p.parts) && p.parts.length ? p.parts : [p];
+      if (!atoms.every(x => x && signalTypes.includes(x.type))) {
+        passthrough.push(p);
+        continue;
+      }
+      for (const atom of atoms) {
+        const eventDate = bsHistoryDate(bars, atom.k != null ? atom.k : p.k);
+        const confirmDate = atom.confirmDate ? barTimeKey(atom.confirmDate)
+          : bsHistoryDate(bars, atom.confirmK);
+        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
+        const id = atom.type + '@' + eventDate;
+        currentById.set(id, atom);
+        // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
+        if (!records.has(id)) {
+          records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
+          dirty = true;
+        }
+      }
+    }
+
+    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
+    const kept = all.slice(-3000);
+    if (kept.length !== all.length || records.size !== saved.length) dirty = true;
+    if (dirty) {
+      try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
+      catch (e) { return source; }
+    }
+
+    const dateIndex = new Map();
+    (bars || []).forEach((b, i) => {
+      const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+      if (d != null) dateIndex.set(barTimeKey(d), i);
+    });
+    const restored = [];
+    for (const p of kept) {
+      const k = dateIndex.get(p.eventDate);
+      const confirmK = dateIndex.get(p.confirmDate);
+      // 事件K线与确认K线都必须在当前数据窗口内，且确认不能早于信号发生。
+      if (!Number.isInteger(k) || !Number.isInteger(confirmK) || confirmK < k) continue;
+      const id = p.type + '@' + p.eventDate;
+      const live = currentById.get(id);
+      restored.push({
+        type: p.type, price: p.price, k,
+        bi: live && Number.isInteger(live.bi) ? live.bi : null,
+        confirmK, confirmDate: p.confirmDate, frozenHistory: true,
+        sig: 'L' + level + ':' + p.type + '@' + k
+      });
+    }
+
+    // 恢复原子信号后，仅在事件K线与确认日期都相同的情况下重建 B23/S23。
+    const grouped = new Map();
+    for (const p of restored) {
+      const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      const key = pairType ? p.k + '@' + p.type[0] + '@' + p.confirmDate : p.k + '@' + p.type;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(p);
+    }
+    const result = [];
+    for (const group of grouped.values()) {
+      const b2 = group.find(p => p.type === 'B2'), b3 = group.find(p => p.type === 'B3');
+      const s2 = group.find(p => p.type === 'S2'), s3 = group.find(p => p.type === 'S3');
+      if (b2 && b3) result.push(Object.assign({}, b3, { type: 'B23', parts: [b2, b3], sig: 'L' + level + ':B23@' + b3.k }));
+      else if (s2 && s3) result.push(Object.assign({}, s3, { type: 'S23', parts: [s2, s3], sig: 'L' + level + ':S23@' + s3.k }));
+      else result.push(...group);
+    }
+    return passthrough.concat(result).sort((a, b) => (+a.k || 0) - (+b.k || 0));
+  }
+  function freezeBSHistory(r, data, opts) {
+    if (!r || !r.tiers || !data || !data.code) return;
+    for (const tier of ['plain', 'up9', 'expand']) {
+      const t = r.tiers[tier];
+      if (!t) continue;
+      t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2);
+      // 买卖点历史快照可能恢复出本次全量重算已不再生成的旧信号。
+      // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
+      // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
+      if (typeof ChanCore !== 'undefined' && typeof ChanCore.buildTrends === 'function'
+          && Array.isArray(t.segZs) && Array.isArray(r.segParts) && Array.isArray(r.segIt)) {
+        t.trends = ChanCore.buildTrends(t.segZs, r.segParts, 3, {
+          beis: t.segBei || [], bs: t.segBS || [], items: r.segIt
+        });
+      }
+    }
+    const base = r.tiers.plain;
+    if (base) { r.biBS = base.biBS; r.segBS = base.segBS; }
+  }
+
   function applyComputed(data, opts, keep, _chk, r) {
     const isTrain = !!(opts && opts.train);
     const trainRestore = !!(opts && opts.trainRestore);
+    if (!isTrain) {
+      try { freezeSegmentHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
+      try { freezeBSHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
+    }
     lastResult = r;
     // 4.3 / M3：换数据（换标的/换周期/全量替换）时清空证伪台账，
     // 否则会拿上一只标的的「档位切换」配这一只的价位——台账只对同一份数据有效。
@@ -3514,7 +3728,8 @@ function sanitizeBars(arr) {
         recent: (p.k != null && lastK != null) ? (lastK - p.k <= 2) : !!recent,
         date: d(p.k), sd: sd(p.k),
         // 这个点在图上标在第几笔 / 第几段上（buildBS 的 p.bi 就是该级别的下标）
-        no: Number.isFinite(+p.bi) ? (+p.bi + 1) : null,
+        no: p.bi != null && Number.isFinite(+p.bi) ? (+p.bi + 1) : null,
+        confirmDate: p.confirmDate || (p.confirmK != null ? d(p.confirmK) : ''),
         });
       const bsVisible = p => showBsAll
         && (isBi ? showBiBS : showSegBS)
@@ -4892,9 +5107,10 @@ function sanitizeBars(arr) {
       code: (current && current.code) || meta.code || lastCode,
       name: (current && current.name) || meta.name || '',
       period: currentPeriod || meta.period || '4',
-      market: meta.market,
+      market: meta.market || (current && current.market),
+      cat: meta.cat || (current && current.cat) || '',
       adjust: meta.adjust,
-      source: (data.source ? String(data.source) + ' · 历史K线' : '历史K线'),
+      source: (data.source ? String(data.source) + ' · 历史K线' : (meta.source ? String(meta.source) + ' · 历史K线' : '历史K线')),
       cached: false, stale: false, hasMore: !!meta.hasMore,
       bars: mergedList, start: mergedList[0].d, end: mergedList[mergedList.length - 1].d,
       last: mergedList[mergedList.length - 1].c, change: 0,
@@ -7181,16 +7397,11 @@ function sanitizeBars(arr) {
   function drawSegPending(y, xAt, plotW, mainH, start, lo, cw) {
     if (showSeg && segPending && total > 0) {
       const dirUp = segPending.dir === 'up';
-      // 终点必须落在「笔端点」上：
-      // ① ext 在 bis 范围内 → 直接用那一笔自己的极值（be.hi / be.lo）；
-      // ② ext 超出 bis（withPendingTail 补出来的那根「还在走的笔」）→ 必须用 segBis 里
-      //    那根补出来的笔，它的 lo/hi 才是当前走势真正跑到的最低/最高。
-      //    旧写法先把它夹回 bis.length-1，于是取到的是「上一根已确认笔」，
-      //    端点价格就变成了上一笔的极值（XAUUSD 日线：向下段该画到 3426.63，
-      //    却被画到 11-09 那根向上笔的 4148.58 附近）。
+      // 终点统一从 segBis 取：它是 withPendingTail 处理后的完整笔序列。
+      // 即使 ext 下标仍落在原 bis 范围内，最后一笔也可能已被 withPendingTail 更新；
+      // 若改读 bis，会拿到旧高低点，造成进行中段的终点价格滞后。
       const extRaw = segPending.ext;
-      const inRange = extRaw <= bis.length - 1;
-      const be = inRange ? bis[extRaw] : (segBis[extRaw] || bis[bis.length - 1]);
+      const be = segBis[extRaw] || bis[extRaw] || bis[bis.length - 1];
       const b0 = segBis[segPending.start];
       const m0 = b0 && merged[b0.s], m1 = be && merged[be.e];
       if (m0 && m1) {
@@ -8366,7 +8577,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     ctx.restore();
   }
 
-  // ---------- 线段（末段兜底用虚线） ----------
+  // ---------- 线段（尚未确认的兜底段用虚线） ----------
   function drawSeg(merged, segBis, segments, xAt, cw, y, plotW, mainH) {
   if (showSeg && segments.length) {
     ctx.save();
@@ -8384,7 +8595,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       const x2 = (xAt(mb.s) + xAt(mb.e) + cw) / 2;
       const y2 = b.dir === 'up' ? y(mb.h) : y(mb.l);
       if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
-      // 末段若只是「末端兜底」（反向特征序列还没成笔），用虚线画：段还没确认
+      // prov 表示该段终点尚未得到理论确认；无论它是否位于序列末端，都用虚线提示
       const prov = !!seg.prov;
       if (prov) { ctx.setLineDash([6, 4]); ctx.strokeStyle = 'rgba(245,166,35,.62)'; }
       ctx.beginPath();
@@ -9094,14 +9305,23 @@ const ms = merged[sa.i], me = merged[eb.i];
           if (dirUpP ? mm.h > ePxP : mm.l < ePxP) { ePxP = dirUpP ? mm.h : mm.l; eBarP = mm; }
         }
         if (!eBarP) { eBarP = m1p; ePxP = dirUpP ? m1p.h : m1p.l; }
-        const sKp = m0p.s, eKp = eBarP.s, y1p = gy(ePxP);
-        if (eKp > sKp && idx >= sKp && idx <= eKp) {
-          const lyp = y0p + (y1p - y0p) * ((idx - sKp) / (eKp - sKp));
-          const dp = Math.abs(y - lyp);
-          if (dp < bestD) {
-            best = { o: { start: segPending.start, end: segPending.ext, dir: segPending.dir, pend: true },
-                     isSeg: true, i: segments.length, pend: true };
-            bestD = dp;
+        // 与 drawSegPending 保持同一终点价格口径：横坐标取扫描到的极值K线，
+        // 纵坐标取末端笔自身的 hi/lo，避免悬停线与实际绘制虚线错位。
+        const endPxP = dirUpP ? bep.hi : bep.lo;
+        // 绘图端点取合并K线中心；悬停也直接按屏幕横坐标插值，避免把合并K线
+        // 的原始起始下标当作线段端点，导致包含K线较多时命中区域与虚线错位。
+        if (typeof gxAt === 'function' && Number.isFinite(gcw)) {
+          const x1p = (gxAt(m0p.s) + gxAt(m0p.e) + gcw) / 2;
+          const x2p = (gxAt(eBarP.s) + gxAt(eBarP.e) + gcw) / 2;
+          const y1p = gy(endPxP);
+          if (x2p > x1p && x >= x1p && x <= x2p) {
+            const lyp = y0p + (y1p - y0p) * ((x - x1p) / (x2p - x1p));
+            const dp = Math.abs(y - lyp);
+            if (dp < bestD) {
+              best = { o: { start: segPending.start, end: segPending.ext, dir: segPending.dir, pend: true },
+                       isSeg: true, i: segments.length, pend: true };
+              bestD = dp;
+            }
           }
         }
       }
@@ -20483,6 +20703,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     macdMult = kk;
     try { localStorage.setItem('chan.macdm', String(kk)); } catch (err) {}
     try { load(lastCode); } catch (err) {}
+    try { notifySyncServer(); } catch (err) {}
   });
   $('indBtn').addEventListener('click', () => {
     origRelease();
@@ -22285,7 +22506,8 @@ const ms = merged[sa.i], me = merged[eb.i];
           const day = String(t.d).slice(0, 10);
           // 盈亏三列：买入无已实现盈亏；卖出按逐笔成本均价结算，成本缺失的部分显示「—」
           const rec = pnlOf.get(t) || null;
-          const hasPnl = !!rec && rec.qty > 0 && rec.cost > 0;
+          // 同一卖出行只要有任一笔成本缺失，就不能把已知部分误显示成整行完整盈亏。
+          const hasPnl = !!rec && rec.miss === 0 && rec.qty > 0 && rec.cost > 0;
           const pnlVal = hasPnl ? rec.pnl : 0;
           const pnlCls = hasPnl ? (pnlVal > 0 ? 'up' : (pnlVal < 0 ? 'down' : '')) : '';
           const costCell = hasPnl ? formatPrice(rec.cost / rec.qty, s.code) : '—';
@@ -23530,7 +23752,11 @@ const ms = merged[sa.i], me = merged[eb.i];
       let d = null;
       try { d = await res.json(); } catch (e) {}
       if (!res.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + res.status));
-      if (!_notifyDirty) notifyApplyServer(d);
+      if (!_notifyDirty) {
+        notifyApplyServer(d);
+        // 页面当前 MACD 倍数是通知扫描的唯一设置来源；同步到后台，避免后台继续用旧值。
+        setTimeout(notifyPushSettings, 0);
+      }
       return true;
     }).catch(e => {
       toast('通知设置读取失败：' + String((e && e.message) || '接口不可达').slice(0, 100) + '；已保留本地设置', 4000);
@@ -23547,6 +23773,7 @@ const ms = merged[sa.i], me = merged[eb.i];
         on: NOTIFY_ON,
         periods: notifyPeriods(),
         level: NOTIFY_LEVEL === 'seg' ? 'seg' : 'bi',
+        macdMult: (macdMult === 2 || macdMult === 3) ? macdMult : 1,
         tier: (typeof zsTierKey === 'function') ? zsTierKey() : 'plain',
         fq: fqMode || 0,
         dsrc: typeof dsrcMode === 'string' ? dsrcMode : 'auto',
@@ -23681,6 +23908,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   const PICK_ITEM_TIMEOUT = 8000, PICK_ADV_WORKERS = 12;
   async function pickRunAdv(btn, hint, runSeq, ctl) {
     const advKeys = PICK.adv.slice(), advLv = PICK.advLevel;
+    const advTier = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
     const advTxt = advKeys.map(k => PICK_ADVS[k]).filter(Boolean).join(' + ') + ' · ' + (PICK_LV_TXT[advLv] || '笔级别');
     const started = Date.now();
     try {
@@ -23693,7 +23921,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       } else PICK._advPool = pickUniverse() || [];
       const pool = PICK._advPool;
       if (!pool.length) throw new Error('候选为空：请刷新行情列表后重试');
-      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advKeys.slice().sort().join(',')
+      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advTier + '|' + advKeys.slice().sort().join(',')
         + '|' + pool.map(x => x.cat + ':' + x.market + ':' + x.code).join(',');
       const cached = PICK._cache.get(cacheKey);
       if (cached && Date.now() - cached.at < 60000) {
@@ -23726,7 +23954,7 @@ const ms = merged[sa.i], me = merged[eb.i];
           const bars = d.bars; if (!u.name && d.name) u.name = d.name;
           const evs = [], labels = [];
           advKeys.forEach(k => {
-            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: (typeof zsTierKey === 'function') ? zsTierKey() : 'plain' });
+            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: advTier, macdMult });
             if (ev && ev.hit) { evs.push(ev); labels.push(PICK_ADVS[k] || k); }
           });
           if (!labels.length) return null;
@@ -26279,31 +26507,33 @@ const ms = merged[sa.i], me = merged[eb.i];
           }
         } else {
           // segments[k].start/end 与 segPending.start/ext 都是「笔」的下标（见 buildSegZs 的用法），
-          // 笔对象本身就带 hi/lo，所以直接扫 bis，别再往 merged 上换——换错一次就是 22.57 那种离谱参考位。
-          const span = (i0, i1) => {
+          // 必须统一从 segBis 取值：它与线段划分使用同一套 withPendingTail 后的笔序列；
+          // 若读 bis，末端笔被更新或补出进行中笔时，线段参考极值会落后于图上的虚线。
+          const span = (arr, i0, i1) => {
             let hi = -Infinity, lo = Infinity;
-            const from = Math.max(0, Math.min(i0, bis.length - 1));
-            const to = Math.max(from, Math.min(i1, bis.length - 1));
+            const from = Math.max(0, Math.min(i0, arr.length - 1));
+            const to = Math.max(from, Math.min(i1, arr.length - 1));
             for (let q = from; q <= to; q++) {
-              if (+bis[q].hi > hi) hi = +bis[q].hi;
-              if (+bis[q].lo < lo) lo = +bis[q].lo;
+              if (!arr[q]) continue;
+              if (+arr[q].hi > hi) hi = +arr[q].hi;
+              if (+arr[q].lo < lo) lo = +arr[q].lo;
             }
             return Number.isFinite(hi) && Number.isFinite(lo) ? { hi: hi, lo: lo } : null;
           };
           for (let k = 0; k < segments.length; k++) {
             const sg = segments[k];
-            const sp = span(sg.start, sg.end);
+            const sp = span(segBis, sg.start, sg.end);
             if (!sp) continue;
-            const bs = bis[sg.start], be = bis[sg.end];
+            const bs = segBis[sg.start], be = segBis[sg.end];
             out.push({ no: k + 1, dir: sg.dir, hi: sp.hi, lo: sp.lo,
               sM: bs && bs.s != null ? bs.s : null, eM: be && be.e != null ? be.e : null });
           }
           // 进行中的线段：从它的第一笔扫到最后一笔（不是扫到 segPending.ext 就停，
           // 因为 ext 只是「段内极值笔」，走势还在走）
           if (segPending && segPending.start != null) {
-            const sp = span(segPending.start, bis.length - 1);
+            const sp = span(segBis, segPending.start, segBis.length - 1);
             if (sp) {
-              const bs = bis[Math.max(0, Math.min(segPending.start, bis.length - 1))];
+              const bs = segBis[Math.max(0, Math.min(segPending.start, segBis.length - 1))];
               out.push({ no: segments.length + 1, dir: segPending.dir || "down", hi: sp.hi, lo: sp.lo, pend: true,
                 sM: bs && bs.s != null ? bs.s : null, eM: merged.length - 1 });
             }
@@ -27826,9 +28056,15 @@ const ms = merged[sa.i], me = merged[eb.i];
       biTailOn = !!(withTail && withTail.length > ITEMS.length);
       if (biTailOn) ITEMS = withTail;
     }
-    if (!R || !st || !bars || !bars.length || !ITEMS || !ITEMS.length) return null;
+    // 线段级推演也必须纳入「进行中的线段」候选：它尚未被特征序列分型确认，
+    // 只能用于提示离开/回抽正在形成，不能单独确认三买或三卖。
+    const segTailOn = L === 'seg' && !!(R && R.pendingSeg && R.pendingSeg.start != null);
+    if (!R || !st || !bars || !bars.length || !ITEMS
+      || (!ITEMS.length && !segTailOn)) return null;
     const n = bars.length, lastK = n - 1, px = bars[lastK].c;
-    const segs = ITEMS;
+    const segs = (segTailOn
+      ? ITEMS.concat([{ start: R.pendingSeg.start, end: R.pendingSeg.ext, dir: R.pendingSeg.dir, pending: true }])
+      : ITEMS);
     // 走势类型只有线段级才有（buildTrends 建在段上）；笔级别没有走势类型，四档直接挂在最近笔中枢上
     const trs = L === 'seg' ? (R.segTrends || []) : [];
     const tr = trs.length ? trs[trs.length - 1] : null;
@@ -27838,19 +28074,37 @@ const ms = merged[sa.i], me = merged[eb.i];
     const ongoing = L === 'bi'
       ? (biTailOn || !!(R.pendingBi && R.pendingBi.length)
         || !!(segs.length && segs[segs.length - 1] && segs[segs.length - 1].pending))
-      : (st.trend ? st.trend.ongoing : (tr ? tr.e >= segs.length - 1 : false));
+      : (segTailOn || (st.trend ? st.trend.ongoing : (tr ? tr.e >= ITEMS.length - 1 : false)));
     // 中枢取「图上正在画的那一套」（图例里选中的算法），且必须落在本走势内——
     // 走势刚切换时，最后一个中枢常常已经是下一个走势的，拿它当确认线会错位。
-    const segPoolAll = (segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []);
-    const biPoolAll = (biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []);
+    const fcTierKey = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
+    const fcTier = R.tiers && R.tiers[fcTierKey] ? R.tiers[fcTierKey] : null;
+    const segPoolAll = fcTier && fcTier.segZs ? fcTier.segZs : ((segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []));
+    const biPoolAll = fcTier && fcTier.biZs ? fcTier.biZs : ((biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []));
     const pool = L === 'bi' ? biPoolAll : segPoolAll;
     // 只有线段级能按「本走势」筛（走势区间是段下标）；笔级别直接取最近一个笔中枢
     const own = p => (L === 'seg' && tr ? p.filter(z => z.idxStart >= tr.s && z.idxEnd <= tr.e) : p);
     const owned = own(pool);
     const lastOf = a => (a.length ? a[a.length - 1] : null);
-    const zs = lastOf(owned) || lastOf(pool);
+    // 当前走势存在时，只能使用走势范围内的中枢；owned 为空就保持「无当前走势中枢」，
+    // 不能回退到全局 pool，否则会把其他走势的中枢误当成本走势确认线。
+    const zs = tr ? lastOf(owned) : lastOf(pool);
     const zsSeg = L === 'seg' ? zs : lastOf(segPoolAll);
-    const zsBi = L === 'bi' ? zs : lastOf(biPoolAll);
+    // 线段级走势 tr.s/tr.e 是线段序号；笔中枢 idxStart/idxEnd 是笔序号，
+    // 不能直接比较。先用走势覆盖的首尾线段映射到笔序号，再筛选本走势内的笔中枢。
+    // 若当前走势没有完整映射或范围内没有笔中枢，就不借用其他走势的笔中枢。
+    let zsBiPool = biPoolAll;
+    if (L === 'seg' && tr) {
+      const trendSegs = R.segments || [];
+      const firstTrendSeg = trendSegs[tr.s];
+      const lastTrendSeg = trendSegs[tr.e];
+      const biStart = firstTrendSeg && Number.isInteger(firstTrendSeg.start) ? firstTrendSeg.start : null;
+      const biEnd = lastTrendSeg && Number.isInteger(lastTrendSeg.end) ? lastTrendSeg.end : null;
+      zsBiPool = (biStart != null && biEnd != null && biEnd >= biStart)
+        ? biPoolAll.filter(z => z && z.idxStart >= biStart && z.idxEnd <= biEnd)
+        : [];
+    }
+    const zsBi = L === 'bi' ? zs : lastOf(zsBiPool);
     // 级别口径（本轮修正）：本级别＝走势类型（日线上的线段），次级别＝笔。
     // 20 课「中枢是被至少三个连续次级别走势类型所重叠的部分」——日线的走势中枢必须由
     // 线段构成；笔中枢只是次级别的中枢，只能做区间套确认，不能替换本级别的确认线。
@@ -27893,10 +28147,14 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 做结构判定必须先按它覆盖的笔重新取极值，否则 `sg.hi > ZG` 恒 false、三买永远判不出来。
     const segExt = it => {
       if (L === 'bi') return { hi: it.hi, lo: it.lo };   // 笔自带区间极值
+      // segments / pendingSeg 的 start、end 都是 segBis 下标，不能用 bis；
+      // segBis 才是线段划分实际使用的 withPendingTail 后笔序列。
+      const SB = (R && R.segBis) || segBis || bis;
       let hi = -Infinity, lo = Infinity;
-      for (let k = it.start; k <= it.end && k < bis.length; k++) {
-        if (bis[k].hi > hi) hi = bis[k].hi;
-        if (bis[k].lo < lo) lo = bis[k].lo;
+      for (let k = it.start; k <= it.end && k < SB.length; k++) {
+        if (!SB[k]) continue;
+        if (SB[k].hi > hi) hi = SB[k].hi;
+        if (SB[k].lo < lo) lo = SB[k].lo;
       }
       return { hi, lo };
     };
@@ -27910,13 +28168,19 @@ const ms = merged[sa.i], me = merged[eb.i];
       }
       if (brk.lv >= 0) {
         const p = segs[brk.lv + 1];
-        if (!p || (brk.lv >= segs.length - 1 && ongoing)) brk.pending = true;   // 还在离开，回抽段没出现
-        else {
+        if (!p) brk.pending = true;   // 离开段后尚无回抽段
+        else if (p.pending) {
+          // 进行中的回抽段只展示当前区间，不允许提前确认三买/三卖。
+          const pe = segExt(p);
+          brk.pl = brk.lv + 1; brk.plHi = pe.hi; brk.plLo = pe.lo;
+          brk.ok = false;
+          brk.pending = true;
+        } else {
           const pe = segExt(p);
           brk.pl = brk.lv + 1; brk.plHi = pe.hi; brk.plLo = pe.lo;
           brk.ok = brk.dir === 'up' ? (pe.lo > ZG) : (pe.hi < ZD);
           // 回抽段就是最后一段且还在走、又没重新进区间 → 三买/三卖「待确认」
-          brk.pending = !brk.ok && brk.pl >= segs.length - 1 && ongoing;
+          brk.pending = !brk.ok && brk.pl >= ITEMS.length - 1 && ongoing;
         }
       }
       // 中枢就是最后几段、后面还没有新段：价格已在中枢之外时，只能算「正在离开、等回抽」，
@@ -27925,6 +28189,33 @@ const ms = merged[sa.i], me = merged[eb.i];
         if (pos === '下方') { brk.dir = 'down'; brk.pending = true; }
         else if (pos === '上方') { brk.dir = 'up'; brk.pending = true; }
       }
+      // 已确认三买/三卖以核心 buildBS 结果为准，避免推演自行重判与图上标签不一致。
+      // 信号必须对应当前中枢自身在 scanZs 中记录的 stopIdx/endBy；
+      // 不再用「下一个中枢的 idxStart」筛选，否则未来中枢可能回头排除旧中枢已确认的信号。
+      // B23/S23 是同 K 线二、三类点的展示合并，仍视为对应的 B3/S3 确认。
+      const tierBS = L === 'bi'
+        ? ((fcTier && fcTier.biBS) || R.biBS || [])
+        : ((fcTier && fcTier.segBS) || R.segBS || []);
+      const expectedTypes = zs.endBy === 'B3' ? ['B3', 'B23']
+        : zs.endBy === 'S3' ? ['S3', 'S23'] : [];
+      const signal = Number.isInteger(zs.stopIdx) && expectedTypes.length
+        ? tierBS.find(p => p && expectedTypes.includes(p.type) && p.bi === zs.stopIdx)
+        : null;
+      if (signal) {
+        const isBuy = signal.type === 'B3' || signal.type === 'B23';
+        const at = signal.bi;
+        const leave = at - 1;
+        const leaveItem = segs[leave], pullItem = segs[at];
+        const le = leaveItem ? segExt(leaveItem) : null;
+        const pe = pullItem ? segExt(pullItem) : null;
+        brk.dir = isBuy ? 'up' : 'down';
+        brk.lv = leave;
+        brk.pl = at;
+        brk.ok = true;
+        brk.pending = false;
+        if (le) { brk.lvHi = le.hi; brk.lvLo = le.lo; }
+        if (pe) { brk.plHi = pe.hi; brk.plLo = pe.lo; }
+      }
     }
     // 背驰必须落在本走势内、且在最后一个离开段之后不远：24 课背驰只对同一走势的
     // 进入段 / 离开段成立，拿上一走势的背驰当「最近一段已判为…」是错的。
@@ -27932,12 +28223,20 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 六问这里只认「出了结论」的前三档，判定与读数都在 pair.verdict / pair.read 里。
     const beiKindOf = b => (b && b.verdict && b.verdict.kind) || '';
     const BEI_KINDS = ['趋势背驰', '盘整背驰', '类趋势背驰', '类盘整背驰'];
-    const BEI_ARR = L === 'bi' ? (R.biBei || []) : (R.segBei || []);
+    const BEI_ARR = L === 'bi'
+      ? ((fcTier && fcTier.biBei) || R.biBei || [])
+      : ((fcTier && fcTier.segBei) || R.segBei || []);
     let bei = null;
     if (BEI_ARR.length) for (let i = BEI_ARR.length - 1; i >= 0; i--) {
       const b = BEI_ARR[i];
+      // reversalOf 已确认「未兑现」的趋势背驰只保留历史记录，不再作为当前推演信号。
+      if (b && b.der && b.der.dead) continue;
       if (BEI_KINDS.indexOf(beiKindOf(b)) < 0) continue;
       if (tr && (b.c < tr.s || b.c > tr.e)) continue;
+      // 当前推演只接受「当前离开段」本身的背驰：
+      // 仅限制在本走势/最近窗口内仍可能捡到前一段反方向背驰，不能代表眼下这次离开。
+      // brk.lv 与 buildBeiPairs 的 c 都是当前级别构件（笔/线段）的序号，必须精确对应。
+      if (brk.lv < 0 || b.c !== brk.lv || b.dir !== brk.dir) continue;
       if (segs.length - 1 - b.c > FC_P.beiWin) continue;
       bei = b; break;
     }
@@ -28028,15 +28327,20 @@ const ms = merged[sa.i], me = merged[eb.i];
     push({
       key: 'bei', no: '4', cls: 'fc-up',
       short: '背驰·待转折',
-      title: '背驰 → 转折三分类', theo: '24 课背驰 · 29 课背驰-转折定理',
+      title: (bei && beiKindOf(bei) !== '趋势背驰') ? '背驰信号 · 暂不套用趋势背驰三分类' : '背驰 → 转折三分类',
+      theo: (bei && beiKindOf(bei) !== '趋势背驰') ? '24 课背驰 · 非趋势背驰类型' : '24 课背驰 · 29 课背驰-转折定理',
       cond: beiNear
         ? '同向比较段 MACD 柱面积缩小，最近一段已判为 <b>' + E(beiKindOf(bei)) + '</b>（'
           + (bei.dir === 'up' ? '向上' : '向下') + '离开段）'
           + (beiKindOf(bei) === '类趋势背驰' ? '，五段类中枢序列、比较同向离开段 c 与 e' : '')
           + (beiKindOf(bei) === '类盘整背驰' ? '，三段里没有中枢参与，只属能量衰减' : '')
-          + ((bei.der && bei.der.rev) ? '，回抽落在「' + E(bei.der.rev) + '」档' : '，转折尚未确认')
+          + (beiKindOf(bei) === '趋势背驰'
+            ? ((bei.der && bei.der.rev) ? '，回抽落在「' + E(bei.der.rev) + '」档' : '，趋势背驰的回抽分类尚未确认')
+            : '；该类型不适用29课趋势背驰三分类')
         : '本级别同向段力度衰竭（24 课：离开段 MACD 柱面积 &lt; 进入段/前同向段）——<b>当下没有背驰，本档未触发</b>',
-      next: '29 课（按原文由弱到强）：① 只触及 ' + f2(DD) + '~' + f2(ZD) + ' / ' + f2(ZG) + '~' + f2(GG)
+      next: (bei && beiKindOf(bei) !== '趋势背驰')
+        ? '当前识别为「' + E(beiKindOf(bei)) + '」。29 课三分类只用于趋势背驰；本类型不根据 DD / GG 推断级别扩展、更大级别盘整或反趋势。'
+        : '29 课（按原文由弱到强）：① 只触及 ' + f2(DD) + '~' + f2(ZD) + ' / ' + f2(ZG) + '~' + f2(GG)
         + ' 波动带、没进中枢区间 ＝ 最后一个中枢的<b>级别扩展</b>；'
         + '② 回抽重新进入 [' + f2(ZD) + ', ' + f2(ZG) + '] ＝<b>更大级别盘整</b>（原文「当反弹至少要重新触及最后一个中枢…将发生转折」）；'
         + '③ 越过 ' + (trPrev && Number.isFinite(+trPrev.hi) ? f2(trPrev.hi) : f2(GG)) + ' / '
@@ -28048,12 +28352,26 @@ const ms = merged[sa.i], me = merged[eb.i];
           : '已突破走势通道，变盘条件成立') : '')
   
         + (wide ? '。本中枢波动界距现价超过 50%，三档按原文定性，实盘确认以 ZG / ZD 的第三类买卖点为准' : ''),
-      act: '一类买 / 卖点后按回抽幅度分档：只有反趋势才谈反转，级别扩展仍按同级别震荡做；背驰没兑现就不认这个买卖点',
+      act: (bei && beiKindOf(bei) !== '趋势背驰')
+        ? '先按对应背驰类型观察同级别后续结构，不套用29课趋势背驰的三分类。'
+        : '一类买 / 卖点后按回抽幅度分档：只有反趋势才谈反转，级别扩展仍按同级别震荡做；背驰没兑现就不认这个买卖点',
       color: 'rgba(224,168,58,.95)',
-      levels: [{ name: '扩展带', v: Number.isFinite(+ZD) ? ZD : NaN, note: wide ? '只作定性' : '触及即扩展' },
+      levels: (bei && beiKindOf(bei) !== '趋势背驰') ? [] : [{ name: '扩展带', v: Number.isFinite(+ZD) ? ZD : NaN, note: wide ? '只作定性' : '触及即扩展' },
         { name: '盘整线', v: Number.isFinite(+ZG) ? ZG : NaN, note: '重回区间即盘整' },
         { name: '反趋势', v: trPrev && Number.isFinite(+trPrev.hi) ? trPrev.hi : (Number.isFinite(+GG) ? GG : NaN), note: '越过即反趋势' }]
     });
+    // 没有本级别中枢时，不展示依赖 ZG/ZD 的四档买卖点分类与目标投影。
+    // 趋势方向/走势终完美等不依赖中枢的内容仍由下方保留。
+    if (!zs) {
+      B.length = 0;
+      push({ key: 'ext', no: '1', cls: '', short: '中枢未形成',
+        title: '当前走势内暂无有效中枢 · 暂不判断三买 / 三卖',
+        theo: '等待本级别中枢形成',
+        cond: '先等待本级别形成可确认的中枢；在 ZG / ZD 尚不存在时，不用价格位置推断三买、三卖或中枢延伸。',
+        next: '继续观察笔 / 线段结构及走势方向；中枢形成后，再按所选中枢口径判断离开、第一次回抽与买卖点。',
+        act: '当前不提供中枢确认线、等幅投影或三买 / 三卖结论。',
+        color: 'rgba(150,168,192,.9)', levels: [] });
+    }
     // 当前档：结构判据优先（三买/三卖成立 → 那一档），其次背驰接管，最后按位置回到延伸档。
     // 旧版只看「价在 ZG 上方/下方」，价格还没回抽就先判三买，是把「位置」当「结构」。
     let actKey;
@@ -28067,14 +28385,14 @@ const ms = merged[sa.i], me = merged[eb.i];
     const revLo = (trPrev && Number.isFinite(+trPrev.lo)) ? +trPrev.lo : (Number.isFinite(+DD) ? +DD : NaN);
     // 每一档的「临界点」：写清什么条件下它会翻到哪一档，而不是只给条件描述
     const F = {
-      ext: (leaveDir === 'up')
+      ext: !zs ? '本级别中枢形成后，再判断离开方向与第一次回抽' : (leaveDir === 'up')
         ? '回抽不跌回 ' + f2(ZG) + ' → 第 2 档（三买）；反抽升回 ' + f2(ZD) + ' → 只是延伸；同向出现背驰 → 第 4 档'
         : (leaveDir === 'down'
           ? '反抽不升回 ' + f2(ZD) + ' → 第 3 档（三卖）；回抽跌破 ' + f2(ZG) + ' → 只是延伸；同向出现背驰 → 第 4 档'
           : '向上突破 ' + f2(ZG) + ' 后第一次回抽不跌回 → 第 2 档；向下跌破 ' + f2(ZD) + ' 后第一次反抽不升回 → 第 3 档'),
       b3: '回抽跌破 ' + f2(ZG) + ' → 退回第 1 档（三买失败）；同向出现背驰 → 第 4 档',
       s3: '反抽升回 ' + f2(ZD) + ' → 退回第 1 档（三卖失败）；同向出现背驰 → 第 4 档',
-      bei: '回抽重回 [' + f2(ZD) + ', ' + f2(ZG) + '] → 更大级别盘整'
+      bei: (bei && beiKindOf(bei) !== '趋势背驰') ? '该背驰类型不适用29课趋势背驰三分类' : '回抽重回 [' + f2(ZD) + ', ' + f2(ZG) + '] → 更大级别盘整'
         + ((Number.isFinite(revHi) || Number.isFinite(revLo))
           ? '；越过 ' + (Number.isFinite(revHi) ? f2(revHi) : '—') + ' / ' + (Number.isFinite(revLo) ? f2(revLo) : '—') + ' → 反趋势'
           : '')
@@ -28095,7 +28413,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     // 原因按「被否掉的那一档的临界价位」判：价格反向越界说明该档的结构前提没了；
     // 同向越界越过目标价位说明该档被更强的走势替代。
     let switched = '';
-    if (fcPrev && fcPrev.key !== actKey) {
+    if (zs && fcPrev && fcPrev.key !== actKey) {
       const from = B.find(b => b.key === fcPrev.key);
       const fz = FC_FAIL[fcPrev.key];
       let reason = '结构前提消失';
@@ -28117,7 +28435,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       });
       if (fcHistory.length > FC_HIST_MAX) fcHistory = fcHistory.slice(-FC_HIST_MAX);
     }
-    fcPrev = { key: actKey, title: active.title };
+    fcPrev = zs ? { key: actKey, title: active.title } : null;
     // ── 区间套（14 课「精确大转折点寻找程序定理」）：本级别定骨架 → 次级别定位置 → 次次级别定扳机。
     // 只用页面已有的周期状态：次级别取 periodStates（后台渐进填充），次次级别用本级别笔中枢。
     // 共振不是「多一个指标」，而是同一结论在不同级别上都被结构确认；级别不一致时不放大仓位。
@@ -28130,7 +28448,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       const LX = L;
       const L = [];
       L.push({ key: 'self', lv: (LX === 'bi' ? '笔级别 · 笔中枢' : '线段级别 · 线段中枢'), ttl: '本级别 · 定骨架',
-        ZG, ZD, pos, ok: true, act: active.no + ' ' + active.title.replace(/<[^>]+>/g, '') });
+        ZG, ZD, pos: zs ? pos : '—', ok: !!zs, act: zs ? (active.no + ' ' + active.title.replace(/<[^>]+>/g, '')) : '本级别中枢尚未形成，暂不作区间套确认' });
       if (LX === 'bi') {
         // 笔级别的「大一级别」就是线段：用它定方向，低级别（更细周期）本页没有数据，不硬凑
         const hz = zsSeg;
@@ -28162,6 +28480,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (LX === 'seg') L.push({ key: 'bi', lv: '笔级别 · 笔中枢', ttl: '次次级别 · 定扳机',
         ZG: zsBi ? zsBi.ZG : NaN, ZD: zsBi ? zsBi.ZD : NaN, pos: biPos, ok: !!zsBi,
         act: zsBi ? (biPos === pos ? '与本级别同侧' : '与本级别不同侧') : '笔中枢未成形' });
+      // 没有本级别中枢就没有区间套的「本级别骨架」；下级别即使有中枢，也不能单独冒充共振。
+      if (!zs) return { levels: L, agree: 0, total: 0, verdict: '数据不足', devZG: NaN,
+        note: '本级别中枢尚未形成，区间套缺少定骨架的前提，暂不判断多级别共振。',
+        depDir: '', trigOk: false, trigWhy: '等待本级别中枢形成后再确认方向与下级扳机' };
       const use = L.filter(x => x.ok && x.pos !== '—');
       const agree = use.filter(x => x.pos === pos).length;
       const h1 = ZG - ZD;
@@ -28469,7 +28791,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       histHtml = '<div class="fc-ttl">证伪台账 <span class="muted">（最近 ' + fcHistory.length
         + ' 次切换，只作复盘，不参与判定）</span></div><div class="fc-hist">' + rows + '</div>';
     }
-    h += '<div class="fc-ttl">完全分类 · 后续只有这四档 <span class="muted">（同一时间只有「当前」这一档生效，其余按价位待确认或未触发）</span></div>'
+    h += '<div class="fc-ttl">' + (zs ? '完全分类 · 后续四档' : '中枢形成前 · 暂不进行四档分类') + ' <span class="muted">' + (zs ? '（同一时间只有「当前」这一档生效，其余按价位待确认或未触发）' : '（三买、三卖及中枢目标价位均暂不判断）') + '</span></div>'
       + (switched ? '<div class="fc-switch">' + switched + '</div>' : '')
       + histHtml
       + '<div class="fc-grid">' + cards + '</div>';
@@ -28529,11 +28851,13 @@ const ms = merged[sa.i], me = merged[eb.i];
     else { if (pBi) p93.push({ p: pBi, nm: '笔级别' }); if (pSeg) p93.push({ p: pSeg, nm: '线段级别' }); }
     p93.forEach(({ p, nm }) => {
       h += '<div class="fc-note2"><b>93 课 · ' + nm + '</b>：'
-        + (p.phase === 0
-          ? (p.dir > 0 ? '(1,0)' : '(−1,0)') + ' 之后先看震荡区间 ' + f2(ZD) + '~' + f2(ZG)
-            + '，围绕该区间是强震荡，出区间即弱震荡、随后转 (±1,1)；若仍回同向 (±1,1)，'
-            + '比较该区间前后两段的 MACD 柱面积，后段小于前段＝见顶 / 见底信号。'
-          : '若下一步仍回同向 (±1,1)，比较 (1,0) 区间前后两段的 MACD 柱面积，后段小即见顶 / 见底信号。')
+        + (!zs
+          ? '本级别中枢尚未形成，暂不引用 ZD / ZG 区间；待中枢形成后再结合 (1,0) 状态判断。'
+          : (p.phase === 0
+            ? (p.dir > 0 ? '(1,0)' : '(−1,0)') + ' 之后先看震荡区间 ' + f2(ZD) + '~' + f2(ZG)
+              + '，围绕该区间是强震荡，出区间即弱震荡、随后转 (±1,1)；若仍回同向 (±1,1)，'
+              + '比较该区间前后两段的 MACD 柱面积，后段小于前段＝见顶 / 见底信号。'
+            : '若下一步仍回同向 (±1,1)，比较 (1,0) 区间前后两段的 MACD 柱面积，后段小即见顶 / 见底信号。'))
         + '</div>';
     });
 
@@ -28564,6 +28888,12 @@ const ms = merged[sa.i], me = merged[eb.i];
     lv += others.length
       ? '<br>多周期方向：' + others.join(' · ') + '。级别之间不一致时，按「大级别定方向、小级别定买卖点」处理（区间套）。'
       : '<br>其它周期数据尚未就绪（后台渐进拉取），暂不作跨级别共振判断。';
+    if (!zs) lv = '当前本级别中枢尚未形成。'
+      + (dBi && dSeg
+        ? '笔级与段级结构方向目前' + (dBi === dSeg ? '一致' : '相反') + '（' + (dBi === 'up' ? '笔向上' : '笔向下') + '，' + (dSeg === 'up' ? '段向上' : '段向下') + '）；'
+        : '笔 / 段方向尚未同时确认；')
+      + '以上仅作方向观察，不构成区间套共振，也不确认三买 / 三卖。'
+      + (others.length ? '<br>其它周期方向：' + others.join(' · ') : '<br>其它周期数据尚未就绪。');
     h += '<div class="fc-ttl">级别与共振 <span class="muted">14 课区间套 · 89 课中阴身</span></div>';
     h += '<div class="fc-lv">' + lv + '</div>';
 

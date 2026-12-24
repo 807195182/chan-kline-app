@@ -54,6 +54,13 @@
     last: function (a) { return (Array.isArray(a) && a.length) ? a[a.length - 1] : null; },
     lastType: function (a, re) { var p = U.last(a); return !!(p && re.test(String(p.type || ''))); },
     hasType: function (a, re) { return (a || []).some(function (p) { return p && re.test(String(p.type || '')); }); },
+    hasRecentType: function (a, re, ctx, lookback) {
+      var maxAgo = lookback == null ? 5 : lookback;
+      return (a || []).some(function (p) {
+        return p && re.test(String(p.type || '')) && Number.isFinite(+p.k)
+          && ctx.nK >= +p.k && ctx.nK - +p.k <= maxAgo;
+      });
+    },
     // 中枢 → 上下沿/扩展区间（DD/GG 缺省时退回 ZD/ZG）
     range: function (z) {
       if (!z) return null;
@@ -71,9 +78,12 @@
   // 按当前中枢状态取档：与主图 applyTierAnalysis、notify_scan.js 同口径。
   function withTier(summary, tier) {
     var t = summary && summary.tiers && tier && summary.tiers[tier];
-    if (!t || tier === 'plain') return summary;
+    if (!t) return summary;
     var o = {}, k;
     for (k in summary) if (Object.prototype.hasOwnProperty.call(summary, k)) o[k] = summary[k];
+    // 同时切换中枢区间和由该中枢推导的背驰/买卖点/走势，避免策略混用不同档位。
+    if (t.biZs) o.biZs = t.biZs;
+    if (t.segZs) o.segZs = t.segZs;
     o.biBS = t.biBS || []; o.segBS = t.segBS || [];
     o.biBei = t.biBei || []; o.segBei = t.segBei || [];
     if (t.trends) o.segTrends = t.trends;
@@ -92,7 +102,12 @@
   // score 只用于选股结果排序（越大越靠前），不参与"是否命中"。
   var RULES = {
     0: function (ctx) {
-      var s = ctx.summary, b = U.last(s.segBei);
+      var s = ctx.summary;
+      // buildBeiPairs 也会输出「延续」读数；它不是背驰，不能作为方案 0 的触发信号。
+      var validBei = (s.segBei || []).filter(function (x) {
+        return x && x.verdict && x.verdict.kind !== '延续';
+      });
+      var b = U.last(validBei);
       var seg = b && Array.isArray(s.segIt) ? s.segIt[b.c] : null;
       if (seg && isFinite(+seg.eK) && ctx.nK - seg.eK >= 0 && ctx.nK - seg.eK <= 5) {
         return { hit: true, why: '段级背驰刚出现（近 5 根内）', score: 5 };
@@ -109,20 +124,21 @@
     },
     2: function (ctx) {
       var s = ctx.summary;
-      if (U.lastType(s.segBS, /^(B3|B23)$/)) return { hit: true, why: '段级三买（含二三类重合）刚出现', score: 20 };
-      return { hit: false, why: '段级三买未出现' };
+      if (U.hasRecentType(s.segBS, /^(B3|B23)$/, ctx, 5)) return { hit: true, why: '近 5 根 K 线内出现段级三买（含二三类重合）', score: 20 };
+      return { hit: false, why: '近 5 根 K 线内段级三买未出现' };
     },
     3: function (ctx) {
       var s = ctx.summary, t = U.last(s.segTrends);
       var up = !!(t && t.dir === 'up');
-      if (U.lastType(s.biBS, /^B/) && up) return { hit: true, why: '笔级买点 + 段级向上', score: 6 };
-      return { hit: false, why: U.lastType(s.biBS, /^B/) ? '有笔级买点但段级不向上' : '笔级买点未出现' };
+      var recentBuy = U.hasRecentType(s.biBS, /^B/, ctx, 5);
+      if (recentBuy && up) return { hit: true, why: '近 5 根 K 线内笔级买点 + 段级向上', score: 6 };
+      return { hit: false, why: recentBuy ? '有近期笔级买点但段级不向上' : '近 5 根 K 线内笔级买点未出现' };
     },
     4: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs);
       if (!z || ctx.px >= z.zd) return { hit: false, why: '不在段中枢下方' };
-      return U.lastType(s.biBS, /^B/) ? { hit: true, why: '中枢下方 + 笔级买点', score: 7 }
-        : { hit: false, why: '下方但笔级买点未出现' };
+      return U.hasRecentType(s.biBS, /^B/, ctx, 5) ? { hit: true, why: '中枢下方 + 近 5 根 K 线内笔级买点', score: 7 }
+        : { hit: false, why: '中枢下方但近 5 根 K 线内没有笔级买点' };
     },
     5: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs), t = U.last(s.segTrends);
@@ -138,12 +154,14 @@
       return { hit: false, why: '价格不在中枢内部' };
     },
     7: function (ctx) {
-      var s = ctx.summary, has1 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B1|B1c)$/);
-      var has2 = U.hasType((s.biBS || []).concat(s.segBS || []), /^B2$/);
-      var has3 = U.hasType((s.biBS || []).concat(s.segBS || []), /^(B3|B23)$/);
+      var s = ctx.summary, all = (s.biBS || []).concat(s.segBS || []);
+      // 完备性只统计最近 100 根 K 线内的点，避免历史点永久凑齐条件。
+      var has1 = U.hasRecentType(all, /^(B1|BP)$/, ctx, 100);
+      var has2 = U.hasRecentType(all, /^B2$/, ctx, 100);
+      var has3 = U.hasRecentType(all, /^(B3|B23)$/, ctx, 100);
       var n = (has1 ? 1 : 0) + (has2 ? 1 : 0) + (has3 ? 1 : 0);
-      if (n >= 2 && has3) return { hit: true, why: '三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
-      return { hit: false, why: '三类点只出了 ' + n + ' 种' };
+      if (n >= 2 && has3) return { hit: true, why: '最近 100 根 K 线内三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
+      return { hit: false, why: '最近 100 根 K 线内三类点只出了 ' + n + ' 种' };
     },
     8: function (ctx) {
       var s = ctx.summary, t = U.last(s.segTrends), b = U.last(s.bis);
@@ -152,9 +170,13 @@
     },
     9: function (ctx) {
       var s = ctx.summary, z = U.lastZ(s.segZs);
-      var inside = !z || (ctx.px >= z.zd && ctx.px <= z.zg);
-      if (inside && (s.biBS || []).length) return { hit: true, why: '中阴段（方向未确认）+ 笔级买卖信号', score: 3 };
-      return { hit: false, why: '不在中阴位置或没有笔级信号' };
+      // 中阴阶段必须有真实段中枢，且笔级买卖信号要足够新；历史信号不能永久触发。
+      var inside = !!z && ctx.px >= z.zd && ctx.px <= z.zg;
+      var recent = (s.biBS || []).some(function (p) {
+        return p && Number.isFinite(+p.k) && ctx.nK >= +p.k && ctx.nK - +p.k <= 5;
+      });
+      if (inside && recent) return { hit: true, why: '段中枢内部 + 近 5 根 K 线内笔级买卖信号', score: 3 };
+      return { hit: false, why: !z ? '无段中枢' : (!inside ? '价格不在段中枢内部' : '近 5 根 K 线内没有笔级买卖信号') };
     },
     10: function (ctx) {
       var TR = (ctx.summary.segTrends || []);
@@ -374,7 +396,7 @@
 
   function advCheck(key, barsArr, opt) {
     if (!barsArr || !barsArr.length) return { hit: false, why: '无数据', score: 0 };
-    var s = core().computeSummary(barsArr, 1);
+    var s = core().computeSummary(barsArr, opt && opt.macdMult != null ? opt.macdMult : 1);
     return advEvaluate(key, ctxOf(s, { bars: barsArr, tier: opt && opt.tier }), (opt && opt.level) || 'bi');
   }
 

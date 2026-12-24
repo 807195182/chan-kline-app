@@ -34,6 +34,7 @@ import base64
 import bisect
 import contextlib
 import datetime
+import errno
 import glob
 import gzip
 import hashlib
@@ -131,7 +132,7 @@ def _notify_norm_on(raw):
         else:
             on[k] = bool(raw.get(k))
     return on
-_NOTIFY = {'lock': threading.Lock(), 'last': '', 'close': '', 'node': None, 'err': '',
+_NOTIFY = {'lock': threading.Lock(), 'scanLock': threading.Lock(), 'last': '', 'close': '', 'node': None, 'err': '',
            'started': 0.0, 'beat': 0.0, 'busy': False, 'lastTry': '', 'lastOk': '',
            'lastError': '', 'failCount': 0, 'retryAt': 0.0, 'lastSummary': {}}
 
@@ -323,9 +324,23 @@ def _notify_save(d):
     try:
         os.makedirs(os.path.dirname(NOTIFY_STATE), exist_ok=True)
         tmp = NOTIFY_STATE + '.tmp'
+        # 先把临时文件内容刷到操作系统，再原子替换正式文件；降低断电/系统崩溃
+        # 时出现“推送已成功但刚保存的去重水位线丢失”的概率。
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(d, f, ensure_ascii=False, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, NOTIFY_STATE)
+        # POSIX 上再同步目录项，尽量确保 rename 本身也持久化；Windows 不支持目录 fsync。
+        if os.name != 'nt':
+            try:
+                dir_fd = os.open(os.path.dirname(NOTIFY_STATE), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
     except Exception as e:
         print('[notify] 保存设置失败：%s' % e, flush=True)
         return False
@@ -416,6 +431,7 @@ def notify_update_settings(p):
         old_fq = old.get('fq') if old.get('fq') in (0, 1, 2) else 0
         old_dsrc = old.get('dsrc') if old.get('dsrc') in NOTIFY_DSRC else 'auto'
         old_level = _notify_norm_level(old.get('level'))
+        old_macd_mult = old.get('macdMult') if old.get('macdMult') in (1, 2, 3) else 1
         periods = _notify_norm_periods(p.get('periods'), old_periods) if 'periods' in p else old_periods
         if 'on' in p:
             if not isinstance(p.get('on'), dict):
@@ -469,6 +485,12 @@ def notify_update_settings(p):
                 fq = old_fq
         dsrc = p.get('dsrc') if p.get('dsrc') in NOTIFY_DSRC else old_dsrc
         level = _notify_norm_level(p.get('level')) if 'level' in p else old_level
+        try:
+            macd_mult = int(p.get('macdMult')) if 'macdMult' in p else old_macd_mult
+        except (TypeError, ValueError):
+            macd_mult = old_macd_mult
+        if macd_mult not in (1, 2, 3):
+            macd_mult = old_macd_mult
         # 切方案不重置水位线：历史信号继续按已记录的 at/seq 判定，避免一次性补推
         seen = {}
         for k in active:
@@ -479,10 +501,11 @@ def notify_update_settings(p):
             if keep:
                 seen[k] = keep
         if not _notify_save({'on': on, 'periods': periods, 'stocks': stocks, 'tier': tier, 'fq': fq,
-                             'dsrc': dsrc, 'level': level, 'seen': seen, 'updated': int(time.time())}):
+                             'dsrc': dsrc, 'level': level, 'macdMult': macd_mult, 'seen': seen, 'updated': int(time.time())}):
             return {'ok': False, 'error': '保存通知设置失败，请检查 data 目录写入权限或磁盘'}
     return {'ok': True, 'stocks': len(stocks), 'enabled': len(active), 'periods': periods,
-            'on': [k for k in NOTIFY_KEYS if on[k]], 'tier': tier, 'fq': fq, 'dsrc': dsrc, 'level': level}
+            'on': [k for k in NOTIFY_KEYS if on[k]], 'tier': tier, 'fq': fq, 'dsrc': dsrc, 'level': level,
+            'macdMult': macd_mult}
 
 
 def notify_status():
@@ -507,6 +530,7 @@ def notify_status():
             'tier': st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain',
             'fq': st.get('fq') if st.get('fq') in (0, 1, 2) else 0,
             'dsrc': st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto',
+            'macdMult': st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1,
             'updated': st.get('updated', 0), 'worker': worker,
             'wecom': {'mode': mode, 'configured': mode != 'none', 'sentLastMinute': sent_last, 'limitPerMinute': 20}}
 
@@ -680,7 +704,23 @@ def _notify_scan_ctx():
             set(_notify_norm_periods(cur.get('periods'), NOTIFY_PERIOD_DEF)))
 
 
-def notify_scan_once(now=None, tag=''):
+def _notify_scan_config_key(st):
+    """只包含会影响本轮扫描输入或信号筛选的设置，用于识别扫描期间的配置变更。"""
+    stocks = tuple(sorted(
+        (_notify_stock_key(s.get('code'), s.get('market'), s.get('cat')), str(s.get('name') or ''))
+        for s in (st.get('stocks') or [])
+        if isinstance(s, dict) and s.get('notify') and s.get('code')
+    ))
+    tier = st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain'
+    fq = st.get('fq') if st.get('fq') in (0, 1, 2) else 0
+    dsrc = st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto'
+    macd_mult = st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1
+    return (stocks, tuple(_notify_norm_periods(st.get('periods'), NOTIFY_PERIOD_DEF)),
+            tuple(sorted(_notify_norm_on(st.get('on')).items())),
+            _notify_norm_level(st.get('level')), tier, fq, dsrc, macd_mult)
+
+
+def _notify_scan_once_unlocked(now=None, tag=''):
     now = now or datetime.datetime.now()
     with _NOTIFY['lock']:
         st = _notify_load()
@@ -691,6 +731,7 @@ def notify_scan_once(now=None, tag=''):
     tier = st.get('tier') if st.get('tier') in ('plain', 'up9', 'expand') else 'plain'
     fq = st.get('fq') if st.get('fq') in (0, 1, 2) else 0
     dsrc = st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto'
+    macd_mult = st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1
     summary = {'ok': True, 'at': now.strftime('%Y-%m-%d %H:%M:%S'), 'tag': tag, 'stocks': len(stocks),
                'periods': periods, 'pairs': 0, 'events': 0, 'pushed': 0, 'baseline': 0, 'failed': 0,
                'stale': 0, 'saveFailed': False}
@@ -703,6 +744,7 @@ def notify_scan_once(now=None, tag=''):
         return summary
     jobs = [(s, pc) for s in stocks for pc in periods]
     items, errs = [], []
+    scan_failed = 0
     try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(12, len(jobs))) as ex:
@@ -715,8 +757,10 @@ def notify_scan_once(now=None, tag=''):
                 if it:
                     items.append(it)
                 else:
+                    scan_failed += 1
                     errs.append('%s/%s:%s' % (s.get('code'), NOTIFY_PERIOD_MAP.get(pc, pc), why))
     except Exception as e:
+        scan_failed += 1
         errs.append(str(e))
     fresh = []
     for it in items:
@@ -727,11 +771,14 @@ def notify_scan_once(now=None, tag=''):
             errs.append('%s/%s:%s' % (it['code'], it['pname'], why))
     items = fresh
     summary['dataLagSkip'] = len(errs)
+    summary['failed'] = scan_failed
     summary['pairs'] = len(items)
     if not items:
         summary.update(ok=False, error='取不到K线：' + '; '.join(errs[:3]))
         print('[notify] ' + summary['error'], flush=True)
         return summary
+    for it in items:
+        it['macdMult'] = macd_mult
     payload = json.dumps({'stocks': items}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     try:
         pr = subprocess.run([node, NOTIFY_SCAN_JS], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -749,24 +796,56 @@ def notify_scan_once(now=None, tag=''):
             last_bar[it['stock'] + '|' + it['period']] = str(it['bars'][-1].get('d') or '')
     pushes, ok_keys = [], []
     saved = True
+    expected = {str(it.get('key') or '') for it in items if isinstance(it, dict) and it.get('key')}
+    returned = set()
+    results = out.get('results')
+    if not isinstance(results, list):
+        summary.update(ok=False, failed=scan_failed + 1, error='扫描结果格式无效：results 不是数组')
+        return summary
     with _NOTIFY['lock']:
         cur, cur_on, cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
+        # K线获取和 Node 计算期间可能有人修改通知设置；旧配置产生的结果不能
+        # 按新配置落水位线或推送，直接丢弃并交由下一轮重新扫描。
+        if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+            summary.update(ok=False, skipped='settings_changed',
+                           error='扫描期间通知设置已变化，本轮旧结果已丢弃，等待重新扫描')
+            return summary
         dirty = False
-        for res in out.get('results') or []:
+        for res in results:
+            if not isinstance(res, dict):
+                scan_failed += 1
+                errs.append('扫描结果包含无效项目')
+                continue
+            result_key = str(res.get('key') or '')
+            if not result_key or result_key not in expected or result_key in returned:
+                scan_failed += 1
+                errs.append('扫描结果标识缺失、未知或重复：%s' % (result_key or '空'))
+                continue
+            returned.add(result_key)
             stock = str(res.get('stock') or '')
             period = str(res.get('period') or '')
             pn = NOTIFY_PERIOD_MAP.get(period, period)
             if res.get('error'):
+                scan_failed += 1
+                summary['failed'] = scan_failed
                 errs.append('%s/%s:%s' % (stock, pn, res.get('error')))
                 continue
             if stock not in cur_enabled or period not in cur_periods:
                 continue
-            evs = res.get('events') or []
+            evs = res.get('events')
+            if not isinstance(evs, list):
+                scan_failed += 1
+                errs.append('%s/%s:事件列表格式无效' % (stock, pn))
+                continue
             summary['events'] += len(evs)
             bucket = cur_seen.setdefault(stock, {})
             prev = bucket.get(period)
             latest = {}
             for ev in evs:
+                if not isinstance(ev, dict):
+                    scan_failed += 1
+                    errs.append('%s/%s:包含无效事件' % (stock, pn))
+                    continue
                 if ev.get('pending'):
                     continue
                 sig, direction, at = (str(ev.get(k) or '') for k in ('sig', 'dir', 'at'))
@@ -816,6 +895,11 @@ def notify_scan_once(now=None, tag=''):
                     marks[group] = {'at': at, 'seq': seq}
                     dirty = True
             bucket[period] = {'v': 2, 'm': marks}
+        missing = expected - returned
+        if missing:
+            scan_failed += len(missing)
+            errs.extend('扫描结果缺失：%s' % k for k in sorted(missing)[:5])
+        summary['failed'] = scan_failed
         if dirty:
             cur['seen'] = cur_seen
             saved = _notify_save(cur) and saved
@@ -824,8 +908,21 @@ def notify_scan_once(now=None, tag=''):
                        error='通知去重水位线保存失败，已停止推送；请检查 data 目录写入权限或磁盘')
         print('[notify] ' + summary['error'], flush=True)
         return summary
-    for pz in pushes:
-        r = wecom_send(pz['title'], pz['body'], '', pz['at'])
+    for push_index, pz in enumerate(pushes):
+        # 与设置更新共用进程锁：校验后到请求发出期间，不允许本进程设置被并发改写。
+        # 网络请求最多等待 wecom_send 自身的超时；设置更新会在此期间短暂等待。
+        with _NOTIFY['lock']:
+            cur, cur_on, _cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
+            if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+                summary['settingsChangedBeforePush'] = True
+                summary['failed'] += len(pushes) - push_index
+                summary['ok'] = False
+                summary['error'] = '推送期间通知设置已变化，剩余旧结果已取消'
+                break
+            if (pz['stock'] not in cur_enabled or pz['period'] not in cur_periods
+                    or not any(cur_on.get(cat) for cat in pz['hot'])):
+                continue
+            r = wecom_send(pz['title'], pz['body'], '', pz['at'])
         if r.get('ok'):
             summary['pushed'] += 1
             ok_keys.append(pz)
@@ -867,6 +964,76 @@ def notify_scan_once(now=None, tag=''):
             summary['failed'], (' 错误:' + '; '.join(errs[:2])) if errs else ''), flush=True)
     return summary
 
+
+
+@contextlib.contextmanager
+def _notify_scan_file_lock():
+    """跨进程扫描锁；锁文件保留在 data 目录，不随扫描结束删除。"""
+    lock_path = NOTIFY_STATE + '.scan.lock'
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    f = open(lock_path, 'a+b')
+    locked = False
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b'0')
+                f.flush()
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EAGAIN) or getattr(e, 'winerror', None) in (33, 36):
+                    yield False
+                    return
+                raise
+            locked = True
+        else:
+            import fcntl
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EAGAIN):
+                    yield False
+                    return
+                raise
+            locked = True
+        yield True
+    finally:
+        if locked:
+            try:
+                f.seek(0)
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            finally:
+                f.close()
+        else:
+            f.close()
+
+
+def notify_scan_once(now=None, tag=''):
+    """同一进程用线程锁、不同进程用文件锁，避免并发扫描重复推送。"""
+    lock = _NOTIFY.get('scanLock')
+    if lock is None:
+        lock = threading.Lock()
+        _NOTIFY['scanLock'] = lock
+    if not lock.acquire(False):
+        return {'ok': False, 'skipped': 'busy', 'error': '已有通知扫描正在执行'}
+    try:
+        try:
+            with _notify_scan_file_lock() as acquired:
+                if not acquired:
+                    return {'ok': False, 'skipped': 'busy', 'error': '其他进程正在执行通知扫描'}
+                return _notify_scan_once_unlocked(now, tag)
+        except Exception as e:
+            return {'ok': False, 'error': '通知扫描锁异常：%s' % e}
+    finally:
+        lock.release()
 
 def _notify_in_session(now):
     wd = now.weekday()
@@ -4476,24 +4643,36 @@ def _origin_ok(origin):
 
 
 def _host_ok(host):
-    """防 DNS rebinding：本机模式下 Host 必须是回环地址。
+    """防 DNS rebinding：Host 只允许本机地址或本机 Tailscale 证书中的域名。
 
-    攻击者把 evil.com 解析到 127.0.0.1，再用同源策略去读端口 8000——只要 Host 校验
-    拦住非回环名字，这条路就走不通；页面上绑的域名与实际监听地址也对不上。
+    LAN 模式必须允许手机通过本机局域网 IP 访问；但不能接受任意 Host，
+    否则恶意域名解析到本机 IP 时，浏览器可能把它当作同源页面读取本地 API。
     """
     h = (host or '').strip().lower()
     if not h:
         return False
-    if h.startswith('['):                       # [::1]:8000
+    if h.startswith('['):                       # [IPv6]:8443
         h = h[1:].split(']', 1)[0]
-    elif h.count(':') == 1:                     # 127.0.0.1:8000
+    elif h.count(':') == 1:                     # IPv4:8443 或 hostname:8443
         h = h.rsplit(':', 1)[0]
+    h = h.rstrip('.')
     if h in ('localhost', '127.0.0.1', '::1'):
         return True
     try:
-        return ipaddress.ip_address(h.split('%')[0]).is_loopback
+        ip = ipaddress.ip_address(h.split('%')[0])
+        if ip.is_loopback:
+            return True
+        local_ips = set(_LOCAL_IPS)
+        try:
+            local_ips.update(_cur_lan_ips())
+        except Exception:
+            pass
+        return str(ip) in local_ips
     except ValueError:
-        return False
+        try:
+            return h in _ts_san_names(os.path.join(CERT_DIR, 'tailscale.crt'))
+        except Exception:
+            return False
 
 
 def _safe_rel(base, rel):
@@ -5405,7 +5584,10 @@ def screen_stocks(scope, strategy, codes, limit=30):
             try:
                 mk = int(mkraw)
             except (TypeError, ValueError):
-                mk = 1 if code[:1] in ('5', '6', '9', '8') else 0
+                # 北交所代码不能按首位粗略归入沪/深；未显式给 market 时拒绝猜测。
+                if code.startswith(('4', '8')) or code.startswith('920'):
+                    return {'ok': False, 'why': '代码 %s 属于北交所范围，请在候选项中明确提供 market' % code}
+                mk = 1 if code[:1] in ('5', '6', '9') else 0
             cat = _notify_cat(cat or ('index' if scope == 'index' else 'stock'))
             universe.append({'code': code, 'name': nm.strip(), 'market': mk, 'cat': cat})
     if not universe:
@@ -5417,15 +5599,15 @@ def screen_stocks(scope, strategy, codes, limit=30):
         try:
             bars, name, _note = kline_tdx(u['code'], '4', u['market'])
         except Exception:
-            return None
+            return {'_status': 'failed'}
         if not bars or len(bars) < 25:
-            return None
+            return {'_status': 'insufficient'}
         try:
             hit = fn(bars)
         except Exception:
-            return None
+            return {'_status': 'failed'}
         if not hit:
-            return None
+            return {'_status': 'miss'}
         c = [b['c'] for b in bars]
         prev = c[-2] if len(c) > 1 else c[-1]
         nm = name or u['name'] or ''
@@ -5440,21 +5622,34 @@ def screen_stocks(scope, strategy, codes, limit=30):
                 'score': hit['score'], 'why': hit['why'], 'day': bars[-1]['d']}
 
     # 每只票都是独立读本地日线文件，线程池并发把板块（三百多个）从 5 秒压到 1 秒左右
-    items = []
+    items, failed, insufficient = [], 0, 0
     try:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=12) as ex:
-            for r in ex.map(_eval, universe):
-                if r:
+            results = ex.map(_eval, universe)
+            for r in results:
+                if r and r.get('_status') == 'failed':
+                    failed += 1
+                elif r and r.get('_status') == 'insufficient':
+                    insufficient += 1
+                elif r and r.get('_status') == 'miss':
+                    pass
+                elif r:
                     items.append(r)
     except Exception:
         for u in universe:
             r = _eval(u)
-            if r:
+            if r and r.get('_status') == 'failed':
+                failed += 1
+            elif r and r.get('_status') == 'insufficient':
+                insufficient += 1
+            elif r and r.get('_status') == 'miss':
+                pass
+            elif r:
                 items.append(r)
     items.sort(key=lambda x: -(x['score'] or 0))
     return {'ok': True, 'scope': scope, 'strategy': strategy, 'strategyName': _SCREEN_NAME[strategy],
-            'found': len(items), 'total': len(universe),
+            'found': len(items), 'total': len(universe), 'failed': failed, 'insufficient': insufficient,
             'items': items[:max(1, min(10000, int(limit or 30)))],
             'took': round(time.time() - t0, 2), 'source': '通达信离线日线'}
 
@@ -5574,8 +5769,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Vary', 'Origin')
 
     def _guard(self):
-        """统一前置校验。返回 False 表示已经回过错误响应。"""
-        if LOCAL_ONLY and not _host_ok(self.headers.get('Host')):
+        """统一前置校验：无论本机还是 LAN 模式，都拒绝未知 Host，防止 DNS rebinding。"""
+        if not _host_ok(self.headers.get('Host')):
             self._send({'error': 'forbidden host: ' + str(self.headers.get('Host'))}, 403)
             return False
         return True
@@ -5620,7 +5815,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         # 自定义头（X-Chan-Action）会触发预检；只对白名单来源放行，其余一律 204 无头。
-        if LOCAL_ONLY and not _host_ok(self.headers.get('Host')):
+        if not _host_ok(self.headers.get('Host')):
             self.send_response(403)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -5737,6 +5932,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         one = lambda k, d='': (q.get(k) or [d])[0]
+
+        if u.path in ('/api/notify/settings', '/api/fav', '/api/holdings', '/api/trades', '/api/holdings/open'):
+            # 私人账本与通知/自选接口只允许本站页面读取或触发；Host 校验另行防 DNS rebinding。
+            if not self._same_site():
+                return self._send({'ok': False, 'error': '仅允许本站页面访问此接口'}, 403)
 
         if u.path == '/api/notify/settings':
             return self._send(notify_status())
