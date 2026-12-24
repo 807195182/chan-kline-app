@@ -2263,7 +2263,7 @@
   // 统一日期身份：与 app.js 的 barTimeKey 一致，忽略秒并补齐月/日/时前导零。
   function segmentDateKey(value) {
     const t = String(value == null ? '' : value).trim().replace('T', ' ');
-    const m = /^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:\\s+(\\d{1,2}):(\\d{2}))?/.exec(t);
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/.exec(t);
     if (!m) return t.slice(0, 16);
     const p2 = x => String(x).length < 2 ? '0' + x : String(x);
     let key = m[1] + '-' + p2(m[2]) + '-' + p2(m[3]);
