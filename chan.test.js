@@ -404,6 +404,45 @@ describe('④b 临时反向段被后续跌破起点时，应撤销并延长前�
   });
 });
 
+/* ============================== ④c 历史线段冻结边界 ============================== */
+describe('④c 历史线段冻结边界：必须由后续非暂定反向段确认', () => {
+  const seg = (start, end, dir, prov) => ({
+    start, end, dir, prov, case: prov ? 'fb' : 'gap2', level: 2,
+  });
+
+  test('当前段自身 prov=false 但下一段 prov=true 时，仍不得冻结当前段', () => {
+    const rows = [seg(0, 4, 'down', false), seg(5, 15, 'up', true)];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual([]);
+  });
+
+  test('只有后续反向段也非暂定时，才冻结前一段的连续前缀', () => {
+    const rows = [
+      seg(0, 4, 'down', false),
+      seg(5, 9, 'up', false),
+      seg(10, 14, 'down', false),
+      seg(15, 19, 'up', true),
+    ];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual(rows.slice(0, 2));
+  });
+
+  test('遇到第一处暂定边界后停止，不越过它冻结后面的段', () => {
+    const rows = [
+      seg(0, 4, 'down', false),
+      seg(5, 9, 'up', true),
+      seg(10, 14, 'down', false),
+      seg(15, 19, 'up', false),
+    ];
+    expect(CC.confirmedSegmentPrefix(rows)).toEqual([]);
+  });
+
+  test('601808 临时反向段撤销案例仍按原规则延长前段，且不会提前进入冻结前缀', () => {
+    const segs = CC.postProcessSegments(REV_BIS, raw);
+    expect(segs[0].end).toBe(18);
+    expect(segs[1].prov).toBe(true);
+    expect(CC.confirmedSegmentPrefix(segs)).toEqual([]);
+  });
+});
+
 /* ============================== ⑥ 黄金样本 ============================== */
 // 真实 15F 走势的「笔序列 → 线段」基准。
 // 重构后若输出偏离，首先看这些断言：偏离要么是有意的改进（更新基准），要么是回归。
