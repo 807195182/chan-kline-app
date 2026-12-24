@@ -2756,13 +2756,17 @@ function sanitizeBars(arr) {
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
   function segmentHistoryScope(data, opts) {
+    // 历史翻页会把 data.source 标成「原来源 · 历史K线」，这只是展示后缀，不应产生第二份快照。
+    const source = String((data && data.source) || '')
+      .replace(/\s*[·|]\s*历史K线.*$/, '').trim()
+      || String((opts && opts.src) || dsrcMode || 'auto');
     return [
       String((data && data.code) || ''),
       String((data && data.market) || ''),
-      String((data && data.cat) || ''),
+      String((data && data.cat) || (lastDataMeta && lastDataMeta.cat) || ''),
       String((data && data.period) || '4'),
       String(fqMode || 0),
-      String((data && data.source) || (opts && opts.src) || dsrcMode || 'auto')
+      source
     ].map(encodeURIComponent).join('|');
   }
   function readSegmentHistory(data, opts) {
@@ -5080,9 +5084,10 @@ function sanitizeBars(arr) {
       code: (current && current.code) || meta.code || lastCode,
       name: (current && current.name) || meta.name || '',
       period: currentPeriod || meta.period || '4',
-      market: meta.market,
+      market: meta.market || (current && current.market),
+      cat: meta.cat || (current && current.cat) || '',
       adjust: meta.adjust,
-      source: (data.source ? String(data.source) + ' · 历史K线' : '历史K线'),
+      source: (data.source ? String(data.source) + ' · 历史K线' : (meta.source ? String(meta.source) + ' · 历史K线' : '历史K线')),
       cached: false, stale: false, hasMore: !!meta.hasMore,
       bars: mergedList, start: mergedList[0].d, end: mergedList[mergedList.length - 1].d,
       last: mergedList[mergedList.length - 1].c, change: 0,
