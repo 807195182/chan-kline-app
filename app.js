@@ -2755,6 +2755,19 @@ function sanitizeBars(arr) {
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
+  // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
+  // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
+  const CHAN_ALGO_FALLBACK = '1';
+  function chanAlgoVer() {
+    try {
+      const cc = (typeof ChanCore !== 'undefined' && ChanCore)
+        || (typeof window !== 'undefined' && window.ChanCore);
+      if (cc && cc.CHAN_ALGO_VER != null && String(cc.CHAN_ALGO_VER).trim()) {
+        return String(cc.CHAN_ALGO_VER).trim();
+      }
+    } catch (e) {}
+    return CHAN_ALGO_FALLBACK;
+  }
   function historySource(data, opts) {
     // 历史翻页会把 data.source 标成「原来源 · 历史K线」，这只是展示后缀，不应产生第二份快照。
     return String((data && data.source) || '')
@@ -2777,7 +2790,7 @@ function sanitizeBars(arr) {
     try {
       const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && parsed.v === 1 && parsed.ver === String(window.__CHAN_VER || '')
+      return parsed && parsed.v === 1 && parsed.ver === chanAlgoVer()
         && Array.isArray(parsed.records) ? parsed.records : [];
     } catch (e) { return []; }
   }
@@ -2786,8 +2799,7 @@ function sanitizeBars(arr) {
         || !data || !data.code) return;
     const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
     try {
-      const ver = String(window.__CHAN_VER || '');
-      const firstDate = r.bars && r.bars.length ? bsHistoryDate(r.bars, 0) : '';
+      const ver = chanAlgoVer();
       const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : null;
       const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
@@ -2795,7 +2807,6 @@ function sanitizeBars(arr) {
       const records = new Map();
       const add = (h, canReplace) => {
         if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) return;
-        if (firstDate && barTimeKey(h.endDate) < firstDate) return;
         const id = String(h.startDate) + '@' + h.dir;
         if (!canReplace && records.has(id)) return;
         records.set(id, h);
@@ -2803,6 +2814,8 @@ function sanitizeBars(arr) {
       for (const h of saved) add(h, true);
       // 已保存的历史记录只增不改；本轮只补入新确认的线段。
       for (const h of r.segmentHistory) add(h, false);
+      // 与买卖点快照保留策略一致：只按条数上限保留最近 3000 条，不按当前数据窗口裁剪，
+      // 避免切短周期/短范围或分页窗口误删更早的历史线段快照。
       const ordered = [...records.values()].sort((a, b) =>
         String(a.startDate).localeCompare(String(b.startDate))).slice(-3000);
       const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
@@ -2829,14 +2842,16 @@ function sanitizeBars(arr) {
   }
   function freezeBSHistoryArray(arr, bars, scope, level) {
     const source = Array.isArray(arr) ? arr : [];
+    const algoVer = chanAlgoVer();
     let saved, dirty = false;
     const storageKey = BS_HISTORY_PREFIX + scope;
     const signalTypes = ['B1', 'S1', 'BP', 'SP', 'B2', 'B3', 'S2', 'S3'];
     try {
       const raw = localStorage.getItem(storageKey);
       const parsed = raw ? JSON.parse(raw) : null;
-      saved = parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
-      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.records)) dirty = true;
+      saved = parsed && parsed.v === 1 && parsed.ver === algoVer && Array.isArray(parsed.records)
+        ? parsed.records : [];
+      if (!parsed || parsed.v !== 1 || parsed.ver !== algoVer || !Array.isArray(parsed.records)) dirty = true;
     } catch (e) { return source; }
 
     const records = new Map();
@@ -2877,7 +2892,7 @@ function sanitizeBars(arr) {
     const kept = all.slice(-3000);
     if (kept.length !== all.length || records.size !== saved.length) dirty = true;
     if (dirty) {
-      try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, records: kept })); }
+      try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
       catch (e) { return source; }
     }
 
