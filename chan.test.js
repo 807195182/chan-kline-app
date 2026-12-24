@@ -467,6 +467,15 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.ready).toBe(false);
     expect(r.segments).toBe(fresh);
   });
+
+  test('端点日期重复导致映射歧义时安全回退，不抛异常', () => {
+    const duplicateBars = bars.concat([{ d: bars[0].d }]);
+    const duplicateMerged = merged.concat([{ hiI: 4, loI: 4 }]);
+    const duplicateBis = bis.concat([{ dir: 'up', lo: 8, hi: 11, s: 0, e: 4 }]);
+    const r = CC.restoreSegmentHistory(duplicateBis, duplicateMerged, duplicateBars, [], history);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toEqual([]);
+  });
 });
 
 /* ============================== ⑥ 黄金样本 ============================== */
