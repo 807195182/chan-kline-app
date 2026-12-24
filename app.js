@@ -28081,8 +28081,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     const fcTier = R.tiers && R.tiers[fcTierKey] ? R.tiers[fcTierKey] : null;
     // 日志最近买卖点与推演级别、当前中枢档位共用同一份结构数据。
     const fcastBS = L === 'bi'
-      ? ((fcTier && fcTier.biBS) || R.biBS || [])
-      : ((fcTier && fcTier.segBS) || R.segBS || []);
+      ? (fcTier ? (fcTier.biBS || []) : (R.biBS || []))
+      : (fcTier ? (fcTier.segBS || []) : (R.segBS || []));
     const segPoolAll = fcTier && fcTier.segZs ? fcTier.segZs : ((segZsPlain && segZsPlain.length) ? segZsPlain : (R.segZs || []));
     const biPoolAll = fcTier && fcTier.biZs ? fcTier.biZs : ((biZsPlain && biZsPlain.length) ? biZsPlain : (R.biZs || []));
     const pool = L === 'bi' ? biPoolAll : segPoolAll;
