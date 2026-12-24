@@ -2316,6 +2316,27 @@
   function restoreSegmentHistory(bis, merged, bars, fresh, history) {
     const source = Array.isArray(fresh) ? fresh : [];
     if (!Array.isArray(history) || !history.length) return { segments: source, ready: true };
+    // 数据源可能只保留最近 N 根 K 线：快照最前面的线段会整体落到当前窗口左侧。
+    // 这类过期前缀不再参与恢复；当前窗口内的后续记录仍按端点严格映射。
+    // 若某条记录日期仍在可见窗口内却映射失败，不能跳过，必须安全回退。
+    const firstBar = bars && bars[0];
+    const firstRawDate = firstBar && (firstBar.d != null ? firstBar.d
+      : (firstBar.date != null ? firstBar.date : firstBar.datetime));
+    const firstVisibleDate = firstRawDate == null ? '' : segmentDateKey(firstRawDate);
+    let historyOffset = 0;
+    if (firstVisibleDate) {
+      while (historyOffset < history.length) {
+        const h = history[historyOffset];
+        if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
+            || (h.dir !== 'up' && h.dir !== 'down')) {
+          return { segments: source, ready: false };
+        }
+        if (segmentDateKey(h.startDate) >= firstVisibleDate) break;
+        historyOffset++;
+      }
+    }
+    const activeHistory = history.slice(historyOffset);
+    if (!activeHistory.length) return { segments: source, ready: true };
     const starts = new Map(), ends = new Map();
     for (let i = 0; i < (bis || []).length; i++) {
       const sd = segmentStrokeEndpointDate(bis[i], merged, bars, true);
@@ -2325,8 +2346,8 @@
     }
     const frozen = [];
     let firstStart = -1;
-    for (let i = 0; i < history.length; i++) {
-      const h = history[i];
+    for (let i = 0; i < activeHistory.length; i++) {
+      const h = activeHistory[i];
       if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
           || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
       const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
