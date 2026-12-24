@@ -437,6 +437,38 @@ describe('④c 历史线段冻结边界：必须由后续非暂定反向段确�
 
 });
 
+/* ============================== ④d 历史线段快照映射 ============================== */
+describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
+  const bars = [0, 1, 2, 3].map(i => ({ d: '2026-01-0' + (i + 1) }));
+  const merged = [0, 1, 2, 3].map(i => ({ hiI: i, loI: i }));
+  const bis = [
+    { dir: 'down', lo: 9, hi: 11, s: 0, e: 1 },
+    { dir: 'up', lo: 9, hi: 12, s: 1, e: 2 },
+    { dir: 'down', lo: 8, hi: 12, s: 2, e: 3 },
+  ];
+  const history = [{
+    startDate: '2026-01-01', endDate: '2026-01-04',
+    dir: 'down', case: 'gap2', level: 2,
+  }];
+
+  test('端点日期完整匹配时恢复已确认段', () => {
+    const fresh = [];
+    const r = CC.restoreSegmentHistory(bis, merged, bars, fresh, history);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.prov]))
+      .toEqual([[0, 2, 'down', 'gap2', false]]);
+    expect(r.segments.inv.hard).toEqual([]);
+  });
+
+  test('历史端点缺失时放弃恢复，保留全量重算结果', () => {
+    const fresh = [{ start: 0, end: 2, dir: 'down', case: 'gap2', prov: false }];
+    const missing = [{ ...history[0], endDate: '2025-12-31' }];
+    const r = CC.restoreSegmentHistory(bis, merged, bars, fresh, missing);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toBe(fresh);
+  });
+});
+
 /* ============================== ⑥ 黄金样本 ============================== */
 // 真实 15F 走势的「笔序列 → 线段」基准。
 // 重构后若输出偏离，首先看这些断言：偏离要么是有意的改进（更新基准），要么是回归。
