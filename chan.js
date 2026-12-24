@@ -2318,7 +2318,8 @@
       if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
           || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
       const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
-      if (!Number.isInteger(start) || !Number.isInteger(end)
+      if (!Number.isInteger(start) || start < 0 || start >= bis.length
+          || !Number.isInteger(end) || end < 0 || end >= bis.length
           || end < start || ((end - start) & 1)
           || bis[start].dir !== h.dir || bis[end].dir !== h.dir
           || (i === 0 ? start !== 0 : start !== frozen[i - 1].end + 1)) {
