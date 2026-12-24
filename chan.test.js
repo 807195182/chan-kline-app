@@ -402,6 +402,14 @@ describe('④b 临时反向段被后续跌破起点时，应撤销并延长前�
     expect(segs[1].dir).toBe('up');
     expect(segs[1].prov).toBe(true);
   });
+
+  test('暂定反向段未被确认期间，前一段不进入历史快照候选', () => {
+    const early = CC.postProcessSegments(REV_BIS.slice(0, 16), raw.slice(0, 2));
+    expect(CC.confirmedSegmentPrefix(early)).toEqual([]);
+    const extended = CC.postProcessSegments(REV_BIS, raw);
+    expect(extended[0].end).toBe(18);
+    expect(CC.confirmedSegmentPrefix(extended)).toEqual([]);
+  });
 });
 
 /* ============================== ④c 历史线段冻结边界 ============================== */
