@@ -2693,6 +2693,9 @@ function sanitizeBars(arr) {
           first: opts.keepFirst ? barTimeKey(opts.keepFirst) : '' }
       : null;
     const _chk = dropBadTail(sanitizeBars(data.bars));
+    // 历史线段快照在计算前读取，并同时传入 Worker / 主线程，确保两条路径口径一致。
+    const segmentHistory = !opts.train ? readSegmentHistory(data, opts) : [];
+    const computeOpts = segmentHistory.length ? { segmentHistory } : null;
    if (_chk.dropped && data && data.bars && data.bars.length && !opts.train) {
     // 别静默丢：告诉用户最后一根被扣下了，以及为什么
     try { toast('最后一根 K 线口径异常（复权价与原始价混在一起），已隐藏；切「不复权」可取到完整历史'); } catch (e) {}
@@ -2705,7 +2708,7 @@ function sanitizeBars(arr) {
       try {
         const coreUrl = new URL('chan.js', location.href).href;
         const glue = 'self.window=self;importScripts(' + JSON.stringify(coreUrl) + ');'
-          + 'self.onmessage=function(e){var d=e.data;try{self.postMessage({id:d.id,ok:true,r:self.ChanCore.computeSummary(d.bars,d.mult)});}'
+          + 'self.onmessage=function(e){var d=e.data;try{self.postMessage({id:d.id,ok:true,r:self.ChanCore.computeSummary(d.bars,d.mult,d.opts)});}'
           + 'catch(err){self.postMessage({id:d.id,ok:false,error:String((err&&err.stack)||err)});}};';
         url = URL.createObjectURL(new Blob([glue], { type: 'application/javascript' }));
         const w = new Worker(url);
@@ -2729,12 +2732,12 @@ function sanitizeBars(arr) {
             if (applyReject === reject) applyReject = null;
             reject(new Error((e && e.message) || '走势计算线程不可用'));
           };
-          w.postMessage({ id: token, bars: _chk.bars, mult: macdMult });
+          w.postMessage({ id: token, bars: _chk.bars, mult: macdMult, opts: computeOpts });
         }).catch(err => {
           if (token !== applySeq) return false;
           // Worker 被浏览器策略拦截时才退回主线程，仍有结果；正常环境不会走到这里。
           try { console.warn('缠论Worker计算降级：', err && err.message || err); } catch (_) {}
-          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult));
+          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts));
           return true;
         }).finally(() => { if (url) { try { URL.revokeObjectURL(url); } catch (_) {} } });
       } catch (e) {
@@ -2742,7 +2745,7 @@ function sanitizeBars(arr) {
         // 构造 Worker 失败（旧浏览器 / 严格 CSP）：同步计算，行为同旧版。
       }
     }
-    const r = computeSummary(_chk.bars, macdMult);
+    const r = computeSummary(_chk.bars, macdMult, computeOpts);
     applyComputed(data, opts, keep, _chk, r);
     return true;
   }
@@ -2750,6 +2753,51 @@ function sanitizeBars(arr) {
   // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
+  // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
+  const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
+  function segmentHistoryScope(data, opts) {
+    return [
+      String((data && data.code) || ''),
+      String((data && data.market) || ''),
+      String((data && data.cat) || ''),
+      String((data && data.period) || '4'),
+      String(fqMode || 0),
+      String((data && data.source) || (opts && opts.src) || dsrcMode || 'auto')
+    ].map(encodeURIComponent).join('|');
+  }
+  function readSegmentHistory(data, opts) {
+    if (!data || !data.code) return [];
+    try {
+      const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+    } catch (e) { return []; }
+  }
+  function freezeSegmentHistory(r, data, opts) {
+    if (!r || r.segmentHistoryReady === false || !Array.isArray(r.segmentHistory)
+        || !data || !data.code) return;
+    const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
+    try {
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const saved = parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+      const records = new Map();
+      for (const h of saved) {
+        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) continue;
+        records.set(String(h.startDate) + '@' + h.dir, h);
+      }
+      // 已保存的历史记录只增不改；本轮只补入新确认的线段。
+      for (const h of r.segmentHistory) {
+        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) continue;
+        const id = String(h.startDate) + '@' + h.dir;
+        if (!records.has(id)) records.set(id, h);
+      }
+      const ordered = [...records.values()].sort((a, b) =>
+        String(a.startDate).localeCompare(String(b.startDate)));
+      const next = JSON.stringify({ v: 1, records: ordered });
+      if (next !== raw) localStorage.setItem(key, next);
+    } catch (e) { /* 存储不可用不影响正常分析 */ }
+  }
   function bsHistoryDate(bars, k) {
     if (!Number.isInteger(k) || k < 0 || k >= (bars || []).length) return '';
     const b = bars[k];
@@ -2885,6 +2933,7 @@ function sanitizeBars(arr) {
     const isTrain = !!(opts && opts.train);
     const trainRestore = !!(opts && opts.trainRestore);
     if (!isTrain) {
+      try { freezeSegmentHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
       try { freezeBSHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
     }
     lastResult = r;
