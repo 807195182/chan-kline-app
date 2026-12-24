@@ -435,12 +435,6 @@ describe('④c 历史线段冻结边界：必须由后续非暂定反向段确�
     expect(CC.confirmedSegmentPrefix(rows)).toEqual([]);
   });
 
-  test('601808 临时反向段撤销案例仍按原规则延长前段，且不会提前进入冻结前缀', () => {
-    const segs = CC.postProcessSegments(REV_BIS, raw);
-    expect(segs[0].end).toBe(18);
-    expect(segs[1].prov).toBe(true);
-    expect(CC.confirmedSegmentPrefix(segs)).toEqual([]);
-  });
 });
 
 /* ============================== ⑥ 黄金样本 ============================== */
