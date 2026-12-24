@@ -2250,7 +2250,7 @@
       biCuts: biCuts, segCuts: segCuts,
       tiers: tierSets,
       biZsRaw0: biZsRaw0, segZsRaw0: segZsRaw0,
-      biIt: biIt, segIt: segIt,
+      biIt: biIt, segIt: segIt, segParts: segParts,
       // 三套中枢算法的产物（画框用；分析仍用上面的 biZs/segZs）
       biZsPlain: biZsPlain, biZsUp9: biZsUp9, biZsExpand: biZsExpand,
       segZsPlain: segZsPlain, segZsUp9: segZsUp9, segZsExpand: segZsExpand,

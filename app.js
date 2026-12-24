@@ -2755,11 +2755,14 @@ function sanitizeBars(arr) {
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
-  function segmentHistoryScope(data, opts) {
+  function historySource(data, opts) {
     // 历史翻页会把 data.source 标成「原来源 · 历史K线」，这只是展示后缀，不应产生第二份快照。
-    const source = String((data && data.source) || '')
+    return String((data && data.source) || '')
       .replace(/\s*[·|]\s*历史K线.*$/, '').trim()
       || String((opts && opts.src) || dsrcMode || 'auto');
+  }
+  function segmentHistoryScope(data, opts) {
+    const source = historySource(data, opts);
     return [
       String((data && data.code) || ''),
       String((data && data.market) || ''),
@@ -2774,7 +2777,8 @@ function sanitizeBars(arr) {
     try {
       const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+      return parsed && parsed.v === 1 && parsed.ver === String(window.__CHAN_VER || '')
+        && Array.isArray(parsed.records) ? parsed.records : [];
     } catch (e) { return []; }
   }
   function freezeSegmentHistory(r, data, opts) {
@@ -2782,23 +2786,26 @@ function sanitizeBars(arr) {
         || !data || !data.code) return;
     const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
     try {
+      const ver = String(window.__CHAN_VER || '');
+      const firstDate = r.bars && r.bars.length ? bsHistoryDate(r.bars, 0) : '';
       const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : null;
-      const saved = parsed && parsed.v === 1 && Array.isArray(parsed.records) ? parsed.records : [];
+      const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
+        ? parsed.records : [];
       const records = new Map();
-      for (const h of saved) {
-        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) continue;
-        records.set(String(h.startDate) + '@' + h.dir, h);
-      }
-      // 已保存的历史记录只增不改；本轮只补入新确认的线段。
-      for (const h of r.segmentHistory) {
-        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) continue;
+      const add = (h, canReplace) => {
+        if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) return;
+        if (firstDate && barTimeKey(h.endDate) < firstDate) return;
         const id = String(h.startDate) + '@' + h.dir;
-        if (!records.has(id)) records.set(id, h);
-      }
+        if (!canReplace && records.has(id)) return;
+        records.set(id, h);
+      };
+      for (const h of saved) add(h, true);
+      // 已保存的历史记录只增不改；本轮只补入新确认的线段。
+      for (const h of r.segmentHistory) add(h, false);
       const ordered = [...records.values()].sort((a, b) =>
-        String(a.startDate).localeCompare(String(b.startDate)));
-      const next = JSON.stringify({ v: 1, records: ordered });
+        String(a.startDate).localeCompare(String(b.startDate))).slice(-3000);
+      const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
       if (next !== raw) localStorage.setItem(key, next);
     } catch (e) { /* 存储不可用不影响正常分析 */ }
   }
@@ -2809,13 +2816,14 @@ function sanitizeBars(arr) {
     return d == null ? '' : barTimeKey(d);
   }
   function bsHistoryScope(data, opts, tier, level) {
+    const source = historySource(data, opts);
     return [
       String((data && data.code) || ''),
       String((data && data.market) || ''),
       String((data && data.cat) || ''),
       String((data && data.period) || '4'),
       String(fqMode || 0),
-      String((data && data.source) || (opts && opts.src) || dsrcMode || 'auto'),
+      source,
       String(tier), String(level)
     ].map(encodeURIComponent).join('|');
   }
@@ -2923,8 +2931,8 @@ function sanitizeBars(arr) {
       // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
       // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
       if (typeof ChanCore !== 'undefined' && typeof ChanCore.buildTrends === 'function'
-          && Array.isArray(t.segZs) && Array.isArray(r.segments) && Array.isArray(r.segIt)) {
-        t.trends = ChanCore.buildTrends(t.segZs, r.segments, 3, {
+          && Array.isArray(t.segZs) && Array.isArray(r.segParts) && Array.isArray(r.segIt)) {
+        t.trends = ChanCore.buildTrends(t.segZs, r.segParts, 3, {
           beis: t.segBei || [], bs: t.segBS || [], items: r.segIt
         });
       }
