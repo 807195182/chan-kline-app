@@ -485,24 +485,29 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.segments).toEqual([]);
   });
 
-  test('前面追加更早行情后，能用新前缀接回原冻结线段', () => {
+  test('前面追加更早行情后，能用已确认的新前缀接回原冻结线段', () => {
     const rows = [
-      ['up', 13.68, 14.13], ['down', 13.93, 14.13], ['up', 13.93, 15.9],
-      ['down', 15.07, 15.9], ['up', 15.07, 15.42], ['down', 14.8, 15.42],
+      ['down', 4103.16, 4141.65], ['up', 4103.16, 4134.08], ['down', 4048.09, 4134.08],
+      ['up', 4048.09, 4108.4], ['down', 4023.03, 4108.4], ['up', 4023.03, 4065.37],
+      ['down', 3794.68, 4065.37], ['up', 3794.68, 3932.55], ['down', 3852.09, 3932.55],
+      ['up', 3852.09, 3924.11], ['down', 3872.78, 3924.11], ['up', 3872.78, 3948.81],
+      ['down', 3904.37, 3948.81], ['up', 3904.37, 3927.71], ['down', 3891.86, 3927.71],
+      ['up', 3891.86, 3952.37], ['down', 3871.3, 3952.37], ['up', 3871.3, 3902.61],
+      ['down', 3876.98, 3902.61],
     ];
-    const extendedBis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i, e: i + 1 }));
-    const extendedBars = Array.from({ length: 7 }, (_, i) => ({
-      d: '2026-01-' + String(i + 1).padStart(2, '0'),
+    const extendedBis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
+    const extendedBars = Array.from({ length: 77 }, (_, i) => ({ d: 'd' + i }));
+    const extendedMerged = Array.from({ length: 77 }, (_, i) => ({
+      h: 4150 - (i % 5), l: 3700 + (i % 7), hiI: i, loI: i,
     }));
-    const extendedMerged = Array.from({ length: 7 }, (_, i) => ({ hiI: i, loI: i }));
     const saved = [{
-      startDate: '2026-01-04', endDate: '2026-01-07',
+      startDate: 'd64', endDate: 'd76',
       dir: 'down', case: 'gap2', level: 2,
     }];
     const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, [], saved);
     expect(r.ready).toBe(true);
     expect(r.segments.map(s => [s.start, s.end, s.dir]))
-      .toEqual([[0, 2, 'up'], [3, 5, 'down']]);
+      .toEqual([[0, 6, 'down'], [7, 15, 'up'], [16, 18, 'down']]);
     expect(r.segments.inv.hard).toEqual([]);
   });
 });
