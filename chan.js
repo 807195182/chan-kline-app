@@ -1886,7 +1886,16 @@
   //   后面一根反向笔走完就可能延长。旧实现把它当已确认段，直接进段中枢划框、进段背驰比面积、
   //   进段买卖判一买，等于拿未定型的段当结论。
   //   这里把它从已确认段序列里摘掉，交给 pendingSegment 画虚线（未完成走势不构成操作依据）。
-  const segRaw0 = buildSegments(segBis, mergedArr);
+  const freshSegRaw0 = buildSegments(segBis, mergedArr);
+  // 历史冻结按「已形成的反向段」确认，而不是只看当前段自己的 prov。
+  // 当前段即使 prov=false，若它后面的反向段仍是 prov=true，后续新极值仍可能撤销该反向段、
+  // 并延长当前段（见 601808 15F ④b 用例）。因此只冻结「本段与下一段均非 prov」的连续前缀。
+  const restoredSegments = restoreSegmentHistory(segBis, mergedArr, rawBars,
+    freshSegRaw0, opts && opts.segmentHistory);
+  const segRaw0 = restoredSegments.segments;
+  const segHistoryReady = restoredSegments.ready;
+  const segHistory = segHistoryReady
+    ? segmentHistoryRecords(segRaw0, segBis, mergedArr, rawBars) : [];
   // 进行中的末段（prov）：终点已经由 A 校验延到最新的同向极值笔，直接拿它画虚线，
   //   不能再交给 pendingSegment 从「段后第一笔」重新起一段——那会丢掉段起点，
   //   窗口很短时还会因为不足三笔连虚线都没有（601808 5F 段4 卡在 12.69 就是这么来的）。
@@ -2245,7 +2254,93 @@
       // 三套中枢算法的产物（画框用；分析仍用上面的 biZs/segZs）
       biZsPlain: biZsPlain, biZsUp9: biZsUp9, biZsExpand: biZsExpand,
       segZsPlain: segZsPlain, segZsUp9: segZsUp9, segZsExpand: segZsExpand,
+      // 段级历史快照仅包含已由后续非暂定反向段确认的连续前缀。
+      segmentHistory: segHistory,
+      segmentHistoryReady: segHistoryReady,
     };
+  }
+
+  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的日期身份。
+  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
+    if (!bi) return '';
+    const mi = isStart ? bi.s : bi.e;
+    const mm = merged && merged[mi];
+    if (!mm) return '';
+    const rawK = isStart
+      ? (bi.dir === 'up' ? mm.loI : mm.hiI)
+      : (bi.dir === 'up' ? mm.hiI : mm.loI);
+    const b = bars && bars[rawK];
+    const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+    return d == null ? '' : String(d);
+  }
+
+  // 只有当前段和下一段都不是末端兜底段，当前段才算有独立的反向结构作确认。
+  // 必须取连续前缀：遇到第一条未确认边界就停止，不能越过它冻结后面的段。
+  function confirmedSegmentPrefix(segs) {
+    const out = [];
+    if (!Array.isArray(segs)) return out;
+    for (let i = 0; i + 1 < segs.length; i++) {
+      const current = segs[i], next = segs[i + 1];
+      if (!current || !next || current.prov || next.prov) break;
+      out.push(current);
+    }
+    return out;
+  }
+
+  function segmentHistoryRecords(segs, bis, merged, bars) {
+    const stable = confirmedSegmentPrefix(segs);
+    if (!stable.length || stable[0].start !== 0) return [];
+    const records = [];
+    for (const s of stable) {
+      const startDate = segmentStrokeEndpointDate(bis[s.start], merged, bars, true);
+      const endDate = segmentStrokeEndpointDate(bis[s.end], merged, bars, false);
+      if (!startDate || !endDate || !s.dir || !SEG_CASES.has(s.case)) return [];
+      records.push({ startDate, endDate, dir: s.dir, case: s.case, level: s.level || 2 });
+    }
+    return records;
+  }
+
+  // 只在快照可以从当前数据起点完整、连续地映射回笔序列时恢复。
+  // 若行情窗口缺少旧端点、日期重复或新旧结构无法拼接，就退回本次全量计算，不强行拼接。
+  function restoreSegmentHistory(bis, merged, bars, fresh, history) {
+    const source = Array.isArray(fresh) ? fresh : [];
+    if (!Array.isArray(history) || !history.length) return { segments: source, ready: true };
+    const starts = new Map(), ends = new Map();
+    for (let i = 0; i < (bis || []).length; i++) {
+      const sd = segmentStrokeEndpointDate(bis[i], merged, bars, true);
+      const ed = segmentStrokeEndpointDate(bis[i], merged, bars, false);
+      if (sd) starts.set(sd, starts.has(sd) ? -1 : i);
+      if (ed) ends.set(ed, ends.has(ed) ? -1 : i);
+    }
+    const frozen = [];
+    for (let i = 0; i < history.length; i++) {
+      const h = history[i];
+      if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
+          || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
+      const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
+      if (!Number.isInteger(start) || !Number.isInteger(end)
+          || end < start || ((end - start) & 1)
+          || bis[start].dir !== h.dir || bis[end].dir !== h.dir
+          || (i === 0 ? start !== 0 : start !== frozen[i - 1].end + 1)) {
+        return { segments: source, ready: false };
+      }
+      frozen.push({ start, end, dir: h.dir, case: h.case, prov: false, level: h.level || 2 });
+    }
+    const offset = frozen[frozen.length - 1].end + 1;
+    const tail = bis.slice(offset);
+    const suffix = tail.length >= 3
+      ? buildSegments(tail, merged).map(s => Object.assign({}, s, {
+          start: s.start + offset, end: s.end + offset
+        }))
+      : [];
+    const combined = frozen.concat(suffix);
+    const inv = assertSegInvariants(bis, combined);
+    if (inv.hard.length) return { segments: source, ready: false };
+    Object.defineProperty(combined, 'inv', { value: inv, enumerable: false });
+    Object.defineProperty(combined, 'rawCount', {
+      value: frozen.length + (suffix.rawCount || suffix.length), enumerable: false
+    });
+    return { segments: combined, ready: true };
   }
 
   // 当前笔「进行中」状态（缠中说禅笔定理·第91课：方向变量 × 位置变量 → 四状态）
@@ -2819,6 +2914,7 @@
     oneStrokeSegOK,
     SEG_TAIL_WINDOW,
     buildSegments,
+    confirmedSegmentPrefix,
     judgeSegments,
     postProcessSegments,
     assertSegInvariants,
