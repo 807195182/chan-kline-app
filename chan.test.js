@@ -468,6 +468,28 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.segments.inv.hard).toEqual([]);
   });
 
+  test('K线日期格式不同但同一时刻时，端点仍可规范化匹配', () => {
+    const variedBars = [
+      { d: '2026-1-1 9:05:00' },
+      { d: '2026-01-02 09:05:00' },
+      { d: '2026-1-3T9:05:00' },
+      { d: '2026-1-4 9:05:00' },
+    ];
+    const variedMerged = Array.from({ length: 4 }, (_, i) => ({ hiI: i, loI: i }));
+    const variedBis = [
+      { dir: 'down', lo: 9, hi: 11, s: 0, e: 1 },
+      { dir: 'up', lo: 9, hi: 12, s: 1, e: 2 },
+      { dir: 'down', lo: 8, hi: 12, s: 2, e: 3 },
+    ];
+    const saved = [{
+      startDate: '2026-01-01 09:05', endDate: '2026-01-04 09:05',
+      dir: 'down', case: 'gap2', level: 2,
+    }];
+    const r = CC.restoreSegmentHistory(variedBis, variedMerged, variedBars, [], saved);
+    expect(r.ready).toBe(true);
+    expect(r.segments.map(s => [s.start, s.end])).toEqual([[0, 2]]);
+  });
+
   test('历史端点缺失时放弃恢复，保留全量重算结果', () => {
     const fresh = [{ start: 0, end: 2, dir: 'down', case: 'gap2', prov: false }];
     const missing = [{ ...history[0], endDate: '2025-12-31' }];
