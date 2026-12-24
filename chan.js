@@ -2260,6 +2260,17 @@
     };
   }
 
+  // 统一日期身份：与 app.js 的 barTimeKey 一致，忽略秒并补齐月/日/时前导零。
+  function segmentDateKey(value) {
+    const t = String(value == null ? '' : value).trim().replace('T', ' ');
+    const m = /^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:\\s+(\\d{1,2}):(\\d{2}))?/.exec(t);
+    if (!m) return t.slice(0, 16);
+    const p2 = x => String(x).length < 2 ? '0' + x : String(x);
+    let key = m[1] + '-' + p2(m[2]) + '-' + p2(m[3]);
+    if (m[4] != null) key += ' ' + p2(m[4]) + ':' + p2(m[5]);
+    return key;
+  }
+
   // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的日期身份。
   function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
     if (!bi) return '';
@@ -2271,7 +2282,7 @@
       : (bi.dir === 'up' ? mm.hiI : mm.loI);
     const b = bars && bars[rawK];
     const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-    return d == null ? '' : String(d);
+    return d == null ? '' : segmentDateKey(d);
   }
 
   // 只有当前段和下一段都不是末端兜底段，当前段才算有独立的反向结构作确认。
