@@ -1,7 +1,7 @@
 """服务端安全回归：起临时端口，逐条验证 Host 校验 / CORS 白名单 / 路径穿越 /
 账本目录隔离 / 有副作用 GET 的 CSRF 门槛 / POST 上限 / 预检。不碰 8000 上的实例。
 
-用法：python tools/sectest.py
+用法：python tests/sectest.py
 """
 import os, socket, subprocess, sys, time, urllib.parse
 
@@ -10,7 +10,7 @@ FAILS = []
 
 
 def boot(port, lan=False):
-    env = dict(os.environ, KLINE_PORT=str(port), KLINE_HTTP='1', PYTHONIOENCODING='utf-8', KLINE_DRY_OPEN='1')
+    env = dict(os.environ, KLINE_PORT=str(port), KLINE_TLS_PORT='0', KLINE_HTTP='1', PYTHONIOENCODING='utf-8', KLINE_DRY_OPEN='1')
     env['KLINE_LAN'] = '1' if lan else '0'
     p = subprocess.Popen([PY, 'server.py'], cwd='.', env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -45,6 +45,19 @@ def check(name, expect, got, extra=''):
     print('%-34s %-26s %s %s' % (name, got, 'ok' if ok else 'FAIL(期望 %s)' % expect, extra))
 
 
+def lan_host(port):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(('8.8.8.8', 80))
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        ip = '127.0.0.1'
+    return '%s:%d' % (ip, port)
+
+
 p = boot(8124)
 H = '127.0.0.1:8124'
 try:
@@ -69,8 +82,8 @@ try:
     st, hd, body = req('/api/version', 8124, host='evil.com:8124')
     check('GET /api/version Host evil', '403', st)
 
-    # 4) 本机正常接口仍可用
-    st, hd, body = req('/api/holdings', 8124)
+    # 4) 本机正常接口仍可用（本站页面上下文）
+    st, hd, body = req('/api/holdings', 8124, headers={'Sec-Fetch-Site': 'same-origin'})
     check('GET /api/holdings', '200', st, 'len %d' % len(body))
 
     # 5) 有副作用的 GET：CSRF 门槛
@@ -79,7 +92,7 @@ try:
     st, hd, body = req('/api/holdings/open', 8124, headers={
         'Referer': 'https://evil.com/a.html', 'Sec-Fetch-Site': 'cross-site'})
     check('open 跨站来源', '403', st)
-    st, hd, body = req('/api/holdings/open', 8124, headers={'X-Chan-Action': 'open'})
+    st, hd, body = req('/api/holdings/open', 8124, headers={'X-Chan-Action': 'open', 'Sec-Fetch-Site': 'same-origin'})
     check('open 带自定义头 (v46 页面)', '200', st)
     st, hd, body = req('/api/holdings/open', 8124, headers={
         'Sec-Fetch-Site': 'same-origin'})
@@ -109,11 +122,12 @@ finally:
 # 9) LAN 模式：局域网可访问接口，但账本/源码仍被挡
 p = boot(8125, lan=True)
 try:
-    st, hd, body = req('/api/version', 8125, host='192.168.1.50:8125')
-    check('LAN 模式 Host 192.168.1.50', '200', st)
-    st, hd, body = req('/holdings/trades.json', 8125, host='192.168.1.50:8125')
+    lan_h = lan_host(8125)
+    st, hd, body = req('/api/version', 8125, host=lan_h)
+    check('LAN 模式 Host ' + lan_h, '200', st)
+    st, hd, body = req('/holdings/trades.json', 8125, host=lan_h)
     check('LAN 模式 账本仍被挡', '404', st)
-    st, hd, body = req('/server.py', 8125, host='192.168.1.50:8125')
+    st, hd, body = req('/server.py', 8125, host=lan_h)
     check('LAN 模式 源码仍被挡', '404', st)
 finally:
     p.kill()

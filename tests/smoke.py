@@ -1,6 +1,6 @@
 import os, socket, subprocess, sys, time
 PY = sys.executable
-env = dict(os.environ, KLINE_PORT='8126', KLINE_HTTP='1', PYTHONIOENCODING='utf-8'); env.pop('KLINE_LAN', None)
+env = dict(os.environ, KLINE_PORT='8126', KLINE_TLS_PORT='0', KLINE_HTTP='1', PYTHONIOENCODING='utf-8'); env.pop('KLINE_LAN', None)
 p = subprocess.Popen([PY, 'server.py'], cwd='.', env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(2.5)
 def req(path, method='GET', headers=None):

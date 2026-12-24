@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * run_jest_lite.js — 零依赖的 Jest 子集 runner，用于在没有 node_modules 的环境里
- * 跑 chan.test.js（格式与 Jest 一致，装了 Jest 之后可直接 `npx jest chan.test.js`）。
+ * 跑 tests/chan.test.js（格式与 Jest 一致，装了 Jest 之后可直接 `npx jest tests/chan.test.js`）。
  *
- * 用法：node tools/run_jest_lite.js chan.test.js
+ * 用法：node tools/run_jest_lite.js tests/chan.test.js
  */
 const path = require('path');
 

@@ -9,8 +9,8 @@
 | `server.py`、`source_adapters.py`、`dispatcher.py` | 本机 HTTPS 服务、行情源适配、企业微信调度 | 是 |
 | `kline.html`、`app.js`、`chan.js`、`strategy.js`、`boot.js`、`sw.js` | 页面骨架、交互与渲染、缠论引擎、策略、首帧主题、PWA Service Worker | 是 |
 | `style.css`、`index.html`、`go.html`、`invest-tutorial.html`、`*.webmanifest`、`icon-*.png` | 样式、入口跳转、教程与 PWA 清单/图标 | 是 |
-| `chan.test.js` | 缠论核心回归测试（含黄金样本） | 是 |
-| `tools/` | 构建/测试/运维脚本、`fixtures/` 黄金样本、证书、运行配置与当前日志 | 脚本与示例入库；证书/配置/日志不入库 |
+| `tests/` | 回归测试、隔离冒烟/安全回归、黄金样本（`chan.test.js`、`fixtures/`、`smoke.py`、`sectest.py`） | 是 |
+| `tools/` | 运维/数据整理脚本、测试 runner、示例配置（`examples/`）、证书、运行配置与当前日志 | 脚本与示例入库；证书/配置/日志不入库 |
 | `data/` | 运行状态：收藏、通知、推送记录等 | 否 |
 | `holdings/` | 持仓账本：`trades.json`、`tzzb.json`、`汇总持仓.xlsx` | 否 |
 | `数据源/` | 大数据与原件：`stockdb/`、通达信离线历史、缠论 PDF/Word/CSV 等 | 否 |
@@ -33,7 +33,7 @@
 - `8444`：WeKnora（Docker；本机回环、局域网与 Tailscale 均可访问）。
 - `8000`：仅当 `KLINE_HTTP=1` 时作为本机回环回归/调试 HTTP 端口，默认不监听。
 - `7899`：`stockdb.exe` 本机 RPC（`server.py` 通过 `stockdb` SDK 连接），非对外端口。
-- `8126`：`tools/smoke.py` 隔离冒烟用的临时端口，不复用 8443。
+- `8126`：`tests/smoke.py` 隔离冒烟用的临时端口，不复用 8443。
 
 ## 启动、重启与自检
 
@@ -55,11 +55,12 @@
 ## 构建与测试
 
 - 语法检查：
-  - `node --check app.js chan.js chan.test.js strategy.js notify_scan.js boot.js sw.js`
+  - `node --check app.js chan.js tests/chan.test.js strategy.js notify_scan.js boot.js sw.js`
   - `python -m py_compile server.py dispatcher.py source_adapters.py build_single.py`
-- 回归测试：`node tools/run_jest_lite.js chan.test.js`（当前基线 92/92 通过）。
+- 回归测试：`node tools/run_jest_lite.js tests/chan.test.js`（当前基线 92/92 通过）。
 - 单文件构建：`python build_single.py --check`，再 `python build_single.py`，产物 `dist/kline.single.html`。构建会把 `holdings/trades.json` 最新快照内联进产物，**该产物含个人账本数据，勿公开分发**；当前运行中的 8443 服务不依赖 `dist/`。
-- 隔离冒烟：`python tools/smoke.py`（以 `KLINE_PORT=8126`、`KLINE_HTTP=1` 启动临时实例，不占用 8443、不发企业微信）。
+- 隔离冒烟：`python tests/smoke.py`（以 `KLINE_PORT=8126`、`KLINE_HTTP=1` 启动临时实例，不占用 8443、不发企业微信）。
+- 服务端安全回归：`python tests/sectest.py`（临时端口 8124/8125，不触碰 8443）。
 - 线上只读冒烟：`curl -k https://127.0.0.1:8443/api/version`、`/kline.html`、`/app.js`、`/api/sdstate` 等只读 GET；当前版本应为 `v273`（`/api/trades` 在无同源鉴权上下文时返回 403 属预期）。
 
 ## 数据与配置（禁止误删/误提交）
@@ -67,9 +68,9 @@
 - `数据源/`：`stockdb/`（含 `data`、`mydb`、`pybao`）、`通达信离线历史/`、通达信 1/5 分钟历史、缠论 PDF/DOCX/MD、券商原始成交表（`东吴.xls` 等）。
 - `data/`：`fav.json`、`notify.json`、`notify.json.scan.lock`、`push_recent.json`、`xauusd-5m-100000.csv`。
 - `holdings/`：`trades.json`、`tzzb.json`、`汇总持仓.xlsx`。
-- `tools/`：`certs/`、`dispatcher.json`、`wecom.json`、`datasources.json`、`phone_url.txt`、`chan.txt`、`fixtures/*.json`、`KlineLocalServer.task.xml`。
-- `tools/fixtures/sh000001-15f-golden.json`、`chan.test.js` 为测试基线；`AGENTS.md`、`CODE_RULES.md` 留在根目录供工具识别。
+- `tools/`：`certs/`、`dispatcher.json`、`wecom.json`、`datasources.json`、`phone_url.txt`、`chan.txt`、`KlineLocalServer.task.xml`；示例配置在 `tools/examples/`。
+- `tests/fixtures/sh000001-15f-golden.json`、`tests/chan.test.js` 为测试基线；`AGENTS.md`、`CODE_RULES.md` 留在根目录供工具识别。
 
 ## 文档归档
 
-`docs/` 仅保留项目说明；历史审查包文件不纳入版本库。
+`docs/` 仅保留项目说明；历史审查包文件不纳入版本库。根目录重复的 `缠中说禅大全_可复用.md`（`数据源/` 保留原件）与旧工具二进制已归档到 `.tmp/archive_2026-12-24/`，不入库。

@@ -9,8 +9,8 @@
  *   ⑤ 末端未确认状态：pendingSeg 边界 / 数组越界 / prov 口径
  *
  * 运行方式（任选其一）：
- *   npx jest chan.test.js                  # 有 Jest 时
- *   node tools/run_jest_lite.js chan.test.js   # 无依赖，仓库自带的最小 runner
+ *   npx jest tests/chan.test.js                  # 有 Jest 时
+ *   node tools/run_jest_lite.js tests/chan.test.js   # 无依赖，仓库自带的最小 runner
  *
  * 说明：chan.js 是浏览器脚本（挂到 window.ChanCore），这里用 vm 加载，
  *       同时支持把 ALLOW_ONE_STROKE_SEG 改成 true 再加载一份，用于场景②。
@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const CHAN_PATH = path.join(__dirname, 'chan.js');
+const CHAN_PATH = path.join(__dirname, '..', 'chan.js');
 const CHAN_SRC = fs.readFileSync(CHAN_PATH, 'utf8');
 
 function loadChan(allowOneStrokeSeg) {
@@ -555,7 +555,7 @@ describe('⑥ 真实走势黄金样本：重构前后行为保持一致', () => 
   ];
 
   CASES.forEach(([name, file]) => {
-    const g = require(path.join(__dirname, 'tools', 'fixtures', file));
+    const g = require(path.join(__dirname, 'fixtures', file));
     const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
 
     test(name + '：buildSegments 输出与基准一致', () => {
@@ -579,7 +579,7 @@ describe('⑥ 真实走势黄金样本：重构前后行为保持一致', () => 
 // 上证 60F 段12（笔118-138，3995.18→3455.04）因此永远停在 fallback(fb) 画虚线。
 // 本用例锁定：转折点两端的包含必须合并，段12 必须以 nogap 结束在 3455.04。
 describe('⑥b 特征序列跨拐点包含：60F 段12 必须在 3455.04 结束', () => {
-  const file = path.join(__dirname, 'tools', '_sh000001_60m.json');
+  const file = path.join(__dirname, 'fixtures', '_sh000001_60m.json');
   const bars = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).bars : null;
 
   test('段12 = 笔118-138 向下 nogap，区间 3995.18/3455.04', () => {
@@ -879,7 +879,7 @@ describe('⑦ 中枢扫描五步：zsBaseAt / zsExtendZs / zsNextStart / zsUpgra
   });
 
   test('cutStrict：默认口径允许中枢延伸跨过走势分解点（死角确实存在）', () => {
-    const g = require(path.join(__dirname, 'tools', 'fixtures', '601808-15f-golden.json'));
+    const g = require(path.join(__dirname, 'fixtures', '601808-15f-golden.json'));
     const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
     const cuts = new Set([6]);
     const z0 = CC.buildBiZs(bis, true, cuts, true, false);
@@ -887,7 +887,7 @@ describe('⑦ 中枢扫描五步：zsBaseAt / zsExtendZs / zsNextStart / zsUpgra
   });
 
   test('cutStrict：严格口径下中枢不得跨分解点（cross=0）', () => {
-    const g = require(path.join(__dirname, 'tools', 'fixtures', '601808-15f-golden.json'));
+    const g = require(path.join(__dirname, 'fixtures', '601808-15f-golden.json'));
     const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
     const cuts = new Set([6]);
     const z1 = CC.buildBiZs(bis, true, cuts, true, true);
@@ -1268,7 +1268,7 @@ describe('⑩ 背驰口径：盘整、类趋势、类盘整', () => {
 
 /* ============================== ⑪ app 历史快照与走势重建回归 ============================== */
 describe('⑪ app 历史快照与走势重建回归', () => {
-  const APP_SRC = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const APP_SRC = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
   const VER = (/window\.__CHAN_VER\s*=\s*'([^']+)'/.exec(APP_SRC) || [])[1] || '';
   const HISTORY_SRC = (() => {
     const s = APP_SRC.indexOf('  const BS_HISTORY_PREFIX =');
