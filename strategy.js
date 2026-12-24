@@ -38,8 +38,8 @@
       why: '按走势类型选策略（趋势→持有、盘整→短差），可作为"先分类再选股"的粗筛。' },
     { i: 6, key: 'centerOsc', name: '中枢震荡监视器', screen: true, level: '段',
       why: '"价格回到中枢内部、尚未选择方向"本身就是一个可扫描的池子（震荡池）。' },
-    { i: 7, key: 'threePoints', name: '三类点完备性', screen: true, level: '段',
-      why: '一类/二类/三类点是否依次完备，是结构完整度的静态指标，用来筛"结构干净"的票。' },
+    { i: 7, key: 'threePoints', name: '三类点完备性', screen: true, level: '笔',
+      why: '只核对笔级一类/二类/三类买卖点是否完备；不混入线段级信号，用来筛选笔级结构完整的标的。' },
     { i: 8, key: 'innerOuter', name: '表里关系', screen: true, level: '段',
       why: '表（走势级别）与里（中枢/背驰的力度）同向，是可以静态比较的共振条件。' },
     { i: 9, key: 'uncertain', name: '中阴阶段', screen: false, level: '段',
@@ -154,14 +154,14 @@
       return { hit: false, why: '价格不在中枢内部' };
     },
     7: function (ctx) {
-      var s = ctx.summary, all = (s.biBS || []).concat(s.segBS || []);
+      var s = ctx.summary, all = s.biBS || [];
       // 完备性只统计最近 100 根 K 线内的点，避免历史点永久凑齐条件。
       var has1 = U.hasRecentType(all, /^(B1|BP)$/, ctx, 100);
       var has2 = U.hasRecentType(all, /^B2$/, ctx, 100);
       var has3 = U.hasRecentType(all, /^(B3|B23)$/, ctx, 100);
       var n = (has1 ? 1 : 0) + (has2 ? 1 : 0) + (has3 ? 1 : 0);
-      if (n >= 2 && has3) return { hit: true, why: '最近 100 根 K 线内三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
-      return { hit: false, why: '最近 100 根 K 线内三类点只出了 ' + n + ' 种' };
+      if (n >= 2 && has3) return { hit: true, why: '最近 100 根 K 线内笔级三类点已出 ' + n + ' 种（含三类）', score: n * 5 };
+      return { hit: false, why: '最近 100 根 K 线内笔级三类点只出了 ' + n + ' 种' };
     },
     8: function (ctx) {
       var s = ctx.summary, t = U.last(s.segTrends), b = U.last(s.bis);
