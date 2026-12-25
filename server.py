@@ -243,14 +243,15 @@ def wecom_send(title, body, tag='', trigger_at=''):
     hook = str(conf.get('webhook') or '').strip()
     if hook:
         if not re.match(r'^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+', hook):
-            return {'ok': False, 'error': 'webhook 地址无效（应为 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…）'}
+            return {'ok': False, 'notSent': True,
+                    'error': 'webhook 地址无效（应为 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…）'}
         now = time.time()
         with _WECOM['lock']:
             sent = [t for t in _WECOM['sent'] if now - t < 60]
             if len(sent) >= 20:
                 _WECOM['sent'] = sent
                 return {'ok': False, 'error': '企业微信机器人限流：每分钟最多 20 条，请稍后重试',
-                        'retryAfter': max(1, int(60 - (now - sent[0])) + 1)}
+                        'retryAfter': max(1, int(60 - (now - sent[0])) + 1), 'notSent': True}
             sent.append(now)
             _WECOM['sent'] = sent
         req = urllib.request.Request(hook, data=json.dumps({'msgtype': 'text', 'text': {'content': content}},
@@ -264,7 +265,8 @@ def wecom_send(title, body, tag='', trigger_at=''):
                 hint = '；请检查群机器人是否仍在群内或是否被限流' if code in (45009, 45104) else ''
                 if code == 60020:
                     hint = '；自建应用需配置企业可信 IP（webhook 模式一般没有此限制）'
-                ans = {'ok': False, 'error': '企业微信返回 %s：%s%s' % (code, j.get('errmsg') or '', hint)}
+                ans = {'ok': False, 'notSent': True,
+                       'error': '企业微信返回 %s：%s%s' % (code, j.get('errmsg') or '', hint)}
                 if code in (45009, 45104):
                     ans['retryAfter'] = 60
                 return ans
@@ -275,10 +277,10 @@ def wecom_send(title, body, tag='', trigger_at=''):
             return {'ok': False, 'error': '企业微信 webhook 请求失败：%s' % e}
     missing = [k for k in ('corp_id', 'agent_id', 'secret', 'touser') if not conf.get(k)]
     if missing:
-        return {'ok': False, 'error': '企业微信未配置：缺少 ' + ', '.join(missing)}
+        return {'ok': False, 'notSent': True, 'error': '企业微信未配置：缺少 ' + ', '.join(missing)}
     tok, err = _wecom_token(conf)
     if err:
-        return {'ok': False, 'error': err}
+        return {'ok': False, 'notSent': True, 'error': err}
     url = WEWORK_API_BASE + '/message/send?access_token=' + urllib.parse.quote(tok)
     payload = {'touser': str(conf.get('touser')), 'msgtype': 'text',
                'agentid': int(conf.get('agent_id') or 0),
@@ -302,7 +304,7 @@ def wecom_send(title, body, tag='', trigger_at=''):
         if code:
             msg = j.get('errmsg') or ''
             hint = '；请在应用详情页配置「企业可信 IP」为当前公网出口 IP' if code == 60020 else ''
-            return {'ok': False, 'error': '企业微信返回 %s：%s%s' % (code, msg, hint)}
+            return {'ok': False, 'notSent': True, 'error': '企业微信返回 %s：%s%s' % (code, msg, hint)}
         _wecom_mark(tag)
         _push_recent_add(title, body, sent_at or None)
         return {'ok': True, 'msgid': j.get('msgid', '')}
@@ -314,10 +316,12 @@ def wecom_send(title, body, tag='', trigger_at=''):
 def _notify_load():
     try:
         with open(NOTIFY_STATE, encoding='utf-8') as f:
-            d = json.load(f) or {}
+            d = json.load(f)
+    except FileNotFoundError:
+        return {}
     except Exception:
-        d = {}
-    return d if isinstance(d, dict) else {}
+        return {'_notifyLoadError': True}
+    return d if isinstance(d, dict) else {'_notifyLoadError': True}
 
 
 def _notify_save(d):
@@ -401,7 +405,10 @@ def _notify_norm_seen(raw):
         d = {}
         for pc, bucket in v.items():
             pc = str(pc)
-            if pc not in NOTIFY_PERIOD_MAP or not isinstance(bucket, dict) or bucket.get('v') != 2:
+            if pc not in NOTIFY_PERIOD_MAP or not isinstance(bucket, dict) or bucket.get('v') != 3:
+                continue
+            algo = str(bucket.get('a') or '')
+            if not algo:
                 continue
             marks = {}
             for sig, mark in (bucket.get('m') if isinstance(bucket.get('m'), dict) else {}).items():
@@ -410,8 +417,14 @@ def _notify_norm_seen(raw):
                 at, seq = str(mark.get('at') or ''), mark.get('seq')
                 if not re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$', at) or not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
                     continue
-                marks[str(sig)] = {'at': at, 'seq': seq}
-            d[pc] = {'v': 2, 'm': marks}
+                clean = {'at': at, 'seq': seq}
+                state = mark.get('s')
+                if state in ('baseline', 'stale', 'reserved', 'sent', 'retry', 'uncertain', 'cancelled'):
+                    clean['s'] = state
+                if isinstance(mark.get('r'), (int, float)) and not isinstance(mark.get('r'), bool):
+                    clean['r'] = float(mark['r'])
+                marks[str(sig)] = clean
+            d[pc] = {'v': 3, 'a': algo, 'm': marks}
         if d:
             out[k] = d
     return out
@@ -422,6 +435,8 @@ def notify_update_settings(p):
         return {'ok': False, 'error': '设置不是有效 JSON 对象'}
     with _NOTIFY['lock']:
         old = _notify_load()
+        if old.get('_notifyLoadError'):
+            return {'ok': False, 'error': '通知状态文件不可读取，已停止覆盖以保护去重水位线'}
         old_seen = _notify_norm_seen(_notify_seen_migrate(old.get('seen'), old.get('stocks')))
         old_on = _notify_norm_on(old.get('on'))
         old_active = set(_notify_stock_key(s.get('code'), s.get('market'), s.get('cat'))
@@ -704,7 +719,20 @@ def _notify_scan_ctx():
             set(_notify_norm_periods(cur.get('periods'), NOTIFY_PERIOD_DEF)))
 
 
-def _notify_scan_config_key(st):
+def _notify_algo_version():
+    try:
+        with open(os.path.join(BASE_DIR, 'chan.js'), encoding='utf-8') as f:
+            src = f.read(200000)
+        m = re.search(r"\bconst\s+CHAN_ALGO_VER\s*=\s*(['\"])([^'\"]+)\1", src)
+        return m.group(2) if m else ''
+    except Exception:
+        return ''
+
+
+NOTIFY_RESERVATION_TTL = 120
+
+
+def _notify_scan_config_key(st, algo_version=None):
     """只包含会影响本轮扫描输入或信号筛选的设置，用于识别扫描期间的配置变更。"""
     stocks = tuple(sorted(
         (_notify_stock_key(s.get('code'), s.get('market'), s.get('cat')), str(s.get('name') or ''))
@@ -715,7 +743,8 @@ def _notify_scan_config_key(st):
     fq = st.get('fq') if st.get('fq') in (0, 1, 2) else 0
     dsrc = st.get('dsrc') if st.get('dsrc') in NOTIFY_DSRC else 'auto'
     macd_mult = st.get('macdMult') if st.get('macdMult') in (1, 2, 3) else 1
-    return (stocks, tuple(_notify_norm_periods(st.get('periods'), NOTIFY_PERIOD_DEF)),
+    return (str(algo_version if algo_version is not None else st.get('_notifyAlgoVersion') or ''), stocks,
+            tuple(_notify_norm_periods(st.get('periods'), NOTIFY_PERIOD_DEF)),
             tuple(sorted(_notify_norm_on(st.get('on')).items())),
             _notify_norm_level(st.get('level')), tier, fq, dsrc, macd_mult)
 
@@ -724,6 +753,11 @@ def _notify_scan_once_unlocked(now=None, tag=''):
     now = now or datetime.datetime.now()
     with _NOTIFY['lock']:
         st = _notify_load()
+    if st.get('_notifyLoadError'):
+        return {'ok': False, 'skipped': 'state_unreadable', 'error': '通知状态文件不可读取，已停止扫描以保护去重水位线'}
+    algo_version = _notify_algo_version()
+    if not algo_version:
+        return {'ok': False, 'skipped': 'algorithm_unknown', 'error': '无法确认缠论算法版本，已停止通知扫描'}
     stocks = [s for s in (st.get('stocks') or []) if isinstance(s, dict) and s.get('notify') and s.get('code')]
     on = _notify_norm_on(st.get('on'))
     level = _notify_norm_level(st.get('level'))
@@ -790,11 +824,14 @@ def _notify_scan_once_unlocked(now=None, tag=''):
         summary.update(ok=False, error=str(out.get('error') or '扫描失败'))
         print('[notify] ' + summary['error'], flush=True)
         return summary
+    if str(out.get('algoVersion') or '') != algo_version:
+        summary.update(ok=False, error='通知扫描算法版本不匹配，已丢弃本轮结果')
+        return summary
     last_bar = {}
     for it in items:
         if it.get('bars'):
             last_bar[it['stock'] + '|' + it['period']] = str(it['bars'][-1].get('d') or '')
-    pushes, ok_keys = [], []
+    pushes = []
     saved = True
     expected = {str(it.get('key') or '') for it in items if isinstance(it, dict) and it.get('key')}
     returned = set()
@@ -804,9 +841,10 @@ def _notify_scan_once_unlocked(now=None, tag=''):
         return summary
     with _NOTIFY['lock']:
         cur, cur_on, cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
+        cur_algo_version = _notify_algo_version()
         # K线获取和 Node 计算期间可能有人修改通知设置；旧配置产生的结果不能
         # 按新配置落水位线或推送，直接丢弃并交由下一轮重新扫描。
-        if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+        if _notify_scan_config_key(st, algo_version) != _notify_scan_config_key(cur, cur_algo_version):
             summary.update(ok=False, skipped='settings_changed',
                            error='扫描期间通知设置已变化，本轮旧结果已丢弃，等待重新扫描')
             return summary
@@ -858,23 +896,39 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                 group, pos = sig + '|' + direction, (at, seq)
                 if group not in latest or pos > latest[group][0]:
                     latest[group] = (pos, at, seq, ev)
-            if not isinstance(prev, dict) or prev.get('v') != 2:
+            if not isinstance(prev, dict) or prev.get('v') != 3 or prev.get('a') != algo_version:
                 summary['baseline'] += 1
-                marks = {group: {'at': at, 'seq': seq} for group, (_, at, seq, _ev) in latest.items()}
-                bucket[period] = {'v': 2, 'm': marks}
+                marks = {group: {'at': at, 'seq': seq, 's': 'baseline'}
+                         for group, (_, at, seq, _ev) in latest.items()}
+                bucket[period] = {'v': 3, 'a': algo_version, 'm': marks}
                 dirty = True
                 continue
             marks = prev['m']
             for group, (pos, at, seq, ev) in latest.items():
                 old = marks.get(group)
-                if old and pos <= (old['at'], old['seq']):
+                if old:
+                    old_pos = (old['at'], old['seq'])
+                    if pos < old_pos:
+                        continue
+                    if pos == old_pos and old.get('s') != 'retry':
+                        if old.get('s') == 'reserved' and now.timestamp() - old.get('r', now.timestamp()) >= NOTIFY_RESERVATION_TTL:
+                            old['s'] = 'uncertain'
+                            old.pop('r', None)
+                            dirty = True
+                        continue
+                else:
+                    # 新信号组可能是算法重算后才出现的历史类别，先建立组内基线。
+                    marks[group] = {'at': at, 'seq': seq, 's': 'baseline'}
+                    summary['baseline'] += 1
+                    dirty = True
                     continue
                 # 时效过滤：信号触发时间必须落在当前扫描窗口（最新K线的交易时段）内；
                 # 历史/补推信号只记水位线不推送，避免跨日/跨周末延迟数天后才通知。
-                ok_time, why_time = _notify_signal_fresh(str(ev.get('fresh_at') or at), period,
+                event_time = str(ev.get('confirm_at') or ev.get('event_at') or at)
+                ok_time, why_time = _notify_signal_fresh(event_time, period,
                     last_bar.get(stock + '|' + period, ''), now)
                 if not ok_time:
-                    marks[group] = {'at': at, 'seq': seq}
+                    marks[group] = {'at': at, 'seq': seq, 's': 'stale'}
                     dirty = True
                     summary['stale'] += 1
                     continue
@@ -882,19 +936,23 @@ def _notify_scan_once_unlocked(now=None, tag=''):
                 # 它那批历史信号会一次性被当成新触发全部推出去。
                 parts = group.split('|')
                 if len(parts) > 1 and parts[1] in ('bi', 'seg') and parts[1] != level:
-                    marks[group] = {'at': at, 'seq': seq}
+                    marks[group] = {'at': at, 'seq': seq, 's': 'baseline'}
                     dirty = True
                     continue
                 cats = [c for c in (ev.get('cats') or []) if c in NOTIFY_LABELS]
                 hot = [c for c in cats if cur_on.get(c)]
                 if hot:
+                    marks[group] = {'at': at, 'seq': seq, 's': 'reserved', 'r': now.timestamp()}
                     pushes.append({'stock': stock, 'period': period, 'group': group, 'at': at, 'seq': seq,
+                                   'confirm_at': event_time,
+                                   'last_bar_d': last_bar.get(stock + '|' + period, ''),
                                    'hot': hot, 'title': ' + '.join(NOTIFY_LABELS[c] for c in hot),
                                    'body': str(ev.get('body') or '')})
-                else:
-                    marks[group] = {'at': at, 'seq': seq}
                     dirty = True
-            bucket[period] = {'v': 2, 'm': marks}
+                else:
+                    marks[group] = {'at': at, 'seq': seq, 's': 'baseline'}
+                    dirty = True
+            bucket[period] = {'v': 3, 'a': algo_version, 'm': marks}
         missing = expected - returned
         if missing:
             scan_failed += len(missing)
@@ -913,7 +971,8 @@ def _notify_scan_once_unlocked(now=None, tag=''):
         # 网络请求最多等待 wecom_send 自身的超时；设置更新会在此期间短暂等待。
         with _NOTIFY['lock']:
             cur, cur_on, _cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
-            if _notify_scan_config_key(st) != _notify_scan_config_key(cur):
+            cur_algo_version = _notify_algo_version()
+            if _notify_scan_config_key(st, algo_version) != _notify_scan_config_key(cur, cur_algo_version):
                 summary['settingsChangedBeforePush'] = True
                 summary['failed'] += len(pushes) - push_index
                 summary['ok'] = False
@@ -922,39 +981,43 @@ def _notify_scan_once_unlocked(now=None, tag=''):
             if (pz['stock'] not in cur_enabled or pz['period'] not in cur_periods
                     or not any(cur_on.get(cat) for cat in pz['hot'])):
                 continue
+            push_now = datetime.datetime.now()
+            fresh_bar, _why_bar = _notify_fresh(pz['period'], [{'d': pz['last_bar_d']}], push_now)
+            fresh_signal, why_signal = _notify_signal_fresh(
+                pz['confirm_at'], pz['period'], pz['last_bar_d'], push_now)
+            if not fresh_bar or not fresh_signal:
+                marks = _cur_seen.get(pz['stock'], {}).get(pz['period'], {}).get('m')
+                if isinstance(marks, dict):
+                    mark = marks.get(pz['group'])
+                    if mark and (mark.get('at'), mark.get('seq')) == (pz['at'], pz['seq']):
+                        mark['s'] = 'stale'
+                        if not _notify_save(dict(cur, seen=_cur_seen)):
+                            summary.update(ok=False, saveFailed=True,
+                                           error='过期拦截水位线保存失败，已停止后续推送')
+                            break
+                summary['stale'] += 1
+                continue
             r = wecom_send(pz['title'], pz['body'], '', pz['at'])
-        if r.get('ok'):
-            summary['pushed'] += 1
-            ok_keys.append(pz)
-        else:
-            summary['failed'] += 1
-            if r.get('retryAfter'):
-                summary['retryAfter'] = max(summary.get('retryAfter', 0), int(r.get('retryAfter') or 0))
-            msg = r.get('error') or '发送失败'
-            if msg != _NOTIFY['err']:
-                _NOTIFY['err'] = msg
-                print('[notify] 推送失败：%s' % msg, flush=True)
-    if ok_keys:
-        with _NOTIFY['lock']:
-            cur, cur_on, cur_seen, cur_enabled, cur_periods = _notify_scan_ctx()
-            for pz in ok_keys:
-                if pz['stock'] not in cur_enabled or pz['period'] not in cur_periods:
-                    continue
-                if not any(cur_on.get(c) for c in pz['hot']):
-                    continue
-                marks = cur_seen.get(pz['stock'], {}).get(pz['period'], {}).get('m')
-                if not isinstance(marks, dict):
-                    continue
-                old = marks.get(pz['group'])
-                if old and (pz['at'], pz['seq']) <= (old['at'], old['seq']):
-                    continue
-                marks[pz['group']] = {'at': pz['at'], 'seq': pz['seq']}
-            cur['seen'] = cur_seen
-            saved = _notify_save(cur) and saved
-    if not saved:
-        summary['saveFailed'] = True
-        summary['ok'] = False
-        summary['error'] = '通知去重记录保存失败，请检查 data 目录写入权限或磁盘'
+            marks = _cur_seen.get(pz['stock'], {}).get(pz['period'], {}).get('m')
+            if isinstance(marks, dict):
+                mark = marks.get(pz['group'])
+                if mark and (mark.get('at'), mark.get('seq')) == (pz['at'], pz['seq']):
+                    mark['s'] = 'sent' if r.get('ok') else ('retry' if r.get('notSent') else 'uncertain')
+                    mark.pop('r', None)
+                    if not _notify_save(dict(cur, seen=_cur_seen)):
+                        summary['saveFailed'] = True
+                        summary['ok'] = False
+                        summary['error'] = '通知发送状态保存失败；事件占位仍保留，避免重复推送'
+            if r.get('ok'):
+                summary['pushed'] += 1
+            else:
+                summary['failed'] += 1
+                if r.get('retryAfter'):
+                    summary['retryAfter'] = max(summary.get('retryAfter', 0), int(r.get('retryAfter') or 0))
+                msg = r.get('error') or '发送失败'
+                if msg != _NOTIFY['err']:
+                    _NOTIFY['err'] = msg
+                    print('[notify] 推送失败：%s' % msg, flush=True)
     if errs:
         summary['errors'] = errs[:5]
     if summary['pushed'] or summary['baseline'] or summary['stale'] or errs:
