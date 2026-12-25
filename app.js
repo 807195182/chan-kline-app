@@ -2752,7 +2752,7 @@ function sanitizeBars(arr) {
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
-  const SEG_HISTORY_PREFIX = 'chan.segment.history.v2:';
+  const SEG_HISTORY_PREFIX = 'chan.segment.history.v3:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
   // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
   const CHAN_ALGO_FALLBACK = '1';
@@ -2792,7 +2792,7 @@ function sanitizeBars(arr) {
       const ver = chanAlgoVer();
       const raw = localStorage.getItem(segmentHistoryStorageKey(data, opts, ver));
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && parsed.v === 1 && parsed.ver === ver
+      return parsed && parsed.v === 2 && parsed.ver === ver
         && Array.isArray(parsed.records) ? parsed.records : [];
     } catch (e) { return []; }
   }
@@ -2804,12 +2804,13 @@ function sanitizeBars(arr) {
       const key = segmentHistoryStorageKey(data, opts, ver);
       const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : null;
-      const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
+      const saved = parsed && parsed.v === 2 && parsed.ver === ver && Array.isArray(parsed.records)
         ? parsed.records : [];
       const records = new Map();
       const add = (h, canReplace) => {
         if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) return;
-        const id = String(h.startDate) + '@' + h.dir;
+        const id = String(h.startDate) + '@' + h.dir + '@'
+          + String(h.startSide || '') + '@' + String(h.startPrice == null ? '' : h.startPrice);
         if (!canReplace && records.has(id)) return;
         records.set(id, h);
       };
@@ -2819,7 +2820,7 @@ function sanitizeBars(arr) {
       // 已确认线段属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧记录。
       const ordered = [...records.values()].sort((a, b) =>
         String(a.startDate).localeCompare(String(b.startDate)));
-      const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
+      const next = JSON.stringify({ v: 2, ver: ver, records: ordered });
       if (next !== raw) localStorage.setItem(key, next);
     } catch (e) { /* 存储不可用不影响正常分析 */ }
   }
