@@ -2362,11 +2362,22 @@
     const activeHistory = history.slice(historyOffset);
     if (!activeHistory.length) return { segments: source, ready: true };
     const starts = new Map(), ends = new Map();
+    const startsByIdentity = new Map(), endsByIdentity = new Map();
+    const putUnique = (map, key, index) => {
+      if (!key) return;
+      map.set(key, map.has(key) ? -1 : index);
+    };
     for (let i = 0; i < (bis || []).length; i++) {
-      const sd = segmentStrokeEndpointDate(bis[i], merged, bars, true);
-      const ed = segmentStrokeEndpointDate(bis[i], merged, bars, false);
-      if (sd) starts.set(sd, starts.has(sd) ? -1 : i);
-      if (ed) ends.set(ed, ends.has(ed) ? -1 : i);
+      const startPoint = segmentStrokeEndpointIdentity(bis[i], merged, bars, true);
+      const endPoint = segmentStrokeEndpointIdentity(bis[i], merged, bars, false);
+      if (startPoint) {
+        putUnique(starts, startPoint.date, i);
+        putUnique(startsByIdentity, segmentEndpointIdentityKey(startPoint), i);
+      }
+      if (endPoint) {
+        putUnique(ends, endPoint.date, i);
+        putUnique(endsByIdentity, segmentEndpointIdentityKey(endPoint), i);
+      }
     }
     const frozen = [];
     let firstStart = -1;
@@ -2374,7 +2385,21 @@
       const h = activeHistory[i];
       if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
           || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
-      const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
+      const hasStartIdentity = h.startPrice != null || h.startSide != null;
+      const hasEndIdentity = h.endPrice != null || h.endSide != null;
+      const startIdentity = hasStartIdentity
+        ? segmentEndpointIdentityKey({ date: h.startDate, price: Number(h.startPrice), side: h.startSide }) : '';
+      const endIdentity = hasEndIdentity
+        ? segmentEndpointIdentityKey({ date: h.endDate, price: Number(h.endPrice), side: h.endSide }) : '';
+      const expectedStartSide = h.dir === 'up' ? 'low' : 'high';
+      const expectedEndSide = h.dir === 'up' ? 'high' : 'low';
+      if ((hasStartIdentity && (!startIdentity || h.startSide !== expectedStartSide))
+          || (hasEndIdentity && (!endIdentity || h.endSide !== expectedEndSide))
+          || (hasStartIdentity !== hasEndIdentity)) return { segments: source, ready: false };
+      // 新快照用日期+端点价+高低侧精确映射；旧格式仅日期可用时保留兼容路径，
+      // 但日期重复会被标记为歧义并安全阻断，不猜测具体端点。
+      const start = hasStartIdentity ? startsByIdentity.get(startIdentity) : starts.get(String(h.startDate));
+      const end = hasEndIdentity ? endsByIdentity.get(endIdentity) : ends.get(String(h.endDate));
       if (!Number.isInteger(start) || start < 0 || start >= bis.length
           || !Number.isInteger(end) || end < 0 || end >= bis.length
           || end < start || ((end - start) & 1)
