@@ -2446,6 +2446,20 @@
       if (i === 0) firstStart = start;
       frozen.push({ start, end, dir: h.dir, case: h.case, prov: false, level: h.level || 2 });
     }
+    // 起点身份可能因全量重算的边界移动而不再命中同一个 startKey。
+    // 因此还要按笔区间检查：新算出的任何线段只要与冻结区间相交，就必须完整重合；
+    // 部分覆盖或跨越冻结边界意味着新旧分段结构冲突，不能拼接。
+    for (const frozenSeg of frozen) {
+      for (const freshSeg of source) {
+        if (!freshSeg || !Number.isInteger(freshSeg.start) || !Number.isInteger(freshSeg.end)) {
+          return { segments: source, ready: false };
+        }
+        const overlaps = freshSeg.start <= frozenSeg.end && freshSeg.end >= frozenSeg.start;
+        if (overlaps && (freshSeg.start !== frozenSeg.start || freshSeg.end !== frozenSeg.end)) {
+          return { segments: source, ready: false };
+        }
+      }
+    }
     // 用户向前加载更早K线后，旧快照的首段不再从笔0开始。
     // 此时仅接受「新算出的前缀能完整接到旧快照首段之前」的情况；前缀不完整、
     // 末段仍 prov 或方向不交替都会被后面的不变量检查挡下，安全退回全量计算。
