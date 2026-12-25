@@ -1409,7 +1409,8 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(store.map.get(legacyKey)).toBe(legacyRaw);
     const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const p1 = JSON.parse(store.map.get(key));
-    expect(key.indexOf('chan.segment.history.v2:')).toBe(0);
+    expect(key.indexOf('chan.segment.history.v3:')).toBe(0);
+    expect(p1.v).toBe(2);
     expect(p1.ver).toBe(CC.CHAN_ALGO_VER);
     expect(p1.records.length).toBe(r.segmentHistory.length);
     expect(app.readSegmentHistory(DATA, {}).length).toBe(p1.records.length);
@@ -1468,7 +1469,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const app = loadHistoryApp(store, { ver: VER });
     const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const old = { startDate: '2025-12-01 09:00', endDate: '2025-12-01 10:00', dir: 'up', case: 'nogap', level: 2 };
-    store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: [old] }));
+    store.setItem(key, JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: [old] }));
     app.freezeSegmentHistory(r, DATA, {});
     let saved = JSON.parse(store.map.get(key)).records;
     expect(saved.some(h => h.startDate === old.startDate)).toBe(true);
@@ -1477,7 +1478,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       const d = new Date(Date.UTC(2026, 0, 5, 0, 0) + i * 60000).toISOString().slice(0, 16).replace('T', ' ');
       many.push({ startDate: d, endDate: d, dir: i % 2 ? 'down' : 'up', case: 'nogap', level: 2 });
     }
-    store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: many }));
+    store.setItem(key, JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: many }));
     app.freezeSegmentHistory(r, DATA, {});
     saved = JSON.parse(store.map.get(key)).records;
     expect(saved.length).toBeGreaterThan(3000);
