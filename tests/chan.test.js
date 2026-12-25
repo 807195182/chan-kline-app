@@ -558,7 +558,12 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
       startSide: 'high', endSide: 'low',
       dir: 'down', case: 'gap2', level: 2,
     }];
-    const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, [], saved);
+    // 模拟向前补充数据后的全量新计算结果：前缀新增两段，原冻结段仍完整保留。
+    // 不能传空 fresh，否则不会触发区间重叠保护，测试不到真实拼接场景。
+    const fresh = CC.buildSegments(extendedBis, extendedMerged);
+    expect(fresh.map(s => [s.start, s.end, s.dir]))
+      .toEqual([[0, 6, 'down'], [7, 15, 'up'], [16, 18, 'down']]);
+    const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, fresh, saved);
     expect(r.ready).toBe(true);
     expect(r.segments.map(s => [s.start, s.end, s.dir]))
       .toEqual([[0, 6, 'down'], [7, 15, 'up'], [16, 18, 'down']]);
