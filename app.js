@@ -2842,7 +2842,23 @@ function sanitizeBars(arr) {
       String(tier), String(level)
     ].map(encodeURIComponent).join('|');
   }
-  function freezeBSHistoryArray(arr, bars, scope, level) {
+  // 段级买卖点必须等到其确认K线进入已持久化的线段冻结前缀后，才允许写入买卖点快照。
+  // 用端点日期映射原始K线；日期缺失或重复时采取保守策略，不冻结新的段级信号。
+  function segmentHistoryFreezeBoundaryK(bars, history) {
+    if (!Array.isArray(history) || !history.length || !Array.isArray(bars)) return -1;
+    const last = history[history.length - 1];
+    const endDate = last && last.endDate ? barTimeKey(last.endDate) : '';
+    if (!endDate) return -1;
+    let found = -1, count = 0;
+    for (let i = 0; i < bars.length; i++) {
+      if (bsHistoryDate(bars, i) !== endDate) continue;
+      found = i;
+      count++;
+      if (count > 1) return -1;
+    }
+    return count === 1 ? found : -1;
+  }
+  function freezeBSHistoryArray(arr, bars, scope, level, segmentFreezeBoundaryK) {
     const source = Array.isArray(arr) ? arr : [];
     const algoVer = chanAlgoVer();
     let saved, dirty = false;
@@ -2882,6 +2898,10 @@ function sanitizeBars(arr) {
         if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
         const id = atom.type + '@' + eventDate;
         currentById.set(id, atom);
+        // 段级信号即使自身已有确认日期，也必须等到该确认K线进入已持久化的线段冻结前缀。
+        // 笔级信号不依赖线段冻结边界，继续沿用原有确认规则。
+        if (level === 2 && (!Number.isInteger(segmentFreezeBoundaryK)
+            || !Number.isInteger(atom.confirmK) || atom.confirmK > segmentFreezeBoundaryK)) continue;
         // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
         if (!records.has(id)) {
           records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
@@ -2939,11 +2959,14 @@ function sanitizeBars(arr) {
   }
   function freezeBSHistory(r, data, opts) {
     if (!r || !r.tiers || !data || !data.code) return;
+    // 只使用已经成功写入线段历史快照的边界，避免本地存储失败时先冻结段级买卖点。
+    const persistedSegmentHistory = readSegmentHistory(data, opts);
+    const segmentFreezeBoundaryK = segmentHistoryFreezeBoundaryK(r.bars, persistedSegmentHistory);
     for (const tier of ['plain', 'up9', 'expand']) {
       const t = r.tiers[tier];
       if (!t) continue;
       t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
-      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2);
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2, segmentFreezeBoundaryK);
       // 买卖点历史快照可能恢复出本次全量重算已不再生成的旧信号。
       // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
       // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
