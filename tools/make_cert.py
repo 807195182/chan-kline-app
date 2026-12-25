@@ -21,10 +21,12 @@ import hashlib
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -142,8 +144,23 @@ def ts_cert_fresh(days=30):
         return False
 
 
+def _validate_ts_cert_pair(cert_path, key_path):
+    cert = ssl._ssl._test_decode_cert(cert_path)
+    now = time.time()
+    if (ssl.cert_time_to_seconds(cert['notBefore']) > now
+            or ssl.cert_time_to_seconds(cert['notAfter']) <= now):
+        raise ValueError('certificate is outside its validity period')
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+
+
 def renew_ts_cert():
     exe = r'C:\Program Files\Tailscale\tailscale.exe'
+    try:
+        os.makedirs(OUT, exist_ok=True)
+    except OSError:
+        print('[renew] certificate directory unavailable; keep current cert.')
+        return 1
     if not os.path.isfile(exe):
         print('[renew] tailscale.exe not found, keep current cert.')
         return 1
@@ -154,17 +171,61 @@ def renew_ts_cert():
     if not name:
         print("[renew] cannot detect this node's MagicDNS name, keep current cert.")
         return 1
+    temp_dir = None
+    cleanup_paths = []
+    replaced = []
+    retain_backup = False
     try:
+        temp_dir = tempfile.mkdtemp(prefix='.tailscale-renew-', dir=OUT)
+        temp_cert = os.path.join(temp_dir, 'tailscale.crt')
+        temp_key = os.path.join(temp_dir, 'tailscale.key')
+        cleanup_paths.extend((temp_cert, temp_key))
         rc = subprocess.run([exe, 'cert',
-                             '--cert-file=' + os.path.join(OUT, 'tailscale.crt'),
-                             '--key-file=' + os.path.join(OUT, 'tailscale.key'), name],
+                             '--cert-file=' + temp_cert,
+                             '--key-file=' + temp_key, name],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=10).returncode
+        if rc:
+            raise RuntimeError('tailscale cert returned an error')
+        _validate_ts_cert_pair(temp_cert, temp_key)
+        pairs = ((temp_cert, os.path.join(OUT, 'tailscale.crt'), os.path.join(temp_dir, 'old-tailscale.crt')),
+                 (temp_key, os.path.join(OUT, 'tailscale.key'), os.path.join(temp_dir, 'old-tailscale.key')))
+        for _src, dst, backup in pairs:
+            if os.path.isfile(dst):
+                shutil.copy2(dst, backup)
+        for src, dst, backup in pairs:
+            replaced.append((dst, backup if os.path.isfile(backup) else None))
+            os.replace(src, dst)
     except Exception:
-        rc = 1
-    if rc:
-        print('[renew] tailscale cert failed or timed out, keep current cert.')
+        rollback_failed = False
+        for dst, backup in reversed(replaced):
+            try:
+                if backup:
+                    restore = os.path.join(temp_dir, os.path.basename(dst) + '.restore')
+                    cleanup_paths.append(restore)
+                    shutil.copy2(backup, restore)
+                    os.replace(restore, dst)
+                elif os.path.isfile(dst):
+                    os.remove(dst)
+            except OSError:
+                rollback_failed = True
+        if rollback_failed:
+            retain_backup = True
+            print('[renew] certificate rollback failed; recovery backup retained.')
+        else:
+            print('[renew] tailscale cert renewal failed; current cert retained.')
         return 1
+    finally:
+        if temp_dir:
+            for path in cleanup_paths:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+            if not retain_backup:
+                shutil.rmtree(temp_dir, ignore_errors=True)
     print('[renew] tailscale cert refreshed: ' + name)
     return 0
 
