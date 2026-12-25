@@ -2367,6 +2367,36 @@
     }
     const activeHistory = history.slice(historyOffset);
     if (!activeHistory.length) return { segments: source, ready: true };
+
+    // 冻结前先核对当前全量计算得出的已确认前缀。
+    // 同一起点端点身份只能对应同一条冻结事实；终点、方向、划分类型或级别变化都必须阻断，
+    // 不能让旧快照静默掩盖新旧结构冲突，也不能用新结果覆盖旧历史。
+    const freshRecords = segmentHistoryRecords(source, bis, merged, bars);
+    const startKey = h => {
+      if (!h || !h.startDate) return '';
+      if (h.startPrice != null && h.startSide) {
+        return segmentEndpointIdentityKey({
+          date: h.startDate, price: Number(h.startPrice), side: h.startSide
+        });
+      }
+      return 'date:' + segmentDateKey(h.startDate);
+    };
+    const factKey = h => [
+      segmentDateKey(h.endDate), h.endSide || '', h.endPrice == null ? '' : String(Number(h.endPrice)),
+      h.dir, h.case, h.level || 2
+    ].join('@');
+    const freshByStart = new Map();
+    for (const h of freshRecords) {
+      const key = startKey(h);
+      if (!key || freshByStart.has(key)) return { segments: source, ready: false };
+      freshByStart.set(key, h);
+    }
+    for (const h of activeHistory) {
+      const current = freshByStart.get(startKey(h));
+      if (current && factKey(current) !== factKey(h)) {
+        return { segments: source, ready: false };
+      }
+    }
     const starts = new Map(), ends = new Map();
     const startsByIdentity = new Map(), endsByIdentity = new Map();
     const putUnique = (map, key, index) => {
