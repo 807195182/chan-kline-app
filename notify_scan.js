@@ -268,7 +268,9 @@ function scanStock(st) {
       const body = [name, code, pname + 'K', '同级别分解' + (isBi ? '笔' : '段') + ' ' + e.act + '（' + kindTxt + '）',
         Number.isFinite(info.p) ? '@' + fmtPrice(info.p, code) : '', info.d, e.why || ''].filter(Boolean).join(' · ');
       const pend = isBi ? k >= tailFirst : !!(item && item.end != null && item.end >= bis.length - 1);
-      addEvent(sig, e.act, info.at, info.idx, pend, [tkey], body, info.at);
+      const confirmBar = Number.isInteger(info.idx) ? bars[info.idx] : null;
+      addEvent(sig, e.act, info.at, info.idx, pend, [tkey], body,
+        confirmBar ? barTime(confirmBar.d) : '');
     }
   };
   addOp(true);

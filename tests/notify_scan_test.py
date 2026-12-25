@@ -1,6 +1,8 @@
 import datetime
 import json
+import math
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -173,6 +175,26 @@ class NotifyScanGuardTests(unittest.TestCase):
             result, calls = self.run_scan([self.event(seq=2)])
         self.assertEqual(calls, [])
         self.assertTrue(result['saveFailed'])
+
+    def test_op_confirmation_time_uses_event_index_not_latest_bar(self):
+        start = datetime.datetime(2025, 1, 1, 9, 30)
+        bars = []
+        for i in range(80):
+            close = 20 + 0.03 * i + 2 * math.sin(i * math.pi / 8)
+            bars.append({'d': (start + datetime.timedelta(minutes=i)).strftime('%Y-%m-%d %H:%M'),
+                         'o': close, 'h': close + 0.3, 'l': close - 0.3, 'c': close, 'v': 1000})
+        stock = {'key': 'op-confirm-test', 'stock': '000001|1|stock', 'period': '4',
+                 'pname': '日', 'code': '000001', 'name': 'sample', 'tier': 'plain', 'bars': bars}
+        out = subprocess.run(['node', str(Path(__file__).resolve().parents[1] / 'notify_scan.js')],
+                             input=json.dumps({'stocks': [stock]}).encode('utf-8'),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+                             cwd=Path(__file__).resolve().parents[1])
+        events = json.loads(out.stdout)['results'][0]['events']
+        ops = [event for event in events if event['sig'].startswith('op|')]
+        self.assertTrue(ops)
+        self.assertTrue(any(event['confirm_at'] != event['fresh_at'] for event in ops))
+        for event in ops:
+            self.assertEqual(event['confirm_at'], bars[event['seq']]['d'])
 
 
 if __name__ == '__main__':
