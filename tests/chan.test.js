@@ -490,6 +490,13 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     expect(r.segments.map(s => [s.start, s.end])).toEqual([[0, 2]]);
   });
 
+  test('全量重算线段跨越冻结段边界时阻断恢复', () => {
+    const fresh = [{ start: 0, end: 4, dir: 'down', case: 'gap2', prov: false }];
+    const r = CC.restoreSegmentHistory(bis, merged, bars, fresh, history);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toBe(fresh);
+  });
+
   test('历史端点缺失时放弃恢复，保留全量重算结果', () => {
     const fresh = [{ start: 0, end: 2, dir: 'down', case: 'gap2', prov: false }];
     const missing = [{ ...history[0], endDate: '2025-12-31' }];
