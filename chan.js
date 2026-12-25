@@ -2482,7 +2482,7 @@
     const offset = frozen[frozen.length - 1].end + 1;
     // source 已由完整 bis 序列执行过 buildSegments。不能把 tail 单独切出来重新判定：
     // judgeSegments 的首段没有 prev，上下文相关的「紧接前段逆向缺口」一笔成段分支
-    // 会因此失效；特征序列的候选扫描也会被错误地当成从新序列起点开始。
+    // 会因此失效，导致冻结边界之后的首笔段可能被漏判或改判。
     // 直接沿用全量判定中冻结边界之后的部分，再与不可变 frozen 拼接。
     const suffix = source
       .filter(s => s && Number.isInteger(s.start) && s.start >= offset)
