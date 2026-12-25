@@ -2751,6 +2751,7 @@ function sanitizeBars(arr) {
   // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
+  const HISTORY_RECORD_LIMIT = 3000;
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v3:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
@@ -2817,10 +2818,17 @@ function sanitizeBars(arr) {
       for (const h of saved) add(h, true);
       // 已保存的历史记录只增不改；本轮只补入新确认的线段。
       for (const h of r.segmentHistory) add(h, false);
-      // 已确认线段属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧记录。
       const ordered = [...records.values()].sort((a, b) =>
-        String(a.startDate).localeCompare(String(b.startDate)));
-      const next = JSON.stringify({ v: 2, ver: ver, records: ordered });
+        String(a.startDate).localeCompare(String(b.startDate))
+        || String(a.endDate).localeCompare(String(b.endDate))
+        || String(a.dir).localeCompare(String(b.dir))
+        || String(a.startSide || '').localeCompare(String(b.startSide || ''))
+        || String(a.startPrice == null ? '' : a.startPrice).localeCompare(String(b.startPrice == null ? '' : b.startPrice))
+        || String(a.endSide || '').localeCompare(String(b.endSide || ''))
+        || String(a.endPrice == null ? '' : a.endPrice).localeCompare(String(b.endPrice == null ? '' : b.endPrice)));
+      const kept = ordered.length > HISTORY_RECORD_LIMIT
+        ? ordered.slice(-HISTORY_RECORD_LIMIT) : ordered;
+      const next = JSON.stringify({ v: 2, ver: ver, records: kept });
       if (next !== raw) localStorage.setItem(key, next);
     } catch (e) { /* 存储不可用不影响正常分析 */ }
   }
@@ -2952,9 +2960,11 @@ function sanitizeBars(arr) {
       }
     }
 
-    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
-    // 已确认买卖点属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧信号。
-    const kept = all;
+    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate))
+      || String(a.eventDate).localeCompare(String(b.eventDate))
+      || String(a.type).localeCompare(String(b.type)));
+    const kept = all.length > HISTORY_RECORD_LIMIT ? all.slice(-HISTORY_RECORD_LIMIT) : all;
+    if (kept.length !== all.length) dirty = true;
     if (records.size !== saved.length) dirty = true;
     if (dirty) {
       try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
