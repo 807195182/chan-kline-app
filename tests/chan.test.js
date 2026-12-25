@@ -1369,8 +1369,13 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(second.segmentHistory.slice(0, first.segmentHistory.length))
       .toEqual(first.segmentHistory);
     first.segmentHistory.forEach((h, i) => {
-      expect(second.segments[i].dir).toBe(h.dir);
-      expect(second.segments[i].case).toBe(h.case);
+      const before = first.segments[i];
+      const after = second.segments[i];
+      // 追加未来行情不能改变任何已冻结线段的笔区间、方向、划分类型或级别。
+      expect([after.start, after.end, after.dir, after.case, after.level || 2, !!after.prov])
+        .toEqual([before.start, before.end, before.dir, before.case, before.level || 2, !!before.prov]);
+      // 冻结记录中的端点事实也必须逐项保持，不只比较段数或方向。
+      expect(second.segmentHistory[i]).toEqual(h);
     });
   });
 
