@@ -539,12 +539,16 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
       ['down', 3876.98, 3902.61],
     ];
     const extendedBis = rows.map(([dir, lo, hi], i) => ({ dir, lo, hi, s: i * 4, e: (i + 1) * 4 }));
-    const extendedBars = Array.from({ length: 77 }, (_, i) => ({ d: 'd' + i }));
+    const extendedBars = Array.from({ length: 77 }, (_, i) => ({
+      d: 'd' + i, h: 4150 - i, l: 3700 + i,
+    }));
     const extendedMerged = Array.from({ length: 77 }, (_, i) => ({
       h: 4150 - (i % 5), l: 3700 + (i % 7), hiI: i, loI: i,
     }));
     const saved = [{
       startDate: 'd64', endDate: 'd76',
+      startPrice: extendedBars[64].h, endPrice: extendedBars[76].l,
+      startSide: 'high', endSide: 'low',
       dir: 'down', case: 'gap2', level: 2,
     }];
     const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, [], saved);
