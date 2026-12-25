@@ -1543,7 +1543,6 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(app.segmentHistoryScope(withoutCat, {})).toBe(app.segmentHistoryScope(withCat, {}));
     expect(app.bsHistoryScope(withoutCat, {}, 'plain', 2))
       .toBe(app.bsHistoryScope(withCat, {}, 'plain', 2));
-    expect(app.segmentHistoryScope(withoutCat, {})).toBe(app.segmentHistoryScope(withCat, {}));
     expect(app.bsHistoryScope(withCat, {}, 'plain', 2))
       .not.toBe(app.bsHistoryScope(Object.assign({}, withCat, { cat: 'stock' }), {}, 'plain', 2));
   });
