@@ -1352,7 +1352,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const first = CC.computeSummary(BARS, 1);
     expect(first.segmentHistory.length).toBeGreaterThan(0);
     const bad = first.segmentHistory.map((h, i) => i === 0
-      ? Object.assign({}, h, { startDate: '1900-01-01 00:00' }) : Object.assign({}, h));
+      ? Object.assign({}, h, { endDate: '2099-01-01 00:00' }) : Object.assign({}, h));
     const second = CC.computeSummary(BARS, 1, { segmentHistory: bad });
     expect(second.segmentHistoryReady).toBe(false);
     expect(second.segmentHistory).toEqual([]);
