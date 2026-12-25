@@ -2723,7 +2723,7 @@ function sanitizeBars(arr) {
             if (applyReject === reject) applyReject = null;
             if (!e.data || !e.data.ok) { reject(new Error((e.data && e.data.error) || '走势计算出错')); return; }
             if (token !== applySeq) { resolve(false); return; }
-            try { applyComputed(data, opts, keep, _chk, e.data.r); resolve(true); } catch (err) { reject(err); }
+            try { resolve(applyComputed(data, opts, keep, _chk, e.data.r) !== false); } catch (err) { reject(err); }
           };
           w.onerror = e => {
             if (done) return; done = true;
@@ -2737,8 +2737,7 @@ function sanitizeBars(arr) {
           if (token !== applySeq) return false;
           // Worker 被浏览器策略拦截时才退回主线程，仍有结果；正常环境不会走到这里。
           try { console.warn('缠论Worker计算降级：', err && err.message || err); } catch (_) {}
-          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts));
-          return true;
+          return applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts)) !== false;
         }).finally(() => { if (url) { try { URL.revokeObjectURL(url); } catch (_) {} } });
       } catch (e) {
         if (url) { try { URL.revokeObjectURL(url); } catch (_) {} }
@@ -2746,8 +2745,7 @@ function sanitizeBars(arr) {
       }
     }
     const r = computeSummary(_chk.bars, macdMult, computeOpts);
-    applyComputed(data, opts, keep, _chk, r);
-    return true;
+    return applyComputed(data, opts, keep, _chk, r) !== false;
   }
   // B3/S3 历史快照：按标的/市场/周期/复权/数据源/中枢档位/级别隔离。
   // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
