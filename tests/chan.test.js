@@ -1362,6 +1362,16 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     });
   });
 
+  test('同一起点身份的冻结线段级别事实冲突时阻断恢复', () => {
+    const first = CC.computeSummary(BARS, 1);
+    expect(first.segmentHistory.length).toBeGreaterThan(0);
+    const conflicting = first.segmentHistory.map((h, i) => i === 0
+      ? Object.assign({}, h, { level: (h.level || 2) + 1 }) : Object.assign({}, h));
+    const second = CC.computeSummary(BARS, 1, { segmentHistory: conflicting });
+    expect(second.segmentHistoryReady).toBe(false);
+    expect(second.segmentHistory).toEqual([]);
+  });
+
   test('冻结历史端点无法唯一映射时阻止本轮结果生效', () => {
     const first = CC.computeSummary(BARS, 1);
     expect(first.segmentHistory.length).toBeGreaterThan(0);
