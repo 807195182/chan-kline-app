@@ -1535,6 +1535,19 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       Object.assign({}, DATA, { source: DATA.source + ' · 历史K线' }), {}));
   });
 
+  test('线段与买卖点历史在 data.cat 缺失时使用相同的行情类别回退', () => {
+    const app = loadHistoryApp(makeStore(), { ver: VER });
+    app.lastDataMeta = { cat: 'index' };
+    const withoutCat = { code: '000001', market: 1, period: '4', source: '东财' };
+    const withCat = Object.assign({}, withoutCat, { cat: 'index' });
+    expect(app.segmentHistoryScope(withoutCat, {})).toBe(app.segmentHistoryScope(withCat, {}));
+    expect(app.bsHistoryScope(withoutCat, {}, 'plain', 2))
+      .toBe(app.bsHistoryScope(withCat, {}, 'plain', 2));
+    expect(app.segmentHistoryScope(withoutCat, {})).toBe(app.segmentHistoryScope(withCat, {}));
+    expect(app.bsHistoryScope(withCat, {}, 'plain', 2))
+      .not.toBe(app.bsHistoryScope(Object.assign({}, withCat, { cat: 'stock' }), {}, 'plain', 2));
+  });
+
   test('线段快照按算法版本隔离：UI 版本不影响读取，新算法不覆盖旧快照', () => {
     const r = CC.computeSummary(BARS, 1);
     expect(typeof CC.CHAN_ALGO_VER).toBe('string');
