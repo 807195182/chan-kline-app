@@ -1483,7 +1483,15 @@
         const ret = items[exitIdx + 1];
         const enter = !!(ret && ret.lo <= last.ZG + eps && ret.hi >= last.ZD - eps);
         const opposite = dir === 'up' ? ['S3', 'S23'] : ['B3', 'B23'];
-        const rev3 = (bs || []).some(p => p && p.bi > last.idxEnd && opposite.indexOf(p.type) >= 0);
+        const boundaryItem = items && items[last.idxEnd];
+        const rev3 = (bs || []).some(p => {
+          if (!p || opposite.indexOf(p.type) < 0) return false;
+          if (Number.isInteger(p.bi)) return p.bi > last.idxEnd;
+          // 冻结信号的所属段身份可能因滚动窗口暂时无法恢复。
+          // 不猜测 bi，只在事件原始K线明确晚于走势边界段的 eRaw 时确认其位于边界之后。
+          return Number.isInteger(p.k) && boundaryItem
+            && Number.isInteger(boundaryItem.eRaw) && p.k > boundaryItem.eRaw;
+        });
         ended = hasDiv && (enter || rev3);
       }
       const status = !confirmed ? '未离开' : (kind === 'consol' || ended ? '已结束' : '延续');
@@ -2274,18 +2282,34 @@
     return key;
   }
 
-  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的日期身份。
-  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
-    if (!bi) return '';
+  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的端点身份。
+  // 日期之外同时保存端点价与高/低侧，避免同一时间戳出现多个端点时仅凭日期误配。
+  function segmentStrokeEndpointIdentity(bi, merged, bars, isStart) {
+    if (!bi) return null;
     const mi = isStart ? bi.s : bi.e;
     const mm = merged && merged[mi];
-    if (!mm) return '';
-    const rawK = isStart
-      ? (bi.dir === 'up' ? mm.loI : mm.hiI)
-      : (bi.dir === 'up' ? mm.hiI : mm.loI);
+    if (!mm) return null;
+    const side = isStart
+      ? (bi.dir === 'up' ? 'low' : 'high')
+      : (bi.dir === 'up' ? 'high' : 'low');
+    const rawK = side === 'low' ? mm.loI : mm.hiI;
     const b = bars && bars[rawK];
     const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-    return d == null ? '' : segmentDateKey(d);
+    const price = b && Number(side === 'low' ? b.l : b.h);
+    if (d == null || !Number.isFinite(price)) return null;
+    return { date: segmentDateKey(d), price, side };
+  }
+
+  function segmentEndpointIdentityKey(endpoint) {
+    if (!endpoint || !endpoint.date || !Number.isFinite(Number(endpoint.price))
+        || (endpoint.side !== 'low' && endpoint.side !== 'high')) return '';
+    return endpoint.date + '|' + endpoint.side + '|' + String(Number(endpoint.price));
+  }
+
+  // 兼容旧调用点；持久化和恢复逻辑使用完整端点身份。
+  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
+    const endpoint = segmentStrokeEndpointIdentity(bi, merged, bars, isStart);
+    return endpoint ? endpoint.date : '';
   }
 
   // 只有当前段和下一段都不是末端兜底段，当前段才算有独立的反向结构作确认。
@@ -2306,10 +2330,15 @@
     if (!stable.length || stable[0].start !== 0) return [];
     const records = [];
     for (const s of stable) {
-      const startDate = segmentStrokeEndpointDate(bis[s.start], merged, bars, true);
-      const endDate = segmentStrokeEndpointDate(bis[s.end], merged, bars, false);
-      if (!startDate || !endDate || !s.dir || !SEG_CASES.has(s.case)) return [];
-      records.push({ startDate, endDate, dir: s.dir, case: s.case, level: s.level || 2 });
+      const start = segmentStrokeEndpointIdentity(bis[s.start], merged, bars, true);
+      const end = segmentStrokeEndpointIdentity(bis[s.end], merged, bars, false);
+      if (!start || !end || !s.dir || !SEG_CASES.has(s.case)) return [];
+      records.push({
+        startDate: start.date, endDate: end.date,
+        startPrice: start.price, endPrice: end.price,
+        startSide: start.side, endSide: end.side,
+        dir: s.dir, case: s.case, level: s.level || 2,
+      });
     }
     return records;
   }
@@ -2334,18 +2363,65 @@
             || (h.dir !== 'up' && h.dir !== 'down')) {
           return { segments: source, ready: false };
         }
-        if (segmentDateKey(h.startDate) >= firstVisibleDate) break;
+        const startDate = segmentDateKey(h.startDate);
+        const endDate = segmentDateKey(h.endDate);
+        if (startDate >= firstVisibleDate) break;
+        // 只有整段都已离开当前窗口，才允许跳过。
+        // 若旧段终点仍在窗口内，说明窗口从该冻结段中间截断；
+        // 不能把后续段前面的局部行情重新拼成一个看似完整的新前缀。
+        if (endDate >= firstVisibleDate) return { segments: source, ready: false };
         historyOffset++;
       }
     }
     const activeHistory = history.slice(historyOffset);
     if (!activeHistory.length) return { segments: source, ready: true };
+
+    // 冻结前先核对当前全量计算得出的已确认前缀。
+    // 同一起点端点身份只能对应同一条冻结事实；终点、方向、划分类型或级别变化都必须阻断，
+    // 不能让旧快照静默掩盖新旧结构冲突，也不能用新结果覆盖旧历史。
+    const freshRecords = segmentHistoryRecords(source, bis, merged, bars);
+    const startKey = h => {
+      if (!h || !h.startDate) return '';
+      if (h.startPrice != null && h.startSide) {
+        return segmentEndpointIdentityKey({
+          date: h.startDate, price: Number(h.startPrice), side: h.startSide
+        });
+      }
+      return 'date:' + segmentDateKey(h.startDate);
+    };
+    const factKey = h => [
+      segmentDateKey(h.endDate), h.endSide || '', h.endPrice == null ? '' : String(Number(h.endPrice)),
+      h.dir, h.case, h.level || 2
+    ].join('@');
+    const freshByStart = new Map();
+    for (const h of freshRecords) {
+      const key = startKey(h);
+      if (!key || freshByStart.has(key)) return { segments: source, ready: false };
+      freshByStart.set(key, h);
+    }
+    for (const h of activeHistory) {
+      const current = freshByStart.get(startKey(h));
+      if (current && factKey(current) !== factKey(h)) {
+        return { segments: source, ready: false };
+      }
+    }
     const starts = new Map(), ends = new Map();
+    const startsByIdentity = new Map(), endsByIdentity = new Map();
+    const putUnique = (map, key, index) => {
+      if (!key) return;
+      map.set(key, map.has(key) ? -1 : index);
+    };
     for (let i = 0; i < (bis || []).length; i++) {
-      const sd = segmentStrokeEndpointDate(bis[i], merged, bars, true);
-      const ed = segmentStrokeEndpointDate(bis[i], merged, bars, false);
-      if (sd) starts.set(sd, starts.has(sd) ? -1 : i);
-      if (ed) ends.set(ed, ends.has(ed) ? -1 : i);
+      const startPoint = segmentStrokeEndpointIdentity(bis[i], merged, bars, true);
+      const endPoint = segmentStrokeEndpointIdentity(bis[i], merged, bars, false);
+      if (startPoint) {
+        putUnique(starts, startPoint.date, i);
+        putUnique(startsByIdentity, segmentEndpointIdentityKey(startPoint), i);
+      }
+      if (endPoint) {
+        putUnique(ends, endPoint.date, i);
+        putUnique(endsByIdentity, segmentEndpointIdentityKey(endPoint), i);
+      }
     }
     const frozen = [];
     let firstStart = -1;
@@ -2353,7 +2429,21 @@
       const h = activeHistory[i];
       if (!h || !h.startDate || !h.endDate || !SEG_CASES.has(h.case)
           || (h.dir !== 'up' && h.dir !== 'down')) return { segments: source, ready: false };
-      const start = starts.get(String(h.startDate)), end = ends.get(String(h.endDate));
+      const hasStartIdentity = h.startPrice != null || h.startSide != null;
+      const hasEndIdentity = h.endPrice != null || h.endSide != null;
+      const startIdentity = hasStartIdentity
+        ? segmentEndpointIdentityKey({ date: h.startDate, price: Number(h.startPrice), side: h.startSide }) : '';
+      const endIdentity = hasEndIdentity
+        ? segmentEndpointIdentityKey({ date: h.endDate, price: Number(h.endPrice), side: h.endSide }) : '';
+      const expectedStartSide = h.dir === 'up' ? 'low' : 'high';
+      const expectedEndSide = h.dir === 'up' ? 'high' : 'low';
+      if ((hasStartIdentity && (!startIdentity || h.startSide !== expectedStartSide))
+          || (hasEndIdentity && (!endIdentity || h.endSide !== expectedEndSide))
+          || (hasStartIdentity !== hasEndIdentity)) return { segments: source, ready: false };
+      // 新快照用日期+端点价+高低侧精确映射；旧格式仅日期可用时保留兼容路径，
+      // 但日期重复会被标记为歧义并安全阻断，不猜测具体端点。
+      const start = hasStartIdentity ? startsByIdentity.get(startIdentity) : starts.get(segmentDateKey(h.startDate));
+      const end = hasEndIdentity ? endsByIdentity.get(endIdentity) : ends.get(segmentDateKey(h.endDate));
       if (!Number.isInteger(start) || start < 0 || start >= bis.length
           || !Number.isInteger(end) || end < 0 || end >= bis.length
           || end < start || ((end - start) & 1)
@@ -2363,6 +2453,24 @@
       }
       if (i === 0) firstStart = start;
       frozen.push({ start, end, dir: h.dir, case: h.case, prov: false, level: h.level || 2 });
+    }
+    // 起点身份可能因全量重算的边界移动而不再命中同一个 startKey。
+    // 因此还要按笔区间检查：新算出的任何线段只要与冻结区间相交，就必须完整重合；
+    // 部分覆盖或跨越冻结边界意味着新旧分段结构冲突，不能拼接。
+    for (const frozenSeg of frozen) {
+      for (const freshSeg of source) {
+        if (!freshSeg || !Number.isInteger(freshSeg.start) || !Number.isInteger(freshSeg.end)) {
+          return { segments: source, ready: false };
+        }
+        const overlaps = freshSeg.start <= frozenSeg.end && freshSeg.end >= frozenSeg.start;
+        if (overlaps && (freshSeg.start !== frozenSeg.start || freshSeg.end !== frozenSeg.end)) {
+          return { segments: source, ready: false };
+        }
+        if (overlaps && (freshSeg.dir !== frozenSeg.dir || freshSeg.case !== frozenSeg.case
+            || (freshSeg.level || 2) !== (frozenSeg.level || 2))) {
+          return { segments: source, ready: false };
+        }
+      }
     }
     // 用户向前加载更早K线后，旧快照的首段不再从笔0开始。
     // 此时仅接受「新算出的前缀能完整接到旧快照首段之前」的情况；前缀不完整、
@@ -2380,12 +2488,13 @@
       }
     }
     const offset = frozen[frozen.length - 1].end + 1;
-    const tail = bis.slice(offset);
-    const suffix = tail.length >= 3
-      ? buildSegments(tail, merged).map(s => Object.assign({}, s, {
-          start: s.start + offset, end: s.end + offset
-        }))
-      : [];
+    // source 已由完整 bis 序列执行过 buildSegments。不能把 tail 单独切出来重新判定：
+    // judgeSegments 的首段没有 prev，上下文相关的「紧接前段逆向缺口」一笔成段分支
+    // 会因此失效，导致冻结边界之后的首笔段可能被漏判或改判。
+    // 直接沿用全量判定中冻结边界之后的部分，再与不可变 frozen 拼接。
+    const suffix = source
+      .filter(s => s && Number.isInteger(s.start) && s.start >= offset)
+      .map(s => Object.assign({}, s));
     const combined = prefix.concat(frozen, suffix);
     const inv = assertSegInvariants(bis, combined);
     if (inv.hard.length) return { segments: source, ready: false };

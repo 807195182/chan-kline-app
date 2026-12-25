@@ -3110,6 +3110,20 @@ def _hist_in_range(d, sdt, edt):
     return sdt <= t <= edt
 
 
+def _pick_bar_le(d, edt):
+    t, day_only = _hist_bar_dt(d)
+    if t is None:
+        return False
+    return t.date() <= edt.date() if day_only else t <= edt
+
+
+def _pick_bar_ge(d, sdt):
+    t, day_only = _hist_bar_dt(d)
+    if t is None:
+        return False
+    return t.date() >= sdt.date() if day_only else t >= sdt
+
+
 def _hist_filter(bars, sdt, edt):
     out, seen = [], set()
     for b in bars or []:
@@ -5574,7 +5588,100 @@ _SCREEN_FN = {'ma': _screen_ma, 'macd': _screen_macd, 'break': _screen_break}
 _SCREEN_NAME = {'ma': '均线回踩', 'macd': '底背驰', 'break': '放量突破'}
 
 
-def screen_stocks(scope, strategy, codes, limit=30):
+def _screen_ma_range(bars, idxs):
+    c = [b['c'] for b in bars]
+    n = len(c)
+    if n < 65:
+        return None
+    ps = [0.0] * (n + 1)
+    for j, x in enumerate(c):
+        ps[j + 1] = ps[j] + x
+    best = None
+    for i in idxs:
+        if i < 64:
+            continue
+        ma20 = (ps[i + 1] - ps[i - 19]) / 20.0
+        ma60 = (ps[i + 1] - ps[i - 59]) / 60.0
+        ma20p = (ps[i - 4] - ps[i - 24]) / 20.0
+        if not (ma20 > ma60 and ma20 > ma20p and c[i] > ma60):
+            continue
+        dist = (c[i] - ma20) / ma20
+        if not (-0.012 <= dist <= 0.035):
+            continue
+        chg = (c[i] / c[i - 1] - 1) * 100 if c[i - 1] else 0.0
+        if chg < -3.0:
+            continue
+        best = {'score': round((0.035 - dist) * 100, 2),
+                'why': '20日线 %.2f，偏离 %+.1f%%' % (ma20, dist * 100), 'i': i}
+    return best
+
+
+def _screen_macd_range(bars, idxs):
+    c = [b['c'] for b in bars]
+    n = len(c)
+    if n < 80:
+        return None
+    dif, dea, hist = _macd_series(c)
+    nap = [0.0] * (len(hist) + 1)
+    for j, x in enumerate(hist):
+        nap[j + 1] = nap[j] + (-x if x < 0 else 0.0)
+    best = None
+    for i in idxs:
+        if i < 79:
+            continue
+        tail = c[i - 29:i + 1]
+        i2 = i - 29 + tail.index(min(tail))
+        seg = c[i - 74:i - 19]
+        if not seg:
+            continue
+        i1 = i - 74 + seg.index(min(seg))
+        if i2 - i1 < 8:
+            continue
+        if not (c[i2] < c[i1] * 0.995 and dif[i2] > dif[i1] + 1e-6):
+            continue
+        area1 = nap[min(i1 + 10, i + 1)] - nap[i1]
+        area2 = nap[min(i2 + 10, i + 1)] - nap[i2]
+        if area2 >= area1 and dif[i2] <= dif[i1]:
+            continue
+        chg = (c[i] / c[i - 1] - 1) * 100 if c[i - 1] else 0.0
+        if chg > 6:
+            continue
+        gain = (dif[i2] - dif[i1]) / max(1e-9, abs(dif[i1])) * 100
+        best = {'score': round(gain, 2),
+                'why': '低点 %.2f < %.2f，DIF %.3f > %.3f' % (c[i2], c[i1], dif[i2], dif[i1]), 'i': i}
+    return best
+
+
+def _screen_break_range(bars, idxs):
+    n = len(bars)
+    if n < 25:
+        return None
+    c = [b['c'] for b in bars]
+    h = [b['h'] for b in bars]
+    v = [b.get('v') or 0 for b in bars]
+    pv = [0.0] * (n + 1)
+    for j, x in enumerate(v):
+        pv[j + 1] = pv[j] + x
+    best = None
+    for i in idxs:
+        if i < 24:
+            continue
+        hi20 = max(h[i - 20:i])
+        vol20 = (pv[i] - pv[i - 20]) / 20.0
+        if hi20 <= 0 or vol20 <= 0 or c[i] <= hi20 or v[i] < vol20 * 1.5:
+            continue
+        chg = (c[i] / c[i - 1] - 1) * 100 if c[i - 1] else 0.0
+        if not (0 <= chg <= 9.6):
+            continue
+        best = {'score': round(v[i] / vol20, 2),
+                'why': '破 20 日高 %.2f，量比 %.2f' % (hi20, v[i] / vol20), 'i': i}
+    return best
+
+
+_SCREEN_RANGE_FN = {'ma': _screen_ma_range, 'macd': _screen_macd_range, 'break': _screen_break_range}
+
+
+def screen_stocks(scope, strategy, codes, limit=30, period='4', sdt=None, edt=None):
     """返回 {ok, items, n, took, scope, strategy}。候选池与计算都在本机完成。"""
     t0 = time.time()
     if strategy not in _SCREEN_FN:
@@ -5614,22 +5721,35 @@ def screen_stocks(scope, strategy, codes, limit=30):
         return {'ok': False, 'why': '候选池为空'}
 
     fn = _SCREEN_FN[strategy]
+    single_day = bool(sdt and edt and ((sdt == edt) or (
+        sdt.date() == edt.date() and sdt.strftime('%H:%M') == '00:00' and edt.strftime('%H:%M') == '23:59')))
 
     def _eval(u):
         try:
-            bars, name, _note = kline_tdx(u['code'], '4', u['market'])
+            bars, name, _note = kline_tdx(u['code'], period, u['market'])
         except Exception:
             return {'_status': 'failed'}
+        if edt is not None and bars:
+            bars = [b for b in bars if _pick_bar_le(b.get('d'), edt)]
         if not bars or len(bars) < 25:
             return {'_status': 'insufficient'}
+        idx = len(bars) - 1
         try:
-            hit = fn(bars)
+            if sdt is not None and not single_day:
+                idxs = [i for i, b in enumerate(bars) if _pick_bar_ge(b.get('d'), sdt)]
+                if not idxs:
+                    return {'_status': 'miss'}
+                hit = _SCREEN_RANGE_FN[strategy](bars, idxs)
+            else:
+                hit = fn(bars)
         except Exception:
             return {'_status': 'failed'}
         if not hit:
             return {'_status': 'miss'}
         c = [b['c'] for b in bars]
-        prev = c[-2] if len(c) > 1 else c[-1]
+        if hit.get('i') is not None:
+            idx = hit['i']
+        prev = c[idx - 1] if idx > 0 else c[idx]
         nm = name or u['name'] or ''
         if not nm:
             try:
@@ -5637,9 +5757,9 @@ def screen_stocks(scope, strategy, codes, limit=30):
             except Exception:
                 nm = ''
         return {'code': u['code'], 'name': nm or u['code'], 'market': u['market'], 'cat': u['cat'],
-                'price': round(c[-1], 3),
-                'chg': round((c[-1] / prev - 1) * 100, 2) if prev else 0.0,
-                'score': hit['score'], 'why': hit['why'], 'day': bars[-1]['d']}
+                'price': round(c[idx], 3),
+                'chg': round((c[idx] / prev - 1) * 100, 2) if prev else 0.0,
+                'score': hit['score'], 'why': hit['why'], 'day': bars[idx]['d']}
 
     # 每只票都是独立读本地日线文件，线程池并发把板块（三百多个）从 5 秒压到 1 秒左右
     items, failed, insufficient = [], 0, 0
@@ -5669,7 +5789,7 @@ def screen_stocks(scope, strategy, codes, limit=30):
                 items.append(r)
     items.sort(key=lambda x: -(x['score'] or 0))
     return {'ok': True, 'scope': scope, 'strategy': strategy, 'strategyName': _SCREEN_NAME[strategy],
-            'found': len(items), 'total': len(universe), 'failed': failed, 'insufficient': insufficient,
+            'period': period, 'found': len(items), 'total': len(universe), 'failed': failed, 'insufficient': insufficient,
             'items': items[:max(1, min(10000, int(limit or 30)))],
             'took': round(time.time() - t0, 2), 'source': '通达信离线日线'}
 
@@ -6089,13 +6209,30 @@ class Handler(BaseHTTPRequestHandler):
                     boards = []
                     return self._send({'ok': False, 'why': '板块名录取不到：%s' % e})
                 return self._send({'ok': True, 'items': boards, 'total': len(boards)})
+            period = (one('period', '4') or '4').strip()
+            if period not in HIST_PERIOD_NAME or period == 'fs':
+                return self._send({'ok': False, 'why': '不支持的选股周期：%s' % period})
+            start_raw = (one('start', '') or '').strip()
+            end_raw = (one('end', '') or '').strip()
+            sdt = edt = None
+            if start_raw or end_raw:
+                if not (start_raw and end_raw):
+                    return self._send({'ok': False, 'why': '开始日期和结束日期需同时填写'})
+                sdt, es = _hist_parse_time(start_raw, False)
+                if sdt is None:
+                    return self._send({'ok': False, 'why': '开始日期无效：' + es})
+                edt, ee = _hist_parse_time(end_raw, True)
+                if edt is None:
+                    return self._send({'ok': False, 'why': '结束日期无效：' + ee})
+                if sdt > edt:
+                    return self._send({'ok': False, 'why': '开始日期不能晚于结束日期'})
             raw = (one('codes', '') or '').strip()
             codes = [x for x in raw.split(',') if x.strip()][:10000]
-            key = (scope, strategy, hash(tuple(codes)))
+            key = (scope, strategy, period, hash(tuple(codes)), sdt, edt)
             hit = _SCREEN_CACHE.get(key)
             if hit and time.time() - hit[0] < _SCREEN_TTL:
                 return self._send(hit[1])
-            res = screen_stocks(scope, strategy, codes, one('limit', 30))
+            res = screen_stocks(scope, strategy, codes, one('limit', 30), period=period, sdt=sdt, edt=edt)
             if res.get('ok'):
                 _SCREEN_CACHE[key] = (time.time(), res)
             return self._send(res)
@@ -6161,6 +6298,15 @@ class Handler(BaseHTTPRequestHandler):
             if not bars:
                 return self._send({'error': source or '取不到数据'})
             full_bars = bars
+            pick_end_raw = (one('end', '') or '').strip()
+            if pick_end_raw:
+                pick_edt, pick_err = _hist_parse_time(pick_end_raw, True)
+                if pick_edt is None:
+                    return self._send({'error': '结束日期无效：' + pick_err})
+                full_bars = [b for b in full_bars if _pick_bar_le(b.get('d'), pick_edt)]
+                if not full_bars:
+                    return self._send({'error': '所选结束日期及之前没有K线数据'})
+            bars = full_bars
             total = len(full_bars)
             page_meta = {}
             if period in PERIOD_MIN:

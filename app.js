@@ -2723,7 +2723,7 @@ function sanitizeBars(arr) {
             if (applyReject === reject) applyReject = null;
             if (!e.data || !e.data.ok) { reject(new Error((e.data && e.data.error) || '走势计算出错')); return; }
             if (token !== applySeq) { resolve(false); return; }
-            try { applyComputed(data, opts, keep, _chk, e.data.r); resolve(true); } catch (err) { reject(err); }
+            try { resolve(applyComputed(data, opts, keep, _chk, e.data.r) !== false); } catch (err) { reject(err); }
           };
           w.onerror = e => {
             if (done) return; done = true;
@@ -2737,8 +2737,7 @@ function sanitizeBars(arr) {
           if (token !== applySeq) return false;
           // Worker 被浏览器策略拦截时才退回主线程，仍有结果；正常环境不会走到这里。
           try { console.warn('缠论Worker计算降级：', err && err.message || err); } catch (_) {}
-          applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts));
-          return true;
+          return applyComputed(data, opts, keep, _chk, computeSummary(_chk.bars, macdMult, computeOpts)) !== false;
         }).finally(() => { if (url) { try { URL.revokeObjectURL(url); } catch (_) {} } });
       } catch (e) {
         if (url) { try { URL.revokeObjectURL(url); } catch (_) {} }
@@ -2746,15 +2745,14 @@ function sanitizeBars(arr) {
       }
     }
     const r = computeSummary(_chk.bars, macdMult, computeOpts);
-    applyComputed(data, opts, keep, _chk, r);
-    return true;
+    return applyComputed(data, opts, keep, _chk, r) !== false;
   }
   // B3/S3 历史快照：按标的/市场/周期/复权/数据源/中枢档位/级别隔离。
   // 保存已完成构件确认的买卖点历史；信号发生日期与确认日期分开记录。
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
-  const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
+  const SEG_HISTORY_PREFIX = 'chan.segment.history.v3:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
   // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
   const CHAN_ALGO_FALLBACK = '1';
@@ -2785,40 +2783,44 @@ function sanitizeBars(arr) {
       source
     ].map(encodeURIComponent).join('|');
   }
+  function segmentHistoryStorageKey(data, opts, ver) {
+    return SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts) + '|algo=' + encodeURIComponent(ver);
+  }
   function readSegmentHistory(data, opts) {
     if (!data || !data.code) return [];
     try {
-      const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
+      const ver = chanAlgoVer();
+      const raw = localStorage.getItem(segmentHistoryStorageKey(data, opts, ver));
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && parsed.v === 1 && parsed.ver === chanAlgoVer()
+      return parsed && parsed.v === 2 && parsed.ver === ver
         && Array.isArray(parsed.records) ? parsed.records : [];
     } catch (e) { return []; }
   }
   function freezeSegmentHistory(r, data, opts) {
     if (!r || r.segmentHistoryReady === false || !Array.isArray(r.segmentHistory)
         || !data || !data.code) return;
-    const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
     try {
       const ver = chanAlgoVer();
+      const key = segmentHistoryStorageKey(data, opts, ver);
       const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : null;
-      const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
+      const saved = parsed && parsed.v === 2 && parsed.ver === ver && Array.isArray(parsed.records)
         ? parsed.records : [];
       const records = new Map();
       const add = (h, canReplace) => {
         if (!h || !h.startDate || !h.endDate || (h.dir !== 'up' && h.dir !== 'down')) return;
-        const id = String(h.startDate) + '@' + h.dir;
+        const id = String(h.startDate) + '@' + h.dir + '@'
+          + String(h.startSide || '') + '@' + String(h.startPrice == null ? '' : h.startPrice);
         if (!canReplace && records.has(id)) return;
         records.set(id, h);
       };
       for (const h of saved) add(h, true);
       // 已保存的历史记录只增不改；本轮只补入新确认的线段。
       for (const h of r.segmentHistory) add(h, false);
-      // 与买卖点快照保留策略一致：只按条数上限保留最近 3000 条，不按当前数据窗口裁剪，
-      // 避免切短周期/短范围或分页窗口误删更早的历史线段快照。
+      // 已确认线段属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧记录。
       const ordered = [...records.values()].sort((a, b) =>
-        String(a.startDate).localeCompare(String(b.startDate))).slice(-3000);
-      const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
+        String(a.startDate).localeCompare(String(b.startDate)));
+      const next = JSON.stringify({ v: 2, ver: ver, records: ordered });
       if (next !== raw) localStorage.setItem(key, next);
     } catch (e) { /* 存储不可用不影响正常分析 */ }
   }
@@ -2833,14 +2835,30 @@ function sanitizeBars(arr) {
     return [
       String((data && data.code) || ''),
       String((data && data.market) || ''),
-      String((data && data.cat) || ''),
+      String((data && data.cat) || (lastDataMeta && lastDataMeta.cat) || ''),
       String((data && data.period) || '4'),
       String(fqMode || 0),
       source,
       String(tier), String(level)
     ].map(encodeURIComponent).join('|');
   }
-  function freezeBSHistoryArray(arr, bars, scope, level) {
+  // 段级买卖点必须等到其确认K线进入已持久化的线段冻结前缀后，才允许写入买卖点快照。
+  // 用端点日期映射原始K线；日期缺失或重复时采取保守策略，不冻结新的段级信号。
+  function segmentHistoryFreezeBoundaryK(bars, history) {
+    if (!Array.isArray(history) || !history.length || !Array.isArray(bars)) return -1;
+    const last = history[history.length - 1];
+    const endDate = last && last.endDate ? barTimeKey(last.endDate) : '';
+    if (!endDate) return -1;
+    let found = -1, count = 0;
+    for (let i = 0; i < bars.length; i++) {
+      if (bsHistoryDate(bars, i) !== endDate) continue;
+      found = i;
+      count++;
+      if (count > 1) return -1;
+    }
+    return count === 1 ? found : -1;
+  }
+  function freezeBSHistoryArray(arr, bars, scope, level, segmentFreezeBoundaryK, segmentItems) {
     const source = Array.isArray(arr) ? arr : [];
     const algoVer = chanAlgoVer();
     let saved, dirty = false;
@@ -2861,11 +2879,29 @@ function sanitizeBars(arr) {
       const confirmDate = barTimeKey(p.confirmDate);
       if (!eventDate || !confirmDate) continue;
       if (eventDate !== p.eventDate || confirmDate !== p.confirmDate) dirty = true;
-      records.set(p.type + '@' + eventDate, { type: p.type, price: +p.price, eventDate, confirmDate });
+      const segmentRef = p.segmentRef && p.segmentRef.dir
+        && p.segmentRef.startDate && p.segmentRef.endDate
+        ? { dir: String(p.segmentRef.dir), startDate: barTimeKey(p.segmentRef.startDate),
+            endDate: barTimeKey(p.segmentRef.endDate) } : null;
+      records.set(p.type + '@' + eventDate, {
+        type: p.type, price: +p.price, eventDate, confirmDate,
+        ...(segmentRef ? { segmentRef } : {})
+      });
     }
+
+    // 历史信号只用时间键持久化；若当前窗口存在重复时间键，就无法唯一还原原始K线索引。
+    // 统计唯一性，重复键既不新冻结，也不在恢复时任意选取最后一根。
+    const dateCounts = new Map();
+    (bars || []).forEach(b => {
+      const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+      if (d == null) return;
+      const key = barTimeKey(d);
+      if (key) dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+    });
 
     const passthrough = [];
     const currentById = new Map();
+    const liveAtoms = new Map();
     for (const p of source) {
       if (!p) continue;
       const atoms = Array.isArray(p.parts) && p.parts.length ? p.parts : [p];
@@ -2875,22 +2911,51 @@ function sanitizeBars(arr) {
       }
       for (const atom of atoms) {
         const eventDate = bsHistoryDate(bars, atom.k != null ? atom.k : p.k);
+        const confirmK = atom.confirmK != null ? atom.confirmK : p.confirmK;
         const confirmDate = atom.confirmDate ? barTimeKey(atom.confirmDate)
-          : bsHistoryDate(bars, atom.confirmK);
-        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
+          : bsHistoryDate(bars, confirmK);
+        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)
+            || dateCounts.get(eventDate) !== 1 || dateCounts.get(confirmDate) !== 1) continue;
         const id = atom.type + '@' + eventDate;
         currentById.set(id, atom);
-        // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
-        if (!records.has(id)) {
-          records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
+        // 已保存的冻结事实优先；同一事件不能被本次实时重算覆盖。
+        if (records.has(id)) continue;
+        // 段级信号只有在确认K线进入线段冻结前缀后才写入快照。
+        // 尚未冻结的信号仍保留在 liveAtoms，继续参与当前图表和走势计算。
+        const canFreeze = level !== 2 || (Number.isInteger(segmentFreezeBoundaryK)
+          && Number.isInteger(confirmK) && confirmK <= segmentFreezeBoundaryK);
+        if (canFreeze) {
+          // 段级信号同时保存其所属线段的稳定身份，避免公共端点让历史 bi 映射到相邻段或变成歧义。
+          let segmentRef = null;
+          if (level === 2 && Number.isInteger(atom.bi) && Array.isArray(segmentItems)) {
+            const item = segmentItems[atom.bi];
+            const startDate = item && Number.isInteger(item.sRaw) ? bsHistoryDate(bars, item.sRaw) : '';
+            const endDate = item && Number.isInteger(item.eRaw) ? bsHistoryDate(bars, item.eRaw) : '';
+            if (item && (item.dir === 'up' || item.dir === 'down')
+                && startDate && endDate && dateCounts.get(startDate) === 1 && dateCounts.get(endDate) === 1) {
+              segmentRef = { dir: item.dir, startDate, endDate };
+            }
+          }
+          records.set(id, {
+            type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate),
+            ...(segmentRef ? { segmentRef } : {})
+          });
           dirty = true;
+        } else {
+          const live = Object.assign({}, atom, {
+            k: Number.isInteger(atom.k) ? atom.k : p.k,
+            confirmK: Number.isInteger(confirmK) ? confirmK : null,
+            confirmDate: String(confirmDate)
+          });
+          liveAtoms.set(id, live);
         }
       }
     }
 
     const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
-    const kept = all.slice(-3000);
-    if (kept.length !== all.length || records.size !== saved.length) dirty = true;
+    // 已确认买卖点属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧信号。
+    const kept = all;
+    if (records.size !== saved.length) dirty = true;
     if (dirty) {
       try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
       catch (e) { return source; }
@@ -2899,9 +2964,59 @@ function sanitizeBars(arr) {
     const dateIndex = new Map();
     (bars || []).forEach((b, i) => {
       const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-      if (d != null) dateIndex.set(barTimeKey(d), i);
+      if (d == null) return;
+      const key = barTimeKey(d);
+      if (key && dateCounts.get(key) === 1) dateIndex.set(key, i);
     });
     const restored = [];
+    const segmentIndexOfRef = ref => {
+      if (!ref || !Array.isArray(segmentItems)) return null;
+      let found = -1;
+      for (let i = 0; i < segmentItems.length; i++) {
+        const item = segmentItems[i];
+        if (!item || item.dir !== ref.dir
+            || !Number.isInteger(item.sRaw) || !Number.isInteger(item.eRaw)) continue;
+        const startDate = bsHistoryDate(bars, item.sRaw);
+        const endDate = bsHistoryDate(bars, item.eRaw);
+        if (startDate !== ref.startDate || endDate !== ref.endDate) continue;
+        if (found >= 0) return null;
+        found = i;
+      }
+      return found >= 0 ? found : null;
+    };
+    // 历史信号可能已不再出现在本次实时 source 中；此时不能把 bi 留空，
+    // 否则 buildTrends 的 rev3 判断会漏掉这条已冻结的历史三类点。
+    // 用当前恢复后线段的原始K线覆盖区间反查段索引；只有唯一命中才映射，歧义时不猜。
+    const segmentIndexOfBar = (k, signal) => {
+      if (!Number.isInteger(k) || !Array.isArray(segmentItems)) return null;
+      // 买点标注的是段内低点，卖点标注的是段内高点。公共端点可能同时属于
+      // 相邻两段的原始K线区间；优先用 buildBS 的实际极值落点和价格消歧。
+      const isBuy = signal && typeof signal.type === 'string' && signal.type[0] === 'B';
+      const isSell = signal && typeof signal.type === 'string' && signal.type[0] === 'S';
+      if (isBuy || isSell) {
+        const matches = [];
+        for (let i = 0; i < segmentItems.length; i++) {
+          const item = segmentItems[i];
+          if (!item) continue;
+          const raw = isBuy ? item.loXRaw : item.hiXRaw;
+          const price = isBuy ? item.loX : item.hiX;
+          if (raw === k && Number.isFinite(+signal.price) && Number(price) === +signal.price) matches.push(i);
+        }
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return null;
+      }
+      // 无法由极值身份唯一定位时，才回退到区间映射；仍有歧义就不猜。
+      let found = -1;
+      for (let i = 0; i < segmentItems.length; i++) {
+        const item = segmentItems[i];
+        if (!item || !Number.isInteger(item.sRaw) || !Number.isInteger(item.eRaw)) continue;
+        const lo = Math.min(item.sRaw, item.eRaw), hi = Math.max(item.sRaw, item.eRaw);
+        if (k < lo || k > hi) continue;
+        if (found >= 0) return null;
+        found = i;
+      }
+      return found >= 0 ? found : null;
+    };
     for (const p of kept) {
       const k = dateIndex.get(p.eventDate);
       const confirmK = dateIndex.get(p.confirmDate);
@@ -2911,37 +3026,79 @@ function sanitizeBars(arr) {
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
-        bi: live && Number.isInteger(live.bi) ? live.bi : null,
+        // 冻结记录已有所属线段身份时，必须以该身份为准；不能让本次重算的 live.bi
+        // 把历史信号重新归到另一条线段。旧记录没有 segmentRef 时才走兼容映射。
+        bi: p.segmentRef ? segmentIndexOfRef(p.segmentRef)
+          : (live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k, p)),
         confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
     }
 
-    // 恢复原子信号后，仅在事件K线与确认日期都相同的情况下重建 B23/S23。
-    const grouped = new Map();
-    for (const p of restored) {
+    // 合并冻结原子信号与尚未冻结的实时原子信号；冻结事实优先，不重复加入同一身份。
+    const atomsById = new Map();
+    for (const p of restored) atomsById.set(p.type + '@' + bsHistoryDate(bars, p.k), p);
+    for (const [id, p] of liveAtoms) if (!atomsById.has(id)) atomsById.set(id, p);
+
+    // 按 buildBS 的原始顺序重建去重与 B23/S23 配对：
+    // 先一类点，再二类点，最后三类点；同向同K的一类点优先于二/三类点。
+    // 配对键同时保留 confirmDate / confirmK 的回退规则，避免恢复后改变原始组合口径。
+    const stageOf = p => ['B1', 'BP', 'S1', 'SP'].includes(p.type) ? 0
+      : (['B2', 'S2'].includes(p.type) ? 1 : 2);
+    const orderedAtoms = [...atomsById.values()].sort((a, b) =>
+      stageOf(a) - stageOf(b)
+      || ((Number.isInteger(a.bi) ? a.bi : a.k) - (Number.isInteger(b.bi) ? b.bi : b.k)));
+    const unique = new Map();
+    for (const p of orderedAtoms) {
       const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
-      const key = pairType ? p.k + '@' + p.type[0] + '@' + p.confirmDate : p.k + '@' + p.type;
-      if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(p);
+      const key = p.k + '@' + p.type[0] + (pairType ? '@' + p.type : '');
+      if (!unique.has(key)) unique.set(key, p);
     }
-    const result = [];
-    for (const group of grouped.values()) {
-      const b2 = group.find(p => p.type === 'B2'), b3 = group.find(p => p.type === 'B3');
-      const s2 = group.find(p => p.type === 'S2'), s3 = group.find(p => p.type === 'S3');
-      if (b2 && b3) result.push(Object.assign({}, b3, { type: 'B23', parts: [b2, b3], sig: 'L' + level + ':B23@' + b3.k }));
-      else if (s2 && s3) result.push(Object.assign({}, s3, { type: 'S23', parts: [s2, s3], sig: 'L' + level + ':S23@' + s3.k }));
-      else result.push(...group);
+    const merged = new Map();
+    for (const p of unique.values()) {
+      const isPair = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      if (!isPair) {
+        const key = p.k + '@' + p.type[0];
+        if (!merged.has(key)) merged.set(key, p);
+        continue;
+      }
+      if (merged.has(p.k + '@' + p.type[0])) continue;
+      const confirmK = p.confirmK;
+      const confirmKey = p.confirmDate ? 'D' + String(p.confirmDate)
+        : (Number.isInteger(confirmK) ? 'K' + confirmK : '');
+      const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const key = baseKey + '@' + p.type;
+      const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
+        : p.type === 'S2' ? 'S3' : 'S2';
+      const mateKey = baseKey + '@' + mateType;
+      const mate = merged.get(mateKey);
+      if (mate && confirmKey) {
+        const buy = p.type[0] === 'B';
+        const two = p.type.endsWith('2') ? p : mate;
+        const three = p.type.endsWith('3') ? p : mate;
+        merged.delete(mateKey);
+        merged.set(baseKey + '@' + (buy ? 'B23' : 'S23'), Object.assign({}, three, {
+          type: buy ? 'B23' : 'S23',
+          parts: [two, three],
+          sig: 'L' + level + ':' + (buy ? 'B23' : 'S23') + '@' + three.k
+        }));
+      } else if (!merged.has(key)) {
+        merged.set(key, p);
+      }
     }
+    const result = [...merged.values()];
     return passthrough.concat(result).sort((a, b) => (+a.k || 0) - (+b.k || 0));
   }
   function freezeBSHistory(r, data, opts) {
     if (!r || !r.tiers || !data || !data.code) return;
+    // 只使用已经成功写入线段历史快照的边界，避免本地存储失败时先冻结段级买卖点。
+    const persistedSegmentHistory = readSegmentHistory(data, opts);
+    const segmentFreezeBoundaryK = segmentHistoryFreezeBoundaryK(r.bars, persistedSegmentHistory);
     for (const tier of ['plain', 'up9', 'expand']) {
       const t = r.tiers[tier];
       if (!t) continue;
       t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
-      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2);
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2, segmentFreezeBoundaryK, r.segIt);
       // 买卖点历史快照可能恢复出本次全量重算已不再生成的旧信号。
       // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
       // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
@@ -2959,6 +3116,11 @@ function sanitizeBars(arr) {
   function applyComputed(data, opts, keep, _chk, r) {
     const isTrain = !!(opts && opts.train);
     const trainRestore = !!(opts && opts.trainRestore);
+    // 历史线段无法可靠映射/衔接时，不能把全量重算结果覆盖到图表，避免已冻结历史被未来数据改写。
+    if (!isTrain && r && r.segmentHistoryReady === false) {
+      try { toast('线段历史无法可靠衔接，本次更新未应用；已保留上一次成功的图表结果。'); } catch (e) {}
+      return false;
+    }
     if (!isTrain) {
       try { freezeSegmentHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
       try { freezeBSHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
@@ -23572,7 +23734,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     '中枢震荡监视器', '三类点完备性', '表里关系', '中阴阶段', '中小资金高效'];
   const PICK_ADVS = { same: '同级别分解', b1: '一买', b2: '二买', b3: '三买', s1: '一卖', s2: '二卖', s3: '三卖', nest: '区间套选股' };
   const PICK_LV_TXT = { bi: '笔级别', seg: '段级别' };
-  const PICK = { scope: 'index', strat: 'macd', adv: [], advLevel: 'bi', period: '4', running: false, seq: 0, items: [], at: '', total: 0, abort: null, _cache: new Map() };
+  const PICK = { scope: 'index', strat: 'macd', adv: [], advLevel: 'bi', period: '4', running: false, seq: 0, items: [], at: '', total: 0, abort: null, range: null, _cache: new Map() };
   // ===== 公共策略库（v174）=====
   // 日志里的 11 套方案与选股器共用这一套「纯判定」：只吃 computeSummary 的结构 + 现价，
   // 不读全局状态、不写日志、不产生任何推送。返回 [bool, 一句理由]。
@@ -23644,6 +23806,53 @@ const ms = merged[sa.i], me = merged[eb.i];
   const PICK_STRAT = { ma: '均线回踩', macd: '底背驰', break: '放量突破' };
   const PICK_PERIOD = { '7': '1分', '0': '5分', '1': '15分', '2': '30分', '3': '60分', '12': '120分',
     '4': '日', '5': '周', '6': '月', '10': '季', '11': '年' };
+  const PICK_MIN_PERIOD = { '7': 1, '0': 1, '1': 1, '2': 1, '3': 1, '12': 1 };
+  function pickPeriodMin(p) { return !!PICK_MIN_PERIOD[String(p != null ? p : PICK.period)]; }
+  function pickParseDate(raw, isEnd) {
+    const s0 = String(raw == null ? '' : raw).trim().replace(/\//g, '-').replace('T', ' ');
+    const minP = pickPeriodMin();
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(s0);
+    if (!m) return { ok: false, error: minP ? '格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:mm' : '格式应为 YYYY-MM-DD' };
+    if (m[4] != null && !minP) return { ok: false, error: '当前周期请使用 YYYY-MM-DD（不带时分）' };
+    const Y = +m[1], Mo = +m[2], D = +m[3];
+    const hh = m[4] != null ? +m[4] : (isEnd ? 23 : 0);
+    const mi = m[5] != null ? +m[5] : (isEnd ? 59 : 0);
+    if (Y < 1970 || Y > 2200) return { ok: false, error: '年份超出范围（1970–2200）' };
+    if (Mo < 1 || Mo > 12 || D < 1 || D > 31 || hh > 23 || mi > 59) {
+      return { ok: false, error: '日期时间数值无效（月 01–12、日 01–31、时 00–23、分 00–59）' };
+    }
+    const dt = new Date(Y, Mo - 1, D, hh, mi, 0, 0);
+    if (dt.getFullYear() !== Y || dt.getMonth() !== Mo - 1 || dt.getDate() !== D
+        || dt.getHours() !== hh || dt.getMinutes() !== mi) {
+      return { ok: false, error: '日期不存在（例如 2 月 30 日）' };
+    }
+    const date = Y + '-' + pad2n(Mo) + '-' + pad2n(D);
+    const time = pad2n(hh) + ':' + pad2n(mi);
+    return { ok: true, ms: dt.getTime(), date, time, key: minP ? date + ' ' + time : date, dayOnly: m[4] == null, hasTime: m[4] != null };
+  }
+  function pickDateRange() {
+    const sEl = $('pickStart'), eEl = $('pickEnd');
+    const sRaw = sEl ? String(sEl.value || '').trim() : '';
+    const eRaw = eEl ? String(eEl.value || '').trim() : '';
+    if (!sRaw && !eRaw) return { ok: true, active: false };
+    if (!sRaw || !eRaw) return { ok: false, error: '开始日期和结束日期需同时填写；两项都留空则按最新数据选股', which: sRaw ? 'end' : 'start' };
+    const a = pickParseDate(sRaw, false), b = pickParseDate(eRaw, true);
+    if (!a.ok) return { ok: false, error: '开始日期无效：' + a.error, which: 'start' };
+    if (!b.ok) return { ok: false, error: '结束日期无效：' + b.error, which: 'end' };
+    if (a.ms > b.ms) return { ok: false, error: '开始日期不能晚于结束日期', which: 'both' };
+    const minP = pickPeriodMin();
+    const single = minP
+      ? (a.key === b.key || (a.date === b.date && a.time === '00:00' && b.time === '23:59'))
+      : (a.key === b.key);
+    const label = single ? (a.dayOnly && b.dayOnly ? a.date : a.key)
+      : (minP ? a.key + ' ~ ' + b.key : a.date + ' ~ ' + b.date);
+    return { ok: true, active: true, startKey: a.key, endKey: b.key, startMs: a.ms, endMs: b.ms, single, label };
+  }
+  function pickDateTag() {
+    if (PICK.range) return PICK.range.label;
+    const r = pickDateRange();
+    return r.ok && r.active ? r.label : '';
+  }
 
   // ---------- 买卖信号通知：只同步设置；推送由 server.py 后台定时扫描完成（页面关了也推） ----------
   // 规则：自选股右侧「通知设置」= 该股总开关（关 = 完全不推）；下面 8 个按钮 = 全局类型开关
@@ -23809,18 +24018,42 @@ const ms = merged[sa.i], me = merged[eb.i];
     return PICK.adv.length ? (PICK.adv.map(k => PICK_ADVS[k]).filter(Boolean).join(' + ') + ' · ' + (PICK_LV_TXT[PICK.advLevel] || '笔级别')) : '';
   }
   function pickLabel() {
+    const dTag = pickDateTag();
     return PICK_SCOPE[PICK.scope] + ' · ' + (PICK_PERIOD[PICK.period] || '日')
-      + ' · ' + (PICK.adv.length ? ('缠论策略 ' + pickAdvName()) : ((PICK.strat && PICK_STRAT[PICK.strat]) || '未选策略'));
+      + (dTag ? ' · ' + dTag : '')
+      + ' · ' + (PICK.adv.length ? ('缠论 ' + pickAdvName()) : ((PICK.strat && PICK_STRAT[PICK.strat]) || '未选策略'));
   }
-  function pickNow(extra) {
-    const now = $('pickNow');
-    const tail = extra || (PICK.running ? '选股中…'
-      : (PICK.at ? ('命中 ' + PICK.items.length + ' / ' + PICK.total + ' · ' + PICK.at + ' 更新') : '尚未运行'));
-    if (now) now.innerHTML = '当前：<b>' + escapeHtml(pickLabel()) + '</b> · ' + escapeHtml(tail);
+  function pickNow(state, opt) {
+    const o = opt || {}, now = $('pickNow');
+    const st = state || (PICK.running ? '选股中' : (PICK.at ? '完成' : '尚未运行'));
+    const total = o.total != null ? o.total : (PICK.total || 0);
+    const scopeTxt = (PICK_SCOPE[PICK.scope] || PICK.scope) + (total > 0 ? ' 全量 ' + total + ' 只' : '');
+    const stratTxt = PICK.adv.length ? ('缠论 ' + pickAdvName()) : ((PICK.strat && PICK_STRAT[PICK.strat]) || '未选策略');
+    const headParts = [scopeTxt, PICK_PERIOD[PICK.period] || '日'];
+    const dTag = pickDateTag();
+    if (dTag) headParts.push(dTag);
+    headParts.push(stratTxt);
+    const head = headParts.join(' · ');
+    const tail = [st];
+    if (o.stats) {
+      const s = o.stats, done = s.done != null ? s.done : 0;
+      const el = o.elapsed != null ? o.elapsed : (o.started ? (Date.now() - o.started) / 1000 : 0);
+      tail.push('已扫 ' + done + '/' + total, '命中 ' + (o.hits != null ? o.hits : 0),
+        '超时 ' + (s.timeout || 0), '跳过 ' + (s.skipped || 0), '用时 ' + Number(el).toFixed(1) + 's');
+    }
+    if (o.msg) tail.push(o.msg);
+    if (now) {
+      now.classList.toggle('err', !!o.err);
+      now.innerHTML = '当前：<b>' + escapeHtml(head) + '</b> · ' + escapeHtml(tail.join(' · '));
+      now.title = head + ' · ' + tail.join(' · ');
+    }
     const sub = $('pickBoxSub');
-    if (sub) sub.textContent = pickLabel() + (PICK.at ? ' · ' + PICK.items.length + ' 只' : ' · 待运行');
-    const nl = $('pickNow');
-    if (nl) nl.title = pickLabel();
+    if (sub) {
+      const subTxt = st === '尚未运行' ? '待运行'
+        : (st.indexOf('完成') === 0 ? PICK.items.length + ' 只'
+          : (st === '已取消' && PICK.items.length ? '已取消 · ' + PICK.items.length + ' 只' : st));
+      sub.textContent = pickLabel() + ' · ' + subTxt;
+    }
   }
   function pickHitKey(x) { return String(x.code) + '|' + x.market + '|' + (x.cat || ''); }
   function pickRowHtml(x, i) {
@@ -23904,16 +24137,16 @@ const ms = merged[sa.i], me = merged[eb.i];
     return (d.items || []).map(x => Object.assign({}, x, { cat: x.cat || 'sector', market: Number(x.market) }));
   }
   async function pickCodes() { return (pickUniverse() || []).map(x => x.code + '|' + x.name + '|' + x.market + '|' + x.cat); }
-  // 缠论策略多选：同一批 K 线只算一次，逐个策略纯判定后按标的合并命中标签。
+    // 缠论多选：同一批 K 线只算一次，逐个策略纯判定后按标的合并命中标签。
   const PICK_ITEM_TIMEOUT = 8000, PICK_ADV_WORKERS = 12;
-  async function pickRunAdv(btn, hint, runSeq, ctl) {
-    const advKeys = PICK.adv.slice(), advLv = PICK.advLevel;
+  async function pickRunAdv(btn, runSeq, ctl) {
+    const advKeys = PICK.adv.slice(), advLv = PICK.advLevel, range = PICK.range;
     const advTier = (typeof zsTierKey === 'function') ? zsTierKey() : 'plain';
     const advTxt = advKeys.map(k => PICK_ADVS[k]).filter(Boolean).join(' + ') + ' · ' + (PICK_LV_TXT[advLv] || '笔级别');
-    const started = Date.now();
+    const started = PICK.started;
     try {
-      if (!advKeys.length) throw new Error('请先选择至少一个缠论策略');
-      if (typeof StrategyLib.advCheck !== 'function') throw new Error('缠论策略算法未加载');
+      if (!advKeys.length) throw new Error('请先选择至少一个缠论选项');
+      if (typeof StrategyLib.advCheck !== 'function') throw new Error('缠论算法未加载');
       if (PICK.scope === 'board') {
         const ur = await fetch('/api/screen?scope=board&list=1', { cache: 'no-store', signal: ctl.signal });
         const ud = await ur.json(); if (!ud || !ud.ok) throw new Error((ud && ud.why) || '板块名录取不到');
@@ -23921,13 +24154,19 @@ const ms = merged[sa.i], me = merged[eb.i];
       } else PICK._advPool = pickUniverse() || [];
       const pool = PICK._advPool;
       if (!pool.length) throw new Error('候选为空：请刷新行情列表后重试');
-      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advTier + '|' + advKeys.slice().sort().join(',')
+      const dateTag = range ? ('|' + range.startKey + '~' + range.endKey + (range.single ? '|d' : '|r')) : '';
+      const cacheKey = 'adv|' + PICK.scope + '|' + PICK.period + '|' + advLv + '|' + advTier + '|' + advKeys.slice().sort().join(',') + dateTag
         + '|' + pool.map(x => x.cat + ':' + x.market + ':' + x.code).join(',');
       const cached = PICK._cache.get(cacheKey);
       if (cached && Date.now() - cached.at < 60000) {
         PICK.items = cached.items; PICK.total = cached.total; PICK.at = cached.atText;
-        if (hint) hint.textContent = '完成（缓存） · 全量 ' + PICK.total + ' 只 · 缠论策略 ' + advTxt + ' · 命中 ' + PICK.items.length;
-        pickRenderRes(); pickNow(); return;
+        pickRenderRes();
+        pickNow('完成（缓存）', {
+          total: PICK.total,
+          stats: cached.stats || { done: PICK.total, timeout: 0, skipped: 0 },
+          hits: PICK.items.length, elapsed: cached.elapsed || 0,
+        });
+        return;
       }
       const hitMap = new Map();
       PICK.items = []; PICK._rows = new Map(); PICK.total = pool.length;
@@ -23937,8 +24176,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       const box = $('pickRes');
       if (box) box.innerHTML = '<div class="pick-empty">扫描中 · 命中会立即显示在这里，可点「取消选股」停止。</div>';
       const showProgress = () => {
-        if (hint) { hint.classList.remove('err'); hint.textContent = '扫描中 · 缠论策略 ' + advTxt + ' · 已扫 ' + stats.done + '/' + pool.length + ' · 命中 ' + stats.hits + ' · 超时 ' + stats.timeout + ' · 跳过 ' + stats.skipped; }
-        pickNow('扫描中 · ' + stats.done + '/' + pool.length + ' · 命中 ' + stats.hits + ' · 超时跳过 ' + (stats.timeout + stats.skipped));
+        pickNow('选股中', { stats, started, hits: stats.hits });
       };
       showProgress();
       let cursor = 0;
@@ -23947,23 +24185,30 @@ const ms = merged[sa.i], me = merged[eb.i];
         ctl.signal.addEventListener('abort', onAbort, { once: true });
         let timer = 0, hit = null;
         const task = (async () => {
-          const r = await fetch('/api/kline?code=' + encodeURIComponent(u.code) + '&period=' + encodeURIComponent(PICK.period) + '&market=' + u.market + '&dsrc=auto&cat=' + encodeURIComponent(u.cat), { cache: 'no-store', signal: local.signal });
+          const r = await fetch('/api/kline?code=' + encodeURIComponent(u.code) + '&period=' + encodeURIComponent(PICK.period) + '&market=' + u.market + '&dsrc=auto&cat=' + encodeURIComponent(u.cat)
+            + (range ? '&end=' + encodeURIComponent(range.endKey) : ''), { cache: 'no-store', signal: local.signal });
           if (!r.ok) throw new Error('HTTP ' + r.status);
           const d = await r.json();
-          if (!d || !Array.isArray(d.bars) || d.bars.length <= 30) throw new Error('无足够数据');
+          if (!d || !Array.isArray(d.bars) || d.bars.length <= 30) throw new Error((d && d.error) || '无足够数据');
           const bars = d.bars; if (!u.name && d.name) u.name = d.name;
-          const evs = [], labels = [];
+          const evs = [], labels = [], aopts = { level: advLv, tier: advTier, macdMult };
+          if (range && !range.single) { aopts.rangeStart = range.startKey; aopts.rangeEnd = range.endKey; }
           advKeys.forEach(k => {
-            const ev = StrategyLib.advCheck(k, bars, { level: advLv, tier: advTier, macdMult });
+            const ev = StrategyLib.advCheck(k, bars, aopts);
             if (ev && ev.hit) { evs.push(ev); labels.push(PICK_ADVS[k] || k); }
           });
           if (!labels.length) return null;
           const n = bars.length, a = bars[n - 1], b = bars[n - 2];
+          let hitK = null;
+          if (range) evs.forEach(ev => { if (ev && ev.k != null && bars[ev.k] && (hitK == null || ev.k > hitK)) hitK = ev.k; });
+          const hb = hitK != null ? bars[hitK] : a;
+          const pb = hitK != null ? (hitK > 0 ? bars[hitK - 1] : hb) : b;
+          const dayTxt = range ? (pickPeriodMin() ? String(hb.d || '').slice(0, 16) : String(hb.d || '').slice(0, 10)) : String(a.d || '').slice(0, 10);
           return {
-            code: u.code, name: u.name || u.code, market: u.market, cat: u.cat, price: +a.c || 0,
-            chg: (b && b.c > 0) ? (a.c - b.c) / b.c * 100 : 0,
+            code: u.code, name: u.name || u.code, market: u.market, cat: u.cat, price: +hb.c || 0,
+            chg: (pb && pb.c > 0) ? (hb.c - pb.c) / pb.c * 100 : 0,
             score: evs.reduce((n, ev) => n + (Number.isFinite(+ev.score) ? +ev.score : 0), evs.length),
-            tags: labels.join(' + '), hits: labels.length, why: evs.map(ev => ev.why || '').filter(Boolean).join('；'), day: String(a.d || '').slice(0, 10),
+            tags: labels.join(' + '), hits: labels.length, why: evs.map(ev => ev.why || '').filter(Boolean).join('；'), day: dayTxt,
           };
         })();
         try {
@@ -23988,42 +24233,61 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (ctl.signal.aborted || runSeq !== PICK.seq) return;
       PICK.items = Array.from(hitMap.values()).sort((a, b) => b.hits - a.hits || b.score - a.score);
       PICK.at = new Date().toTimeString().slice(0, 5);
-      PICK._cache.set(cacheKey, { at: Date.now(), items: PICK.items, total: PICK.total, atText: PICK.at });
+      const elapsed = (Date.now() - started) / 1000;
+      PICK._cache.set(cacheKey, { at: Date.now(), items: PICK.items, total: PICK.total, atText: PICK.at,
+        stats: Object.assign({}, stats), elapsed });
       if (!PICK.items.length && box) box.innerHTML = '<div class="pick-empty">完成 · 全量 ' + pool.length + ' 只，无命中「' + escapeHtml(advTxt) + '」。超时/跳过 ' + (stats.timeout + stats.skipped) + ' 只，可换策略或周期重试。</div>';
-      const tail = '完成 · 已扫 ' + stats.done + '/' + pool.length + ' · 命中 ' + PICK.items.length + ' · 超时 ' + stats.timeout + ' · 跳过 ' + stats.skipped + ' · 用时 ' + ((Date.now() - started) / 1000).toFixed(1) + 's';
-      if (hint) hint.textContent = '全量 ' + pool.length + ' 只 · 缠论策略 ' + advTxt + ' · ' + tail;
-      pickNow(tail);
-      try { toast('选股完成：' + (PICK_PERIOD[PICK.period] || '') + ' · 缠论策略 ' + advTxt + ' 命中 ' + PICK.items.length + ' 只', () => {}, 2600); } catch (e) {}
+      pickNow('完成', { stats, started, hits: PICK.items.length, elapsed });
+      try { toast('选股完成：' + (PICK_PERIOD[PICK.period] || '') + ' · 缠论 ' + advTxt + ' 命中 ' + PICK.items.length + ' 只', () => {}, 2600); } catch (e) {}
     } catch (e) {
       if (runSeq === PICK.seq && (!e || e.name !== 'AbortError')) {
+        const eo = {
+          msg: (e && e.message) || '选股失败', err: true, total: PICK.total, started,
+          stats: (PICK.total && PICK.progress) ? PICK.progress : null,
+        };
+        if (eo.stats) eo.elapsed = (Date.now() - started) / 1000;
         PICK.items = []; PICK.total = 0; PICK.at = ''; pickRenderRes();
-        if (hint) { hint.classList.add('err'); hint.textContent = (e && e.message) || '选股失败'; }
-        pickNow('未取到结果');
-      } else if (runSeq === PICK.seq && hint) hint.textContent = '已取消 · ' + PICK.items.length + ' 条已出结果保留';
+        pickNow('失败', eo);
+      }
     } finally {
       if (PICK.abort === ctl) { PICK.running = false; PICK.abort = null; if (btn) { btn.disabled = false; btn.textContent = '开始选股'; } }
     }
   }
   async function pickRun() {
-    const btn = $('pickRun'), hint = $('pickHint');
+    const btn = $('pickRun');
     if (PICK.running) {
       PICK.seq++; PICK.running = false;
       if (PICK.abort) { try { PICK.abort.abort(); } catch (e) {} PICK.abort = null; }
-      if (hint) { const pg = PICK.progress; hint.classList.remove('err'); hint.textContent = '已取消 · 已扫 ' + (pg ? pg.done : 0) + '/' + PICK.total + ' · 命中 ' + PICK.items.length + ' · 超时 ' + (pg ? pg.timeout : 0) + ' · 跳过 ' + (pg ? pg.skipped : 0) + ' · 保留已出结果'; }
       if (btn) { btn.disabled = false; btn.textContent = '开始选股'; }
+      const pg = PICK.progress;
+      const eo = { total: PICK.total, hits: PICK.items.length, started: PICK.started, msg: '保留已出结果' };
+      if (pg && PICK.total) { eo.stats = pg; eo.elapsed = (Date.now() - PICK.started) / 1000; }
+      pickNow('已取消', eo);
+      const box = $('pickRes');
+      if (box && !PICK.items.length) box.innerHTML = '<div class="pick-empty">已取消 · 暂无命中，可重新开始选股。</div>';
       return;
     }
+    const dr = pickDateRange();
+    for (const id of ['pickStart', 'pickEnd']) { const el = $(id); if (el) el.classList.remove('err'); }
+    if (!dr.ok) {
+      PICK.range = null;
+      if (dr.which === 'start' || dr.which === 'both') { const el = $('pickStart'); if (el) el.classList.add('err'); }
+      if (dr.which === 'end' || dr.which === 'both') { const el = $('pickEnd'); if (el) el.classList.add('err'); }
+      pickNow('失败', { msg: dr.error, err: true });
+      return;
+    }
+    PICK.range = dr.active ? dr : null;
     const ctl = new AbortController();
     if (!PICK.adv.length && !PICK.strat) {
-      if (hint) { hint.classList.add('err'); hint.textContent = '请先选择预置策略或至少一个缠论策略'; }
-      pickNow('未选策略'); return;
+      pickNow('失败', { msg: '请先选择预置策略或至少一个缠论选项', err: true });
+      return;
     }
-    PICK.abort = ctl; PICK.running = true; PICK.seq++; const runSeq = PICK.seq;
+    PICK.abort = ctl; PICK.running = true; PICK.started = Date.now(); PICK.total = 0; PICK.progress = null;
+    PICK.seq++; const runSeq = PICK.seq;
     if (btn) { btn.disabled = false; btn.textContent = '取消选股'; }
-    if (hint) hint.classList.remove('err');
-    pickNow('选股中…');
-    if (PICK.adv.length) return pickRunAdv(btn, hint, runSeq, ctl);
-    const started = Date.now();
+    pickNow('选股中');
+    if (PICK.adv.length) return pickRunAdv(btn, runSeq, ctl);
+    const started = PICK.started, range = PICK.range;
     const scanJson = async url => {
       const local = new AbortController(), onAbort = () => local.abort();
       ctl.signal.addEventListener('abort', onAbort, { once: true });
@@ -24040,14 +24304,16 @@ const ms = merged[sa.i], me = merged[eb.i];
       PICK.items = []; PICK._rows = new Map(); PICK.at = new Date().toTimeString().slice(0, 5);
       const pg = PICK.progress, box = $('pickRes');
       if (box) box.innerHTML = '<div class="pick-empty">扫描中 · 命中会立即显示在这里，可点「取消选股」停止。</div>';
+      const rangeQs = range ? '&start=' + encodeURIComponent(range.startKey) + '&end=' + encodeURIComponent(range.endKey) : '';
       const base = '/api/screen?scope=' + encodeURIComponent(PICK.scope)
-        + '&strategy=' + encodeURIComponent(PICK.strat) + '&period=' + encodeURIComponent(PICK.period) + '&limit=10000';
+        + '&strategy=' + encodeURIComponent(PICK.strat) + '&period=' + encodeURIComponent(PICK.period) + rangeQs + '&limit=10000';
       const all = new Map(), missing = new Set();
-      let total = 0, source = '', periodName = '';
-      const put = d => { (d.items || []).forEach((x, j) => { if (!x.cat) x.cat = PICK.scope === 'board' ? 'sector' : PICK.scope; const k = pickHitKey(x); if (!all.has(k)) all.set(k, x); }); total += +d.total || 0; source = d.source || source; periodName = d.periodName || periodName; };
+      let total = 0, periodName = '';
+      const put = d => { (d.items || []).forEach((x, j) => { if (!x.cat) x.cat = PICK.scope === 'board' ? 'sector' : PICK.scope; const k = pickHitKey(x); if (!all.has(k)) all.set(k, x); }); total += +d.total || 0; periodName = d.periodName || periodName; };
       const appendBatch = () => {
         all.forEach(x => { if (!PICK._rows.has(pickHitKey(x))) pickAppendHit(x, true); });
-        pg.hits = all.size; pickNow('扫描中 · 已扫 ' + pg.done + '/' + PICK.total + ' · 命中 ' + pg.hits + ' · 超时跳过 ' + (pg.timeout + pg.skipped));
+        pg.hits = all.size;
+        pickNow('选股中', { stats: pg, started, hits: all.size });
       };
       if (PICK.scope === 'board') {
         const d = await scanJson(base); if (!d.ok) throw new Error(d.why || '选股失败'); put(d);
@@ -24059,7 +24325,7 @@ const ms = merged[sa.i], me = merged[eb.i];
         for (let bi = 0; bi < batches; bi++) {
           if (ctl.signal.aborted || runSeq !== PICK.seq) return;
           const part = uni.slice(bi * size, (bi + 1) * size);
-          if (hint) hint.textContent = '全量 ' + PICK.scope + ' 离线扫描 · 批次 ' + (bi + 1) + '/' + batches + ' · 已扫 ' + (bi * size) + '/' + uni.length + ' · 命中 ' + all.size + ' · 超时 ' + pg.timeout + ' · 跳过 ' + pg.skipped;
+          pickNow('选股中', { stats: pg, started, hits: all.size });
           const codes = part.map(x => x.code + '|' + x.name + '|' + x.market + '|' + x.cat).join(',');
           let d;
           try { d = await scanJson(base + '&codes=' + encodeURIComponent(codes)); }
@@ -24067,15 +24333,13 @@ const ms = merged[sa.i], me = merged[eb.i];
             if (ctl.signal.aborted || runSeq !== PICK.seq) return;
             PICK.progress = PICK.progress || { done: 0, hits: 0, timeout: 0, skipped: 0 };
             pg.timeout += part.length; pg.done += part.length; total += part.length;
-            if (hint) hint.textContent = '批次 ' + (bi + 1) + '/' + batches + ' 超时已跳过，继续后续 · 已扫 ' + Math.min((bi + 1) * size, uni.length) + '/' + uni.length + ' · 命中 ' + all.size + ' · 超时跳过 ' + (pg.timeout + pg.skipped);
-            pickNow('扫描中 · 已扫 ' + pg.done + '/' + uni.length + ' · 命中 ' + all.size + ' · 超时跳过 ' + (pg.timeout + pg.skipped));
+            pickNow('选股中', { stats: pg, started, hits: all.size });
             continue;
           }
           if (!d || !d.ok) {
             PICK.progress = PICK.progress || { done: 0, hits: 0, timeout: 0, skipped: 0 };
             pg.skipped += part.length; pg.done += part.length; total += part.length;
-            if (hint) hint.textContent = '批次 ' + (bi + 1) + '/' + batches + ' 失败已跳过，继续后续 · 已扫 ' + Math.min((bi + 1) * size, uni.length) + '/' + uni.length + ' · 命中 ' + all.size + ' · 超时跳过 ' + (pg.timeout + pg.skipped);
-            pickNow('扫描中 · 已扫 ' + pg.done + '/' + uni.length + ' · 命中 ' + all.size + ' · 超时跳过 ' + (pg.timeout + pg.skipped));
+            pickNow('选股中', { stats: pg, started, hits: all.size });
             continue;
           }
           put(d); pg.done += part.length; appendBatch();
@@ -24084,20 +24348,23 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (runSeq !== PICK.seq) return;
       PICK.items = Array.from(all.values()).sort((a, b) => (+b.score || 0) - (+a.score || 0));
       PICK.total = total; PICK.at = new Date().toTimeString().slice(0, 5);
-      if (hint) hint.textContent = (source || '通达信离线日线') + ' · 全量 ' + total + ' 只中命中 ' + PICK.items.length + ' 只 · 超时 ' + pg.timeout + ' · 跳过 ' + pg.skipped + ' · 用时 ' + ((Date.now() - started) / 1000).toFixed(1) + 's';
       if (PICK.items.length) PICK.items.forEach((x, i) => { const n = PICK._rows.get(pickHitKey(x)); if (n) n.dataset.i = i; });
       else pickRenderRes();
-      pickNow('命中 ' + PICK.items.length + ' / ' + total + ' · 超时 ' + pg.timeout + ' · 跳过 ' + pg.skipped + ' · ' + PICK.at + ' 更新');
+      pickNow('完成', { stats: pg, started, hits: PICK.items.length, elapsed: (Date.now() - started) / 1000 });
       try { toast('选股完成：' + (periodName || PICK_PERIOD[PICK.period] || '') + ' · ' + PICK_STRAT[PICK.strat] + ' 命中 ' + PICK.items.length + ' 只', () => {}, 2600); } catch (e) {}
     } catch (e) {
       if (runSeq === PICK.seq && (!e || e.name !== 'AbortError')) {
+        const eo = {
+          msg: (e && e.message) || '选股失败', err: true, total: PICK.total, started,
+          stats: (PICK.total && PICK.progress) ? PICK.progress : null,
+        };
+        if (eo.stats) eo.elapsed = (Date.now() - started) / 1000;
         PICK.items = []; PICK.total = 0; PICK.at = ''; pickRenderRes();
-        if (hint) { hint.classList.add('err'); hint.textContent = (e && e.message) || '选股失败'; }
-        pickNow('未取到结果');
+        pickNow('失败', eo);
         try { toast('选股失败：' + ((e && e.message) || e), () => {}, 5000); } catch (err) {}
       }
     } finally {
-      if (PICK.abort === ctl) { PICK.running = false; PICK.abort = null; PICK.seq++; if (btn) btn.textContent = '开始选股'; pickNow(); }
+      if (PICK.abort === ctl) { PICK.running = false; PICK.abort = null; PICK.seq++; if (btn) btn.textContent = '开始选股'; }
     }
   }
   (function initPick() {
@@ -24131,7 +24398,32 @@ const ms = merged[sa.i], me = merged[eb.i];
       });
       if (strat) strat.classList.toggle('dim', PICK.adv.length > 0);
     };
-    const pickReset = () => { PICK.seq++; if (PICK.abort) { try { PICK.abort.abort(); } catch (e) {} PICK.running = false; PICK.abort = null; } const rb = $('pickRun'); if (rb && PICK.running === false) rb.textContent = '开始选股'; PICK.at = ''; PICK.items = []; PICK._rows = null; PICK.progress = null; pickRenderRes(); pickNow(); };
+    const pickStart = $('pickStart'), pickEnd = $('pickEnd'), pickClear = $('pickDateClear');
+    const syncDatePh = () => {
+      const minP = pickPeriodMin();
+      const ph = minP ? 'YYYY-MM-DD HH:mm' : 'YYYY-MM-DD';
+      [pickStart, pickEnd].forEach(el => {
+        if (!el) return;
+        el.setAttribute('placeholder', ph);
+        el.title = minP ? '留空按最新数据选股；格式 YYYY-MM-DD 或 YYYY-MM-DD HH:mm' : '留空按最新数据选股；格式 YYYY-MM-DD';
+      });
+    };
+    syncDatePh();
+    const pickReset = () => {
+      PICK.seq++; if (PICK.abort) { try { PICK.abort.abort(); } catch (e) {} PICK.running = false; PICK.abort = null; }
+      const rb = $('pickRun'); if (rb && PICK.running === false) rb.textContent = '开始选股';
+      PICK.at = ''; PICK.started = 0; PICK.total = 0; PICK.items = []; PICK._rows = null; PICK.progress = null; PICK.range = null;
+      [pickStart, pickEnd].forEach(el => { if (el) el.classList.remove('err'); });
+      pickRenderRes(); pickNow();
+    };
+    [pickStart, pickEnd].forEach(el => {
+      if (!el) return;
+      el.addEventListener('input', () => { el.classList.remove('err'); pickReset(); });
+    });
+    if (pickClear) pickClear.addEventListener('click', () => {
+      [pickStart, pickEnd].forEach(el => { if (el) { el.value = ''; el.classList.remove('err'); } });
+      pickReset();
+    });
     scope.addEventListener('click', e => {
       const b = e.target.closest('[data-scope]'); if (!b) return;
       PICK.scope = b.dataset.scope;
@@ -24150,9 +24442,10 @@ const ms = merged[sa.i], me = merged[eb.i];
       const b = e.target.closest('[data-period]'); if (!b) return;
       PICK.period = b.dataset.period;
       setOn(period, 'data-period', PICK.period);
+      syncDatePh();
       pickReset();
     });
-    // 缠论策略 8 钮：可叠加多选，再点取消；与预置策略互斥
+    // 缠论 8 钮：可叠加多选，再点取消；与预置策略互斥
     if (advBtns) {
       syncAdvBtns();
       advBtns.addEventListener('click', e => {
@@ -24192,9 +24485,9 @@ const ms = merged[sa.i], me = merged[eb.i];
     });
     // 单文件离线版没有 /api/screen：直接说明，不让用户点出一个假错误
     if (location.protocol === 'file:') {
-      const run = $('pickRun'), hint = $('pickHint');
+      const run = $('pickRun');
       if (run) { run.disabled = true; run.title = '离线单文件版没有选股接口'; }
-      if (hint) { hint.classList.add('err'); hint.textContent = '选股需要本机服务（server.py），单文件离线版不可用'; }
+      PICK.offlineErr = '选股需要本机服务（server.py），单文件离线版不可用';
     }
     pickSyncNote();
     // 通知按钮：只切「类型开关」并同步给后台；该股是否推送以自选股右侧「通知设置」为准
@@ -24264,6 +24557,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     try { if (!IS_EMBED) notifyHydrateServer(); } catch (e) { toast('通知设置读取失败：' + ((e && e.message) || '初始化异常'), 4000); }
     try { if (!IS_EMBED) favHydrateServer(); } catch (e) { /* 读不到就用本地自选 */ }
     pickRenderRes(); pickNow();
+    if (PICK.offlineErr) pickNow('失败', { msg: PICK.offlineErr, err: true });
   })();
 
   $('posBoxHead').addEventListener('click', () => {
