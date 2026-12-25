@@ -1560,8 +1560,18 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       endDate: app.barTimeKey(bars[9].d),
     });
 
-    // 实时 source 不再生成该信号时，仍应通过线段稳定身份恢复原 bi，而不是因公共端点歧义丢失。
-    const restored = app.freezeBSHistoryArray([], bars, scope, 2, 9, segments);
+    // 向前加载两根K线后，原始索引整体平移；实时 source 不再生成该信号时，
+    // 仍应通过线段起止日期身份恢复原 bi，而不是依赖旧数组下标或公共端点猜测。
+    const prefix = [
+      { d: '2025-12-31 23:58' },
+      { d: '2025-12-31 23:59' },
+    ];
+    const shiftedBars = prefix.concat(bars);
+    const shiftedSegments = segments.map(item => Object.assign({}, item, {
+      sRaw: item.sRaw + 2, eRaw: item.eRaw + 2,
+      hiXRaw: item.hiXRaw + 2, loXRaw: item.loXRaw + 2,
+    }));
+    const restored = app.freezeBSHistoryArray([], shiftedBars, scope, 2, 11, shiftedSegments);
     expect(restored.find(p => p.type === 'S3').bi).toBe(1);
   });
 
