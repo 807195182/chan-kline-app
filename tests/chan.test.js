@@ -1358,6 +1358,21 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(second.segmentHistory).toEqual([]);
   });
 
+  test('冻结线段端点按日期、价格和高低侧精确映射', () => {
+    const first = CC.computeSummary(BARS, 1);
+    expect(first.segmentHistory.length).toBeGreaterThan(0);
+    first.segmentHistory.forEach(h => {
+      expect(Number.isFinite(h.startPrice)).toBe(true);
+      expect(Number.isFinite(h.endPrice)).toBe(true);
+      expect(h.startSide === 'low' || h.startSide === 'high').toBe(true);
+      expect(h.endSide === 'low' || h.endSide === 'high').toBe(true);
+    });
+    const changedPrice = first.segmentHistory.map((h, i) => i === 0
+      ? Object.assign({}, h, { startPrice: h.startPrice + 0.01 }) : Object.assign({}, h));
+    const restored = CC.computeSummary(BARS, 1, { segmentHistory: changedPrice });
+    expect(restored.segmentHistoryReady).toBe(false);
+  });
+
   test('freezeBSHistory 用 segParts 重建走势，t.trends 保持 dir/kind/p0/p1/p0K/p1K', () => {
     const r = CC.computeSummary(BARS, 1);
     const before = {};
