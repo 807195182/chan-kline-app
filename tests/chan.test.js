@@ -1343,6 +1343,10 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const r2 = CC.computeSummary(BARS, 1, { segmentHistory: r.segmentHistory });
     expect(r2.segmentHistoryReady).toBe(true);
     expect(r2.segments.length).toBe(r.segments.length);
+    // 同一行情仅启用历史恢复，不应改变已完成线段及末端进行中段的边界。
+    expect(r2.segments.map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]))
+      .toEqual(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]));
+    expect(r2.pendingSeg).toEqual(r.pendingSeg);
     expect(r2.segParts.length).toBe(r2.segments.length);
     const p = r2.segParts[0];
     expect(Number.isFinite(p.sp) && Number.isFinite(p.ep) && Number.isFinite(p.hi) && Number.isFinite(p.lo)).toBe(true);
