@@ -2932,8 +2932,9 @@ function sanitizeBars(arr) {
     }
 
     const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
-    const kept = all.slice(-3000);
-    if (kept.length !== all.length || records.size !== saved.length) dirty = true;
+    // 已确认买卖点属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧信号。
+    const kept = all;
+    if (records.size !== saved.length) dirty = true;
     if (dirty) {
       try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
       catch (e) { return source; }
