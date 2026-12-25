@@ -2458,6 +2458,10 @@
         if (overlaps && (freshSeg.start !== frozenSeg.start || freshSeg.end !== frozenSeg.end)) {
           return { segments: source, ready: false };
         }
+        if (overlaps && (freshSeg.dir !== frozenSeg.dir || freshSeg.case !== frozenSeg.case
+            || (freshSeg.level || 2) !== (frozenSeg.level || 2))) {
+          return { segments: source, ready: false };
+        }
       }
     }
     // 用户向前加载更早K线后，旧快照的首段不再从笔0开始。
