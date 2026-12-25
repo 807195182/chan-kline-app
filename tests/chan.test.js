@@ -1346,6 +1346,12 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     // 同一行情仅启用历史恢复，不应改变已完成线段及末端进行中段的边界。
     expect(r2.segments.map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]))
       .toEqual(r.segments.map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]));
+    // 冻结边界之后的首段也必须与完整笔序列的判定一致，不能因后缀局部重算丢失前段上下文。
+    const frozenEnd = r.segments[r.segmentHistory.length - 1].end;
+    expect(r2.segments.filter(s => s.start > frozenEnd)
+      .map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]))
+      .toEqual(r.segments.filter(s => s.start > frozenEnd)
+        .map(s => [s.start, s.end, s.dir, s.case, s.level || 2, !!s.prov]));
     expect(r2.pendingSeg).toEqual(r.pendingSeg);
     expect(r2.segParts.length).toBe(r2.segments.length);
     const p = r2.segParts[0];
