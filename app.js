@@ -2755,7 +2755,7 @@ function sanitizeBars(arr) {
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v3:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
   // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
-  const CHAN_ALGO_FALLBACK = '1';
+  const CHAN_ALGO_FALLBACK = '2';
   function chanAlgoVer() {
     try {
       const cc = (typeof ChanCore !== 'undefined' && ChanCore)
