@@ -234,6 +234,8 @@ describe('走势（线段中枢层级）', () => {
   test('历史反向三类点 bi 无法恢复时，仅凭事件K线明确晚于走势边界仍可确认结束', () => {
     const p = parts(9);
     const items = p.map((item, i) => Object.assign({}, item, { eRaw: (i + 1) * 10 }));
+    // 回抽段明确未进入中枢，确保本测试只验证 rev3 的时间边界判定。
+    items[7] = Object.assign({}, items[7], { lo: 12, hi: 13 });
     const z2 = Z(4, 6, 10, 10.4, 9.8, 10.6);
     z2.endBy = 'B3';
     z2.stopIdx = 7;
