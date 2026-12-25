@@ -1471,6 +1471,59 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(Number.isInteger(t.p0K) && Number.isInteger(t.p1K)).toBe(true);
   });
 
+  test('三套中枢档位买卖点历史独立保存并共享同一冻结线段身份', () => {
+    const r = CC.computeSummary(BARS, 1);
+    expect(r.segmentHistory.length).toBeGreaterThan(0);
+    expect(r.segIt.length).toBe(r.segParts.length);
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    app.freezeSegmentHistory(r, DATA, {});
+    const persisted = app.readSegmentHistory(DATA, {});
+    const lastEnd = app.barTimeKey(persisted[persisted.length - 1].endDate);
+    const boundaryK = BARS.findIndex(b => app.barTimeKey(b.d) === lastEnd);
+    expect(boundaryK).toBeGreaterThan(0);
+
+    // 三档的中枢和买卖点计算不同，但线段数组是同一套恢复结果。
+    const tiers = { plain: 11.1, up9: 22.2, expand: 33.3 };
+    const item = r.segIt[0];
+    const eventK = item && item.sRaw;
+    expect(Number.isInteger(eventK) && eventK <= boundaryK).toBe(true);
+    for (const [tier, price] of Object.entries(tiers)) {
+      expect(r.tiers[tier].segZs.every(z =>
+        Number.isInteger(z.idxStart) && Number.isInteger(z.idxEnd)
+          && z.idxStart >= 0 && z.idxEnd < r.segIt.length)).toBe(true);
+      r.tiers[tier].segBS = [{
+        type: 'B3', price, k: eventK, bi: 0,
+        confirmK: boundaryK, confirmDate: BARS[boundaryK].d,
+      }];
+    }
+    app.freezeBSHistory(r, DATA, {});
+
+    const scopes = Object.keys(tiers).map(tier => app.bsHistoryScope(DATA, {}, tier, 2));
+    expect(new Set(scopes).size).toBe(3);
+    for (const [tier, price] of Object.entries(tiers)) {
+      const key = 'chan.bs.history.v1:' + app.bsHistoryScope(DATA, {}, tier, 2);
+      const payload = JSON.parse(store.getItem(key));
+      expect(payload.records.length).toBe(1);
+      expect(payload.records[0].price).toBe(price);
+      expect(payload.records[0].segmentRef).toEqual({
+        dir: item.dir,
+        startDate: app.barTimeKey(BARS[item.sRaw].d),
+        endDate: app.barTimeKey(BARS[item.eRaw].d),
+      });
+      // 同一套线段身份在不同档位中映射到同一个段索引，但历史信号本身不能串档。
+      r.tiers[tier].segBS = [];
+    }
+
+    app.freezeBSHistory(r, DATA, {});
+    for (const [tier, price] of Object.entries(tiers)) {
+      const restored = r.tiers[tier].segBS.find(p => p.type === 'B3');
+      expect(restored).toBeTruthy();
+      expect(restored.price).toBe(price);
+      expect(restored.bi).toBe(0);
+    }
+  });
+
   test('bsHistoryScope 对带/不带「· 历史K线」来源生成同一 scope', () => {
     const app = loadHistoryApp(makeStore(), { ver: VER });
     const a = app.bsHistoryScope(DATA, {}, 'plain', 2);
