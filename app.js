@@ -2962,6 +2962,11 @@ function sanitizeBars(arr) {
   function applyComputed(data, opts, keep, _chk, r) {
     const isTrain = !!(opts && opts.train);
     const trainRestore = !!(opts && opts.trainRestore);
+    // 历史线段无法可靠映射/衔接时，不能把全量重算结果覆盖到图表，避免已冻结历史被未来数据改写。
+    if (!isTrain && r && r.segmentHistoryReady === false) {
+      try { toast('线段历史无法可靠衔接，本次更新未应用；已保留上一次成功的图表结果。'); } catch (e) {}
+      return false;
+    }
     if (!isTrain) {
       try { freezeSegmentHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
       try { freezeBSHistory(r, data, opts); } catch (e) { /* 存储不可用不影响正常分析 */ }
