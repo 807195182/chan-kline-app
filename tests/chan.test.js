@@ -1201,6 +1201,32 @@ describe('⑨b 顶底分型共用窗口：不成笔并等待独立分型', () =>
   });
 });
 
+describe('⑨c 当前笔状态：正式端点、待确认分型与末端补笔分离', () => {
+  test('顶端点确认后当前方向为下跌，待确认底分型不会继续显示成顶分型', () => {
+    const m = Array.from({ length: 22 }, (_, i) => ({
+      s: i, e: i, hiI: i, loI: i, h: 13, l: 12, n: 1,
+    }));
+    Object.assign(m[0], { h: 10, l: 9 }); Object.assign(m[1], { h: 11, l: 10 });
+    Object.assign(m[4], { h: 15, l: 14 }); Object.assign(m[8], { h: 11, l: 10 });
+    Object.assign(m[12], { h: 16, l: 15 }); Object.assign(m[16], { h: 11, l: 9 });
+    Object.assign(m[20], { h: 12, l: 9.5 }); Object.assign(m[21], { h: 11.5, l: 10 });
+    const fractals = CC.findFractals(m);
+    const bars = m.map((x, i) => ({ d: '2026-01-' + String(i + 1).padStart(2, '0'), h: x.h, l: x.l }));
+    const built = CC.buildBi(fractals, m);
+    const bis = CC.buildBiList(built.strokes, m);
+    const withTail = CC.withPendingTail(bis, m, bars);
+    const state = CC.biStateNow({ merged: m, strokes: built.strokes, bars, fractals, pendingBi: built.pending });
+    expect(built.strokes[built.strokes.length - 1]).toEqual({ i: 12, kind: 'top' });
+    expect(built.pending).toEqual([{ i: 16, kind: 'bottom' }]);
+    expect(bis[bis.length - 1].dir).toBe('up');
+    expect(withTail[withTail.length - 1].dir).toBe('down');
+    expect(state.dir).toBe('down');
+    expect(state.kind).toBe('bottom');
+    expect(state.stage).toBe('formed');
+    expect(state.peakIsEnd).toBe(false);
+  });
+});
+
 describe('⑨ 逆向缺口：共用合并K线不成笔，独立笔内的缺口仍可单独成段', () => {
   test('分型窗口共用合并K线时，即使笔方向跳空也不成笔；互不重叠才可成笔', () => {
     expect(CC.biGapOk({ i: 0, kind: 'top' }, { i: 1, kind: 'bottom' })).toBe(false);
