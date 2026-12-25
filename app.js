@@ -2882,6 +2882,16 @@ function sanitizeBars(arr) {
       records.set(p.type + '@' + eventDate, { type: p.type, price: +p.price, eventDate, confirmDate });
     }
 
+    // 历史信号只用时间键持久化；若当前窗口存在重复时间键，就无法唯一还原原始K线索引。
+    // 统计唯一性，重复键既不新冻结，也不在恢复时任意选取最后一根。
+    const dateCounts = new Map();
+    (bars || []).forEach(b => {
+      const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
+      if (d == null) return;
+      const key = barTimeKey(d);
+      if (key) dateCounts.set(key, (dateCounts.get(key) || 0) + 1);
+    });
+
     const passthrough = [];
     const currentById = new Map();
     const liveAtoms = new Map();
@@ -2897,7 +2907,8 @@ function sanitizeBars(arr) {
         const confirmK = atom.confirmK != null ? atom.confirmK : p.confirmK;
         const confirmDate = atom.confirmDate ? barTimeKey(atom.confirmDate)
           : bsHistoryDate(bars, confirmK);
-        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
+        if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)
+            || dateCounts.get(eventDate) !== 1 || dateCounts.get(confirmDate) !== 1) continue;
         const id = atom.type + '@' + eventDate;
         currentById.set(id, atom);
         // 已保存的冻结事实优先；同一事件不能被本次实时重算覆盖。
@@ -2931,7 +2942,9 @@ function sanitizeBars(arr) {
     const dateIndex = new Map();
     (bars || []).forEach((b, i) => {
       const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-      if (d != null) dateIndex.set(barTimeKey(d), i);
+      if (d == null) return;
+      const key = barTimeKey(d);
+      if (key && dateCounts.get(key) === 1) dateIndex.set(key, i);
     });
     const restored = [];
     // 历史信号可能已不再出现在本次实时 source 中；此时不能把 bi 留空，
