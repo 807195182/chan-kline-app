@@ -2274,18 +2274,34 @@
     return key;
   }
 
-  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的日期身份。
-  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
-    if (!bi) return '';
+  // 通过线段端点实际落在哪根原始K线，建立跨全量重算稳定的端点身份。
+  // 日期之外同时保存端点价与高/低侧，避免同一时间戳出现多个端点时仅凭日期误配。
+  function segmentStrokeEndpointIdentity(bi, merged, bars, isStart) {
+    if (!bi) return null;
     const mi = isStart ? bi.s : bi.e;
     const mm = merged && merged[mi];
-    if (!mm) return '';
-    const rawK = isStart
-      ? (bi.dir === 'up' ? mm.loI : mm.hiI)
-      : (bi.dir === 'up' ? mm.hiI : mm.loI);
+    if (!mm) return null;
+    const side = isStart
+      ? (bi.dir === 'up' ? 'low' : 'high')
+      : (bi.dir === 'up' ? 'high' : 'low');
+    const rawK = side === 'low' ? mm.loI : mm.hiI;
     const b = bars && bars[rawK];
     const d = b && (b.d != null ? b.d : (b.date != null ? b.date : b.datetime));
-    return d == null ? '' : segmentDateKey(d);
+    const price = b && Number(side === 'low' ? b.l : b.h);
+    if (d == null || !Number.isFinite(price)) return null;
+    return { date: segmentDateKey(d), price, side };
+  }
+
+  function segmentEndpointIdentityKey(endpoint) {
+    if (!endpoint || !endpoint.date || !Number.isFinite(Number(endpoint.price))
+        || (endpoint.side !== 'low' && endpoint.side !== 'high')) return '';
+    return endpoint.date + '|' + endpoint.side + '|' + String(Number(endpoint.price));
+  }
+
+  // 兼容旧调用点；持久化和恢复逻辑使用完整端点身份。
+  function segmentStrokeEndpointDate(bi, merged, bars, isStart) {
+    const endpoint = segmentStrokeEndpointIdentity(bi, merged, bars, isStart);
+    return endpoint ? endpoint.date : '';
   }
 
   // 只有当前段和下一段都不是末端兜底段，当前段才算有独立的反向结构作确认。
@@ -2306,10 +2322,15 @@
     if (!stable.length || stable[0].start !== 0) return [];
     const records = [];
     for (const s of stable) {
-      const startDate = segmentStrokeEndpointDate(bis[s.start], merged, bars, true);
-      const endDate = segmentStrokeEndpointDate(bis[s.end], merged, bars, false);
-      if (!startDate || !endDate || !s.dir || !SEG_CASES.has(s.case)) return [];
-      records.push({ startDate, endDate, dir: s.dir, case: s.case, level: s.level || 2 });
+      const start = segmentStrokeEndpointIdentity(bis[s.start], merged, bars, true);
+      const end = segmentStrokeEndpointIdentity(bis[s.end], merged, bars, false);
+      if (!start || !end || !s.dir || !SEG_CASES.has(s.case)) return [];
+      records.push({
+        startDate: start.date, endDate: end.date,
+        startPrice: start.price, endPrice: end.price,
+        startSide: start.side, endSide: end.side,
+        dir: s.dir, case: s.case, level: s.level || 2,
+      });
     }
     return records;
   }
