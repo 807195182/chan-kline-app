@@ -2754,7 +2754,7 @@ function sanitizeBars(arr) {
   // 以K线日期而非笔/线段数组下标作为持久身份，避免加载更早K线后下标整体漂移。
   const BS_HISTORY_PREFIX = 'chan.bs.history.v1:';
   // 线段历史快照：与买卖点历史分开保存，按标的/市场/周期/复权/数据源隔离。
-  const SEG_HISTORY_PREFIX = 'chan.segment.history.v1:';
+  const SEG_HISTORY_PREFIX = 'chan.segment.history.v2:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
   // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
   const CHAN_ALGO_FALLBACK = '1';
@@ -2785,21 +2785,25 @@ function sanitizeBars(arr) {
       source
     ].map(encodeURIComponent).join('|');
   }
+  function segmentHistoryStorageKey(data, opts, ver) {
+    return SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts) + '|algo=' + encodeURIComponent(ver);
+  }
   function readSegmentHistory(data, opts) {
     if (!data || !data.code) return [];
     try {
-      const raw = localStorage.getItem(SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts));
+      const ver = chanAlgoVer();
+      const raw = localStorage.getItem(segmentHistoryStorageKey(data, opts, ver));
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && parsed.v === 1 && parsed.ver === chanAlgoVer()
+      return parsed && parsed.v === 1 && parsed.ver === ver
         && Array.isArray(parsed.records) ? parsed.records : [];
     } catch (e) { return []; }
   }
   function freezeSegmentHistory(r, data, opts) {
     if (!r || r.segmentHistoryReady === false || !Array.isArray(r.segmentHistory)
         || !data || !data.code) return;
-    const key = SEG_HISTORY_PREFIX + segmentHistoryScope(data, opts);
     try {
       const ver = chanAlgoVer();
+      const key = segmentHistoryStorageKey(data, opts, ver);
       const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : null;
       const saved = parsed && parsed.v === 1 && parsed.ver === ver && Array.isArray(parsed.records)
