@@ -384,12 +384,10 @@ describe('④ 有缺口破坏（第二种情况）：端点不得被后处理改
     }
   });
 
-  test('后续出现新段不能自动确认此前的 fb 暂定段', () => {
+  test('第二种情况未确认时不伪造 fb 暂定段', () => {
     const segs = CC.buildSegments(GAP2_BIS);
     const fb = segs.filter(s => s.case === 'fb');
-    expect(fb.length).toBeGreaterThan(0);
-    // fb 表示终点尚未满足理论确认条件；仅仅因为后面还有段，不能清除 prov。
-    fb.forEach(s => expect(s.prov).toBe(true));
+    expect(fb.length).toBe(0);
   });
 
   test('补缝逻辑 fillSegGaps 只补缝，不改写既有段的端点与 case', () => {
@@ -644,6 +642,30 @@ describe('⑥ 真实走势黄金样本：重构前后行为保持一致', () => 
       const actual = p ? { start: p.start, ext: p.ext, dir: p.dir } : null;
       expect(actual).toEqual(g.pendingSeg);
     });
+  });
+
+  test('601808：缺口候选失败后继续扫描，保留相邻段端点与 pending', () => {
+    const g = require(path.join(__dirname, 'fixtures', '601808-15f-golden.json'));
+    const bis = g.bis.map((b, i) => ({ ...b, s: i * 4, e: (i + 1) * 4 }));
+    const expected = [
+      [14, 16, 'gap2'], [17, 25, 'gap2'], [26, 46, 'gap2'],
+      [59, 97, 'nogap'], [110, 118, 'gap2'],
+    ];
+    for (const [start, end, kind] of expected) {
+      const info = {};
+      expect(CC.findSegEnd(bis, start, 0, info)).toBe(end);
+      expect(info.case).toBe(kind);
+    }
+    const segs = CC.buildSegments(bis);
+    expect(segs.length).toBe(25);
+    expect(segs.some(s => s.start === 14 && s.end === 46)).toBe(false);
+    expect(segs.some(s => s.start === 107 && s.end === 121)).toBe(false);
+    const confirmed = segs.find(s => s.start === 59 && s.end === 97);
+    expect(confirmed.case).toBe('nogap');
+    expect(confirmed.prov).not.toBe(true);
+    const pending = CC.pendingSegment(bis, segs);
+    expect({ start: pending.start, ext: pending.ext, dir: pending.dir })
+      .toEqual({ start: 336, ext: 338, dir: 'down' });
   });
 });
 
@@ -1576,6 +1598,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
 
   test('线段快照按算法版本隔离：UI 版本不影响读取，新算法不覆盖旧快照', () => {
     const r = CC.computeSummary(BARS, 1);
+    expect(CC.CHAN_ALGO_VER).toBe('2');
     expect(typeof CC.CHAN_ALGO_VER).toBe('string');
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
@@ -1584,11 +1607,15 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const legacyKeyV1 = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
     const legacyKeyV2 = 'chan.segment.history.v2:' + app.segmentHistoryScope(DATA, {})
       + '|algo=' + encodeURIComponent(CC.CHAN_ALGO_VER);
+    const oldAlgoKey = app.segmentHistoryStorageKey(DATA, {}, '1');
+    const oldAlgoRaw = JSON.stringify({ v: 2, ver: '1', records: [{ startDate: '2024-01-01', endDate: '2024-01-02', dir: 'up', case: 'gap', level: 2 }] });
     store.setItem(legacyKeyV1, legacyRaw);
     store.setItem(legacyKeyV2, legacyRaw);
+    store.setItem(oldAlgoKey, oldAlgoRaw);
     app.freezeSegmentHistory(r, DATA, {});
     expect(store.map.get(legacyKeyV1)).toBe(legacyRaw);
     expect(store.map.get(legacyKeyV2)).toBe(legacyRaw);
+    expect(store.map.get(oldAlgoKey)).toBe(oldAlgoRaw);
     const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const p1 = JSON.parse(store.map.get(key));
     expect(key.indexOf('chan.segment.history.v3:')).toBe(0);
