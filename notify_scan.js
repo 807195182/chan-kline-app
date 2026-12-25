@@ -1,7 +1,7 @@
 /* notify_scan.js — 后台通知扫描的计算核（服务器每分钟调用一次 Node）
  *
  * 输入(stdin JSON): { stocks: [ { key, stock, period, pname, code, name, tier, bars:[{d,o,h,l,c,v}] } ] }
- * 输出(stdout JSON): { results: [ { key, stock, period, events: [ { key, cats, body, sig, dir, at, seq, pending } ] } ] }
+ * 输出(stdout JSON): { algoVersion, results: [ { key, stock, period, events: [ { key, cats, body, sig, dir, at, event_at, confirm_at, fresh_at, seq, pending } ] } ] }
  * （一只股票 × 一个周期算一条；key = 信号|方向|触发K线时间|K线序号，server.py 再按股票、周期分组）
  *
  * 口径必须与主图一致：缠论结构用 chan.js 的 computeSummary；同级别分解（opPair/opDecide）
@@ -195,15 +195,15 @@ function scanStock(st) {
   const biBS = (t && t.biBS) || r.biBS || [];
   const segBS = (t && t.segBS) || r.segBS || [];
   const events = [];
-  // 仅供时效判断的“可见/确认时间”：最新合并K线覆盖到的末根原始K线；at/seq 仍是结构点。
+  // 行情新鲜度时间：最新合并K线覆盖到的末根原始K线；不能替代单条事件的确认时间。
   const lastM = merged.length ? merged[merged.length - 1] : null;
   const freshBar = (lastM && bars[lastM.e]) || bars[bars.length - 1] || null;
   const freshAt = freshBar ? barTime(freshBar.d) : '';
-  const addEvent = (sig, dir, at, seq, pending, cats, body) => {
+  const addEvent = (sig, dir, at, seq, pending, cats, body, confirmAt) => {
     if (!at || !Number.isInteger(seq) || seq < 0) return;
     const key = [sig, dir, at, seq].join('|');
-    events.push({ key: key, cats: cats, body: body, sig: sig, dir: dir, at: at, seq: seq,
-      fresh_at: freshAt || at, pending: !!pending });
+    events.push({ key: key, cats: cats, body: body, sig: sig, dir: dir, at: at, event_at: at,
+      confirm_at: confirmAt || at, seq: seq, fresh_at: freshAt || at, pending: !!pending });
   };
 
   const addBs = (arr, isSeg) => {
@@ -214,7 +214,9 @@ function scanStock(st) {
       const sig = 'bs|' + (isSeg ? 'seg' : 'bi') + '|' + p.type;
       const body = [name, code, pname + 'K', (isSeg ? '线段 ' : '笔 ') + (BS_TXT[p.type] || p.type) + '（' + p.type + '）',
         '@' + fmtPrice(p.price, code), dt].filter(Boolean).join(' · ');
-      addEvent(sig, p.type[0] === 'B' ? '买' : '卖', barTime(bar.d), p.k, false, BS_NOTIFY[p.type].slice(), body);
+      const confirmBar = Number.isInteger(p.confirmK) ? bars[p.confirmK] : null;
+      addEvent(sig, p.type[0] === 'B' ? '买' : '卖', barTime(bar.d), p.k, false,
+        BS_NOTIFY[p.type].slice(), body, confirmBar ? barTime(confirmBar.d) : '');
     }
   };
   addBs(biBS, false);
@@ -266,7 +268,7 @@ function scanStock(st) {
       const body = [name, code, pname + 'K', '同级别分解' + (isBi ? '笔' : '段') + ' ' + e.act + '（' + kindTxt + '）',
         Number.isFinite(info.p) ? '@' + fmtPrice(info.p, code) : '', info.d, e.why || ''].filter(Boolean).join(' · ');
       const pend = isBi ? k >= tailFirst : !!(item && item.end != null && item.end >= bis.length - 1);
-      addEvent(sig, e.act, info.at, info.idx, pend, [tkey], body);
+      addEvent(sig, e.act, info.at, info.idx, pend, [tkey], body, info.at);
     }
   };
   addOp(true);
@@ -285,7 +287,7 @@ process.stdin.on('end', () => {
       try { return scanStock(st); }
       catch (e) { return { key: st.key, stock: st.stock, period: st.period, error: String((e && e.message) || e).slice(0, 300), events: [] }; }
     });
-    out = { ok: true, results: results };
+    out = { ok: true, algoVersion: String(CC.CHAN_ALGO_VER || ''), results: results };
   } catch (e) {
     out = { ok: false, error: String((e && e.message) || e), results: [] };
   }
