@@ -1571,8 +1571,15 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       sRaw: item.sRaw + 2, eRaw: item.eRaw + 2,
       hiXRaw: item.hiXRaw + 2, loXRaw: item.loXRaw + 2,
     }));
-    const restored = app.freezeBSHistoryArray([], shiftedBars, scope, 2, 11, shiftedSegments);
+    const liveReclassified = [{ type: 'S3', price: 20, k: 7, bi: 0, confirmK: 10 }];
+    const restored = app.freezeBSHistoryArray(liveReclassified, shiftedBars, scope, 2, 11, shiftedSegments);
     expect(restored.find(p => p.type === 'S3').bi).toBe(1);
+
+    // 若冻结所属线段已不在当前窗口中，即使实时重算给出其他 bi，也不能借用该 bi 猜测归属。
+    const missingOwner = app.freezeBSHistoryArray(liveReclassified, shiftedBars, scope, 2, 11, [
+      Object.assign({}, shiftedSegments[0], { sRaw: 0, eRaw: 1 }),
+    ]);
+    expect(missingOwner.find(p => p.type === 'S3').bi).toBe(null);
   });
 
   test('BS 冻结历史超过 3000 条仍完整保留，不静默裁剪旧信号', () => {
