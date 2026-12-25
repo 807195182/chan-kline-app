@@ -2937,8 +2937,25 @@ function sanitizeBars(arr) {
     // 历史信号可能已不再出现在本次实时 source 中；此时不能把 bi 留空，
     // 否则 buildTrends 的 rev3 判断会漏掉这条已冻结的历史三类点。
     // 用当前恢复后线段的原始K线覆盖区间反查段索引；只有唯一命中才映射，歧义时不猜。
-    const segmentIndexOfBar = k => {
+    const segmentIndexOfBar = (k, signal) => {
       if (!Number.isInteger(k) || !Array.isArray(segmentItems)) return null;
+      // 买点标注的是段内低点，卖点标注的是段内高点。公共端点可能同时属于
+      // 相邻两段的原始K线区间；优先用 buildBS 的实际极值落点和价格消歧。
+      const isBuy = signal && typeof signal.type === 'string' && signal.type[0] === 'B';
+      const isSell = signal && typeof signal.type === 'string' && signal.type[0] === 'S';
+      if (isBuy || isSell) {
+        const matches = [];
+        for (let i = 0; i < segmentItems.length; i++) {
+          const item = segmentItems[i];
+          if (!item) continue;
+          const raw = isBuy ? item.loXRaw : item.hiXRaw;
+          const price = isBuy ? item.loX : item.hiX;
+          if (raw === k && Number.isFinite(+signal.price) && Number(price) === +signal.price) matches.push(i);
+        }
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return null;
+      }
+      // 无法由极值身份唯一定位时，才回退到区间映射；仍有歧义就不猜。
       let found = -1;
       for (let i = 0; i < segmentItems.length; i++) {
         const item = segmentItems[i];
@@ -2959,7 +2976,7 @@ function sanitizeBars(arr) {
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
-        bi: live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k),
+        bi: live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k, p),
         confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
@@ -2970,22 +2987,53 @@ function sanitizeBars(arr) {
     for (const p of restored) atomsById.set(p.type + '@' + bsHistoryDate(bars, p.k), p);
     for (const [id, p] of liveAtoms) if (!atomsById.has(id)) atomsById.set(id, p);
 
-    // 统一从原子信号重建 B23/S23，避免原组合与实时信号重复，且只合并同事件、同确认时点。
-    const grouped = new Map();
-    for (const p of atomsById.values()) {
+    // 按 buildBS 的原始顺序重建去重与 B23/S23 配对：
+    // 先一类点，再二类点，最后三类点；同向同K的一类点优先于二/三类点。
+    // 配对键同时保留 confirmDate / confirmK 的回退规则，避免恢复后改变原始组合口径。
+    const stageOf = p => ['B1', 'BP', 'S1', 'SP'].includes(p.type) ? 0
+      : (['B2', 'S2'].includes(p.type) ? 1 : 2);
+    const orderedAtoms = [...atomsById.values()].sort((a, b) =>
+      stageOf(a) - stageOf(b)
+      || ((Number.isInteger(a.bi) ? a.bi : a.k) - (Number.isInteger(b.bi) ? b.bi : b.k)));
+    const unique = new Map();
+    for (const p of orderedAtoms) {
       const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
-      const key = pairType ? p.k + '@' + p.type[0] + '@' + p.confirmDate : p.k + '@' + p.type;
-      if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(p);
+      const key = p.k + '@' + p.type[0] + (pairType ? '@' + p.type : '');
+      if (!unique.has(key)) unique.set(key, p);
     }
-    const result = [];
-    for (const group of grouped.values()) {
-      const b2 = group.find(p => p.type === 'B2'), b3 = group.find(p => p.type === 'B3');
-      const s2 = group.find(p => p.type === 'S2'), s3 = group.find(p => p.type === 'S3');
-      if (b2 && b3) result.push(Object.assign({}, b3, { type: 'B23', parts: [b2, b3], sig: 'L' + level + ':B23@' + b3.k }));
-      else if (s2 && s3) result.push(Object.assign({}, s3, { type: 'S23', parts: [s2, s3], sig: 'L' + level + ':S23@' + s3.k }));
-      else result.push(...group);
+    const merged = new Map();
+    for (const p of unique.values()) {
+      const isPair = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
+      if (!isPair) {
+        const key = p.k + '@' + p.type[0];
+        if (!merged.has(key)) merged.set(key, p);
+        continue;
+      }
+      if (merged.has(p.k + '@' + p.type[0])) continue;
+      const confirmK = p.confirmK;
+      const confirmKey = p.confirmDate ? 'D' + String(p.confirmDate)
+        : (Number.isInteger(confirmK) ? 'K' + confirmK : '');
+      const baseKey = p.k + '@' + p.type[0] + '@' + (confirmKey || p.type);
+      const key = baseKey + '@' + p.type;
+      const mateType = p.type === 'B2' ? 'B3' : p.type === 'B3' ? 'B2'
+        : p.type === 'S2' ? 'S3' : 'S2';
+      const mateKey = baseKey + '@' + mateType;
+      const mate = merged.get(mateKey);
+      if (mate && confirmKey) {
+        const buy = p.type[0] === 'B';
+        const two = p.type.endsWith('2') ? p : mate;
+        const three = p.type.endsWith('3') ? p : mate;
+        merged.delete(mateKey);
+        merged.set(baseKey + '@' + (buy ? 'B23' : 'S23'), Object.assign({}, three, {
+          type: buy ? 'B23' : 'S23',
+          parts: [two, three],
+          sig: 'L' + level + ':' + (buy ? 'B23' : 'S23') + '@' + three.k
+        }));
+      } else if (!merged.has(key)) {
+        merged.set(key, p);
+      }
     }
+    const result = [...merged.values()];
     return passthrough.concat(result).sort((a, b) => (+a.k || 0) - (+b.k || 0));
   }
   function freezeBSHistory(r, data, opts) {
