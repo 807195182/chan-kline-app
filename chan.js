@@ -18,7 +18,7 @@
 (function (root) {
   // 缠论核心算法/数据结构版本：仅当判笔/线段/中枢/买卖点口径或快照、结果结构发生不兼容变化时递增；
   // 与页面 UI 版本（app.js 的 window.__CHAN_VER）解耦，避免无关 UI 更新导致历史快照全部失效。
-  const CHAN_ALGO_VER = '1';
+  const CHAN_ALGO_VER = '2';
   // 缠论K线包含处理（与后端 kline_inclusion 同规则）：
   // 向上取「高高」，向下取「低低」；方向由前两根非包含K线判定，首根默认向上。
   function chanMerge(list) {
@@ -791,6 +791,26 @@
     return arr;
   }
 
+  function appendFeatMerged(arr, e, dir, floor) {
+    let cur = { hi: e.hi, lo: e.lo, hiBi: e.bi, loBi: e.bi, sBi: e.bi, eBi: e.bi, n: 1 };
+    while (arr.length > (floor || 0)) {
+      const last = arr[arr.length - 1];
+      const contains = (cur.hi <= last.hi && cur.lo >= last.lo) || (cur.hi >= last.hi && cur.lo <= last.lo);
+      if (!contains) break;
+      if (dir === 1) {
+        if (cur.hi > last.hi) { last.hi = cur.hi; last.hiBi = cur.hiBi; }
+        if (cur.lo > last.lo) { last.lo = cur.lo; last.loBi = cur.loBi; }
+      } else {
+        if (cur.hi < last.hi) { last.hi = cur.hi; last.hiBi = cur.hiBi; }
+        if (cur.lo < last.lo) { last.lo = cur.lo; last.loBi = cur.loBi; }
+      }
+      last.eBi = cur.eBi;
+      last.n += cur.n;
+      cur = arr.pop();
+    }
+    arr.push(cur);
+  }
+
   // 一笔 → 特征序列元素
   const featOf = (bis, j) => ({ hi: bis[j].hi, lo: bis[j].lo, bi: j });
 
@@ -834,8 +854,8 @@
   //
   // 算法依据用户确认的特征序列分型法口径：
   //   ① 线段至少三笔；第一特征序列从起点后的第一根反向笔开始，隔笔取元素；
-  //   ② 第一特征序列先按原线段方向做包含处理，再检查标准特征序列的分型。
-  //      当前实现将整条第一特征序列统一处理，包含关系可以跨越假想转折点；
+  //   ② 第一特征序列按原线段方向增量做包含处理，再检查标准特征序列的分型；
+  //      第二种情况确认失败后，冻结既有 Y3 边界并从后续特征继续扫描；
   //   ③ 向上笔开始的线段只检查顶分型，向下笔开始的线段只检查底分型；
   //   ④ 第一、第二特征序列元素之间无缺口时，按第一种情况检查；
   //      有缺口时，构造第二特征序列，必须出现相应的反向分型，才满足第二种情况；
@@ -884,61 +904,65 @@
       }
       return false;
     };
-    // ②③ 特征序列：整条一次性从左到右做包含合并（转折点两端也合并），分型直接在
-    // 合并后的序列上找，再由分型中间元素的极值笔反推段终点。
-    // 旧实现把序列在假想转折点处切成两半各自合并：转折点两侧的包含永远合并不掉，
-    // 分型会漏判（上证 60 分 段12：笔137 被笔139 包含，段永远停在 fb 虚线）。
-    // 合并整条序列只有这一处，没有左右两套口径，也不再按 k 重复合并同一批元素。
-    const seq = [];
-    for (let j = start + 1; j < bis.length; j += 2) seq.push(featOf(bis, j));
-    const std = featMerge(seq, dir, true);
-
-    for (let t = 1; t + 1 < std.length; t++) {
-      const Y1 = std[t - 1], Y2 = std[t], Y3 = std[t + 1];
-      // 67 课：向上段的特征序列（向下笔）成顶分型、向下段（向上笔）成底分型，
-      // 中间元素必须严格越过两侧；只比单侧会把「还没成分型」当成分型。
-      const fx = up ? (Y2.hi > Y1.hi && Y2.hi > Y3.hi) : (Y2.lo < Y1.lo && Y2.lo < Y3.lo);
-      if (!fx) continue;
-      // 中间元素的极值来自哪根笔 → 段终点（顶是向下笔的起点，底是向上笔的起点）
-      const k = up ? Y2.hiBi - 1 : Y2.loBi - 1;
-      if (k < start + 2 || k + 1 >= bis.length) continue;
-      if (up ? bis[k].dir !== 'up' : bis[k].dir !== 'down') continue;
-      const gap = up ? (Y1.hi < Y2.lo) : (Y2.hi < Y1.lo);
-
-      if (!gap) {
-        // ④ 第一种情况：特征序列无缺口，分型成立即可确认
+    // Incrementally standardize the first feature sequence. A gap fractal freezes
+    // Y1-Y3 and switches to the reverse feature sequence; later elements must not
+    // merge back through Y3. No-gap candidates retain the existing scan behavior.
+    const std = [];
+    let frozen = 0;
+    let minFractal = 1;
+    for (let j = start + 1; j < bis.length; j += 2) {
+      appendFeatMerged(std, featOf(bis, j), dir, frozen);
+      for (let t = Math.max(1, minFractal); t + 1 < std.length; t++) {
+        const Y1 = std[t - 1], Y2 = std[t], Y3 = std[t + 1];
+        // 67 课：向上段的特征序列（向下笔）成顶分型、向下段（向上笔）成底分型。
+        const fx = up ? (Y2.hi > Y1.hi && Y2.hi > Y3.hi) : (Y2.lo < Y1.lo && Y2.lo < Y3.lo);
+        if (!fx) continue;
+        const k = up ? Y2.hiBi - 1 : Y2.loBi - 1;
+        if (k < start + 2 || k + 1 >= bis.length) continue;
+        if (up ? bis[k].dir !== 'up' : bis[k].dir !== 'down') continue;
         if (!shapeOK(k)) continue;
-        if (reverseOK(k)) { if (info) info.case = 'nogap'; return k; }
-        // 分型成立、端点是段内极值、此后不再有同向新极值时即可确认；
-        // reverseOK 只用来挡住「反向只有一笔就仓促收段」。
-        if (!extendable(k)) { if (info) info.case = 'nogap1'; return k; }
-        fallback = k;
-        continue;
-      }
+        const gap = up ? (Y1.hi < Y2.lo) : (Y2.hi < Y1.lo);
 
-      // ⑤ 第二种情况：有缺口，需要第二特征序列（反向笔）走出反向分型
-      // 端点形态不合格时无论第二序列结果如何都不会采用该候选，先跳过可省掉一次整段特征合并。
-      if (!shapeOK(k)) continue;
-      const second = [];
-      for (let j = k + 2; j < bis.length; j += 2) second.push(featOf(bis, j));
-      if (second.length < 3) {
-        if (!extendable(k) && shapeOK(k)) fallback = k;
-        continue;
+        if (!gap) {
+          // ④ 第一种情况：特征序列无缺口，分型成立即可确认
+          if (reverseOK(k)) { if (info) info.case = 'nogap'; return k; }
+          if (!extendable(k)) { if (info) info.case = 'nogap1'; return k; }
+          fallback = k;
+          continue;
+        }
+
+        // ⑤ 第二种情况：冻结 Y1-Y3，只在假定转折后的反向特征序列找确认分型。
+        const second = [];
+        for (let j = k + 2; j < bis.length; j += 2) second.push(featOf(bis, j));
+        if (second.length >= 3) {
+          const filled = up ? second.some(e => e.lo <= Y1.hi) : second.some(e => e.hi >= Y1.lo);
+          const std2 = [];
+          let ok2 = false;
+          for (const e of second) {
+            appendFeatMerged(std2, e, dir);
+            for (let j = 1; j + 1 < std2.length; j++) {
+              const a = std2[j - 1], b = std2[j], c = std2[j + 1];
+              if (up ? (b.lo < a.lo && b.lo < c.lo && b.hi < a.hi && b.hi < c.hi)
+                     : (b.hi > a.hi && b.hi > c.hi && b.lo > a.lo && b.lo > c.lo)) {
+                ok2 = true;
+                break;
+              }
+            }
+            if (ok2) break;
+          }
+          if (ok2 && (reverseOK(k) || !extendable(k))) {
+            if (info) info.case = filled ? 'gap2' : 'gap';
+            return k;
+          }
+        }
+        // Y3 is now a closed boundary and is removed from the working sequence.
+        // Resume with Y1-Y2 so later features can form a fresh Y3 without merging
+        // back into the already evaluated third element.
+        std.length = t + 1;
+        frozen = 0;
+        minFractal = t;
+        break;
       }
-      // 缺口是否回补只决定这是第几种情况，不改变第二特征序列的合并方向
-      //（55771「第二特征序列的方向和原线段一致」）。
-      const filled = up ? second.some(e => e.lo <= Y1.hi) : second.some(e => e.hi >= Y1.lo);
-      const std2 = featMerge(second, dir, true);
-      let ok2 = false;
-      for (let j = 1; j + 1 < std2.length; j++) {
-        const a = std2[j - 1], b = std2[j], c = std2[j + 1];
-        if (up ? (b.lo < a.lo && b.lo < c.lo && b.hi < a.hi && b.hi < c.hi)
-               : (b.hi > a.hi && b.hi > c.hi && b.lo > a.lo && b.lo > c.lo)) { ok2 = true; break; }
-      }
-      // 第二种情况必须出现第二特征序列反向分型；突破起点不能替代该条件。
-      if (!ok2) continue;
-      if (reverseOK(k)) { if (info) info.case = filled ? 'gap2' : 'gap'; return k; }
-      if (!extendable(k)) fallback = k;
     }
     if (fallback >= 0) { if (info) { info.fb = true; info.case = 'fb'; } return fallback; }
 

@@ -1676,10 +1676,24 @@
  "segments": [
   {
    "start": 0,
+   "end": 4,
+   "dir": "down",
+   "case": "nogap",
+   "prov": false
+  },
+  {
+   "start": 5,
+   "end": 7,
+   "dir": "up",
+   "case": "nogap",
+   "prov": false
+  },
+  {
+   "start": 8,
    "end": 14,
    "dir": "down",
-   "case": "fb",
-   "prov": true
+   "case": "gap2",
+   "prov": false
   },
   {
    "start": 15,
