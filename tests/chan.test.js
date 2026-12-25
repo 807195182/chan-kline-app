@@ -509,6 +509,16 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
       .toEqual([[0, 2, 'down', 'gap2', false]]);
   });
 
+  test('滚动窗口从冻结线段中间截断时阻断恢复，不伪造新前缀', () => {
+    const crossing = {
+      startDate: '2025-12-31', endDate: '2026-01-02',
+      dir: 'up', case: 'gap2', level: 2,
+    };
+    const r = CC.restoreSegmentHistory(bis, merged, bars, [], [crossing, history[0]]);
+    expect(r.ready).toBe(false);
+    expect(r.segments).toEqual([]);
+  });
+
   test('端点日期重复导致映射歧义时安全回退，不抛异常', () => {
     const duplicateBars = bars.concat([{ d: bars[0].d }]);
     const duplicateMerged = merged.concat([{ hiI: 4, loI: 4 }]);
