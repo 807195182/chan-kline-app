@@ -2355,7 +2355,13 @@
             || (h.dir !== 'up' && h.dir !== 'down')) {
           return { segments: source, ready: false };
         }
-        if (segmentDateKey(h.startDate) >= firstVisibleDate) break;
+        const startDate = segmentDateKey(h.startDate);
+        const endDate = segmentDateKey(h.endDate);
+        if (startDate >= firstVisibleDate) break;
+        // 只有整段都已离开当前窗口，才允许跳过。
+        // 若旧段终点仍在窗口内，说明窗口从该冻结段中间截断；
+        // 不能把后续段前面的局部行情重新拼成一个看似完整的新前缀。
+        if (endDate >= firstVisibleDate) return { segments: source, ready: false };
         historyOffset++;
       }
     }
