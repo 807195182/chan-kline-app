@@ -7961,9 +7961,15231 @@ function sanitizeBars(arr) {
       }
       if (rTxt) {
         ctx.font = `${fs}px -apple-system,sans-serif`;
-        ctx.strokeText(rTxt, tx + hw, ty
-... 678865 bytes omitted ...
- const msg = card.querySelector('.tc-msg');
+        ctx.strokeText(rTxt, tx + hw, ty);
+        ctx.fillStyle = color;
+        ctx.fillText(rTxt, tx + hw, ty);
+      }
+      // 占位，让后面的动力标注/买卖点文字避开；同时返回给状态标记，避免两块文字压在一起
+      const lb = { x1: tx - 2, x2: tx + tw + 2, y1: ty - fs - 3, y2: ty + 4 };
+      zsLabelBoxes.push(lb);
+      return lb;
+    };
+    return zsInfo;
+  }
+
+  // 买卖点类型的显示标签：「笔买1 / 段卖3 / 笔盘买1」。
+  //   BP/SP（盘整背驰买/卖）比真一类点低一档，标签里用「盘」代替数字，
+  //   不能靠 slice(1) 拼（那样会变成「买P」）。
+  function bsLabel(isSeg, type) {
+    const cls = type === 'BP' || type === 'SP';
+    return (isSeg ? '段' : '笔') + (cls ? '盘' : '') + (type[0] === 'B' ? '买' : '卖')
+         + (cls ? '1' : String(type).slice(1).split('').join('/'));
+  }
+  function bsGateText(type, gate) {
+    return (gate || opGate(type, false)).state === 'against' ? (type[0] === 'B' ? ' 禁开新仓' : ' 只减仓') : '';
+  }
+
+  // ---------- 买卖点标注 ----------
+  // 分类筛选：一买含 B1/BP，二买含 B2/B23，三买含 B3/B23，卖侧对称；六类可叠加多选
+  const BS_TYPE_KEYS = { B1: ['b1'], BP: ['b1'], B2: ['b2'], B23: ['b2', 'b3'],
+    B3: ['b3'], S1: ['s1'], SP: ['s1'], S2: ['s2'], S23: ['s2', 's3'], S3: ['s3'] };
+  function bsTypeMatch(t) {
+    const ks = BS_TYPE_KEYS[String(t || '')];
+    return !ks || ks.some(k => bsTypeSel.has(k));
+  }
+  // 缩放自适应：尺寸/间距/字号跟 cw 分档；文字按买侧/卖侧分别占位，冲突就换行或翻面。
+  function drawBuySell(merged, strokes, segments, xAt, cw, y, plotW, mainH, zsLabelBoxes, beiLabelBoxes) {
+    if (!showBsAll) return;
+    if (showBiBS || showSegBS) {
+      const big = cw >= 2.4, mid = cw >= 1.0;
+      const bsFs = big ? 9.5 : (mid ? 8 : (cw >= 0.45 ? 7 : 0));   // 0 = 只画点不画字
+      const dotR = big ? 3 : (mid ? 2.4 : (cw >= 0.45 ? 2 : 1.7));
+      const segS = big ? 5 : (mid ? 4.4 : (cw >= 0.45 ? 3.6 : 3));
+      const gapBi = big ? 11 : (mid ? 9 : (cw >= 0.45 ? 7 : 5));
+      const gapSeg = big ? 24 : (mid ? 19 : (cw >= 0.45 ? 14 : 10));
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+      ctx.font = Math.max(1, bsFs) + 'px -apple-system,sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const used = { buy: [[], [], []], sell: [[], [], []] };  // 每侧三行文字占位（成对存 x1,x2），冲突时换行而不是丢掉
+      const maxRows = big ? 3 : 2;                 // 放大视图行距大，允许三行；缩小时两行足够且不挤占主图
+      const markBS = (list, isSeg) => {
+        for (const p of list) {
+          const cx = xAt(p.k) + cw / 2;
+          if (cx < -34 || cx > plotW + 34) continue;
+          const isBuy = p.type[0] === 'B';
+          const py = y(p.price);
+          // 价格落在可视区之外就别标了：以前会把标签夹到上下边缘，于是底部/顶部凭空冒出一个「买」或「卖」，
+          // 看起来像同一根 K 线同时给了两个相反信号。点本身在框外，本来也看不见。
+          if (!(py >= -4 && py <= mainH + 4)) continue;
+          const gap = isSeg ? gapSeg : gapBi;
+          const lim = Math.max(dotR + 1, segS / 2 + 1.5);
+          const myy = Math.max(lim, Math.min(mainH - lim, isBuy ? py + gap : py - gap));
+          // 3.2 大级别硬闸：方向相反时不隐藏结构（结构是事实），但灰化 + 打标记。
+          // 判定与文案都来自 opGate 一处，避免各处口径漂移。
+          // 后缀写全交易许可，不写含糊的单字「禁 / 减」，也不用「禁」否定卖点结构。
+          const gate = opGate(p.type, isSeg, p, lastResult);
+          const blocked = gate.state === 'against';
+          let color = isBuy ? (isSeg ? '#ff7043' : '#f5a623') : (isSeg ? '#22d3ee' : '#4c8dff');
+          if (blocked) color = 'rgba(154,164,182,.92)';
+          // 文字：级别 + 买/卖 + 类别，即「笔买1 / 笔卖2 / 段买3 / 段卖1」，一眼看清方向与级别
+          // 盘整背驰买卖点（BP / SP）：只有盘整背驰、没有两个不重叠中枢，级别上不构成趋势终点，
+          // 比真一类点低一档——标签写成「笔盘买1 / 段盘卖1」，与 B1/S1 明确区分开。
+          const isCls = p.type === 'BP' || p.type === 'SP';
+          const label = bsLabel(isSeg, p.type) + (blocked ? (isBuy ? ' 禁开新仓' : ' 只减仓') : '');
+          // M5：一类点不再用 0 轴硬卡，但「DIF 不在 0 轴同侧」这个异样要看得见，标一个「0轴」。
+          let extra = '', dynColor = '';
+          if (p.zeroWarn) { extra += ' 0轴'; dynColor = '#9aa4b6'; }
+          // 标记点：笔级别圆点、线段级别方形；买点实心、卖点空心（同色系下也能一眼分开）
+          // BP/SP（盘整背驰点）比真一类点低一档：标记画成虚线空心，颜色也淡一档，
+          // 一眼能和实心的 B1/S1 分开——原来的 B1c 看起来和 B1 一样重。
+          const dim = isCls ? 0.62 : 1;
+          ctx.globalAlpha = dim;
+          ctx.setLineDash(isCls ? [2, 2] : []);
+          if (isSeg) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = big ? 1.4 : 1.1;
+            const s = Math.round(segS);
+            if (isBuy && !isCls) { ctx.fillStyle = color; ctx.fillRect(Math.round(cx - s / 2), Math.round(myy - s / 2), s, s); }
+            else ctx.strokeRect(Math.round(cx - s / 2) + 0.5, Math.round(myy - s / 2) + 0.5, s, s);
+          } else {
+            ctx.beginPath(); ctx.arc(cx, myy, dotR, 0, Math.PI * 2);
+            if (isBuy && !isCls) { ctx.fillStyle = color; ctx.fill(); }
+            else { ctx.strokeStyle = color; ctx.lineWidth = big ? 1.6 : 1.2; ctx.stroke(); }
+          }
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+          if (bsFs <= 0) continue;                    // 视图过密：只留标记点
+          // 文字标签（带暗底）：同侧横向冲突时换行，贴边放不下时翻到标记另一侧；
+          // 只有两侧都排满才丢掉文字，标记点始终保留。
+          ctx.font = bsFs + 'px -apple-system,sans-serif';
+          const tw = ctx.measureText(label).width;
+          const ew = extra ? ctx.measureText(extra).width : 0;
+          const half = (tw + (extra ? ew + 4 : 0)) / 2 + 3;
+          const bh = Math.round(bsFs + 6);
+          const rows = isBuy ? used.buy : used.sell;
+          const dirs = isBuy ? [1, -1] : [-1, 1];
+          let ly = 0, placed = false;
+          for (let d = 0; d < 2 && !placed; d++) {
+            for (let r = 0; r < maxRows && !placed; r++) {
+              const yy = myy + dirs[d] * (bh / 2 + 2 + r * (bh + 2));
+              if (yy < bh / 2 || yy > mainH - bh / 2) continue;
+              const slot = rows[r];
+              let hit = false;
+              for (let k = 0; k < slot.length; k += 2) {
+                if (cx - half < slot[k + 1] && cx + half > slot[k]) { hit = true; break; }
+              }
+              if (hit) continue;
+              // 背驰标签（先画）已经占了这块：换一行或翻到标记另一侧，别压住对比序号
+              for (const b of beiLabelBoxes) {
+                if (cx - half < b.x2 && cx + half > b.x1
+                    && yy - bh / 2 < b.y2 && yy + bh / 2 > b.y1) { hit = true; break; }
+              }
+              if (hit) continue;
+              slot.push(cx - half, cx + half);
+              ly = yy; placed = true;
+            }
+          }
+          if (!placed) continue;
+          ctx.fillStyle = 'rgba(11,14,20,.86)';
+          ctx.fillRect(cx - half, ly - bh / 2, half * 2, bh);
+          const tot = tw + (extra ? ew + 4 : 0);
+          const sx = cx - tot / 2;
+          ctx.textAlign = 'left';
+          ctx.fillStyle = color;
+          ctx.fillText(label, sx, ly + 0.5);
+          if (extra) { ctx.fillStyle = dynColor; ctx.fillText(extra, sx + tw + 4, ly + 0.5); }
+          const ix1 = Math.min(sx, cx - dotR) - 2, ix2 = Math.max(sx + tot, cx + dotR) + 2;
+          const iy1 = Math.min(myy - dotR, ly - bh / 2) - 2, iy2 = Math.max(myy + dotR, ly + bh / 2) + 2;
+          const mx1 = Math.max(0, Math.min(ix1, cx - 22) - 8), mx2 = Math.min(plotW, Math.max(ix2, cx + 22) + 8);
+          const my1 = Math.max(0, Math.min(iy1, myy - 22) - 8), my2 = Math.min(mainH, Math.max(iy2, myy + 22) + 8);
+          bsHitTags.push({ s: label, gate, x1: ix1, x2: ix2, y1: iy1, y2: iy2,
+            mx1, mx2, my1, my2, cx, cy: myy });
+          ctx.textAlign = 'center';
+        }
+      };
+      // 买卖点显隐只由图例总开关 + 笔/段层开关 + 六个分类子钮控制；方案三也显示所选各类，不再只留 B3
+      const shownBS = list => (list || []).filter(p => p && bsTypeMatch(p.type));
+      if (showBiBS) markBS(shownBS(biBS), false);
+      if (showSegBS) markBS(shownBS(segBS), true);
+      ctx.restore();
+    }
+  }
+
+  // ---------- 背驰比较（笔/段各一套） ----------
+  function drawBeiBoxes(merged, strokes, segments, xAt, cw, y, plotW, mainH, zsLabelBoxes, beiLabelBoxes) {
+    if ((showBiBei || showSegBei) && beiTypeSel.size) {
+      const drawBei = (pairs, isSeg) => {
+        if (!pairs || !pairs.length) return;
+        ctx.save();
+        ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+        ctx.font = '600 10px -apple-system,sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.lineJoin = 'round';
+        const pxOf = i => {
+          if (isSeg) {
+            const sg = segments[i]; if (!sg) return null;
+            const e = segBis[sg.end]; const me = e && merged[e.e];
+            if (!me) return null;
+            return { x: (xAt(me.s) + xAt(me.e) + cw) / 2, y: e.dir === 'up' ? y(me.h) : y(me.l) };
+          }
+          const f = strokes[i + 1]; const mf = f && merged[f.i];
+          if (!mf) return null;
+          return { x: (xAt(mf.s) + xAt(mf.e) + cw) / 2, y: f.kind === 'top' ? y(mf.h) : y(mf.l) };
+        };
+        for (const p of pairs) {
+          // 结论只画背驰类（趋势/盘整/类趋势/类盘整），「盘背·破 / 盘背·未破」
+          // 已于 2026-11-22 按口径删除：不创新极值就不成背驰，不再降级成一档画出来。
+          const P_KIND = p.verdict.kind;
+          if (P_KIND === '延续' || !beiTypeSel.has(BEI_KIND_KEY[P_KIND])) continue;
+          const isFive = !!p.five;                          // 标准趋势 a+A+b+B+c（两个标准中枢）
+          const A = pxOf(p.a), C = pxOf(p.c);
+          if (!A || !C) continue;
+          if (C.x < -30 || C.x > plotW + 30) continue;     // c 不在可视区
+          const col = isFive ? (isSeg ? '#ff5c9e' : '#ff4d6d')
+            : (isSeg ? '#c98cff' : '#ff7043');
+          ctx.setLineDash([3, 3]);
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = hexA(col, 0.62);
+          ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(C.x, C.y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(C.x, C.y - 3.8); ctx.lineTo(C.x + 3.8, C.y);
+          ctx.lineTo(C.x, C.y + 3.8); ctx.lineTo(C.x - 3.8, C.y);
+          ctx.closePath(); ctx.fill();
+          // 标签分档：趋背=标准趋势；盘背=a+A+b；类趋背=两个反向类中枢的类趋势；
+          //   类盘背=三段里没有标准中枢，只是同向两段的面积比较。
+          const lvTxt = isSeg ? '线段' : '笔';
+          const tag = P_KIND === '趋势背驰' ? '趋背'
+            : P_KIND === '盘整背驰' ? '盘背'
+            : P_KIND === '类趋势背驰' ? '类趋背' : '类盘背';
+          // 面积比是原文的判定式；标签宽度不够时留空，细节看悬停卡片。
+          // 背驰-转折定理（29 课）落地的档位，直接挂在标签尾巴上——图上就能看出这条背驰
+          // 后面是涨跌反转、更大级别盘整，还是只把中枢扩了一级；「虚」是没兑现，不算分解点。
+          const REV_TXT = { '反趋势': '反', '更大级别盘整': '盘', '级别扩展': '扩', '未兑现': '虚' };
+          const revTxt = (isFive && p.der.rev && REV_TXT[p.der.rev]) ? '·' + REV_TXT[p.der.rev] : '';
+          const nestTxt = p.der.nested ? '·套' : '';   // 区间套：段级与笔级在同一点共振
+          const base = lvTxt + tag + revTxt + nestTxt
+            + ((p.read.zeroAlt && !p.read.areaOk) ? '·0轴' : '');
+          // 面积比是原文的判定式（C 段面积 < A 段面积）。标签上不再带力度倍数——那是自造量。
+          const val = p.read.rArea;
+          const mTxt = '';
+          // 对比序号：「前一段→当前段」，1-based，与图上「序号」的编号完全一致
+          // （笔 k = strokes[k]→strokes[k+1] 记作第 k+1 笔；段同理）。
+          // 五段结构里两个字段就是参与比较的两个离开段（p.a = 离开前中枢的那段，p.c = 离开
+          // 当前中枢的那段），三段结构里就是 a 与 c——两种结构都指向真正被比的两段。
+          const seqTxt = (p.a != null && p.c != null)
+            ? (p.a + 1) + '→' + (p.c + 1) : '';
+          // 空间不够时逐级省略：力度值 → 序号 → 只剩类型，避免长标签糊到相邻笔/段上。
+          // 门槛按 10px 字体下单字约 6.5px 估：前缀改「笔类/线段类」后整串宽了约 1 字，阈值跟着抬 0.6。
+          const txt = !seqTxt ? base + ' ' + val.toFixed(2) + mTxt
+            : cw >= 6.0 ? base + ' ' + seqTxt + ' ' + val.toFixed(2) + mTxt
+            : cw >= 3.6 ? base + ' ' + seqTxt
+            : base;
+          // 同一端点上可能有「买/卖/等」一行（同级别分解层）。背驰要让位并叠在它外侧：
+          // 买卖在上 → 背驰更上；买卖在下 → 背驰更下。没有买卖时仍按原方向（跌的底下、涨的顶上）。
+          let opAbove = null;
+          try {
+            const SL = isSeg ? segments : bis;
+            // 同级别分解只在有结论的端点写字（买 / 卖 / 等），
+            // 所以这里按「这一端点是否参与分解」判断，而不是只看有没有事件。
+            if (showOp && SL && p.c >= 2 && SL[p.c] && SL[p.c - 2]
+              && SL[p.c].dir === SL[p.c - 2].dir) opAbove = (SL[p.c].dir === 'up');
+          } catch (e) { opAbove = null; }
+          ctx.font = '600 10px -apple-system,sans-serif';
+          const tw = ctx.measureText(txt).width;
+          const tx = Math.max(tw / 2 + 2, Math.min(plotW - tw / 2 - 2, C.x));
+          // 同一个极值点上笔和段常常给出同一对比较，两行字叠成一团：段先画占位、笔顺着挪；
+          // 挪两格还挤就不写字，只保留菱形——标记本身已经够读，糊字反而更糟。
+          const away = p.dir === 'down' ? 1 : -1;
+          const offs = opAbove == null
+            ? [away * 16, away * 29, -away * 16, -away * 29]
+            : (opAbove ? [-28, -41, 28, 41] : [34, 47, -34, -47]);
+          let ty = null;
+          for (const off of offs) {
+            const y2 = C.y + off;
+            if (y2 < 8 || y2 > mainH - 8) continue;
+            const hit = beiLabelBoxes.some(x => tx - tw / 2 - 2 < x.x2 && tx + tw / 2 + 2 > x.x1
+              && y2 - 7 < x.y2 && y2 + 6 > x.y1);
+            if (!hit) { ty = y2; break; }
+          }
+          if (ty == null) continue;
+          beiLabelBoxes.push({ x1: tx - tw / 2 - 2, x2: tx + tw / 2 + 2, y1: ty - 7, y2: ty + 6 });
+          // 同一块区域登记到模块级命中表：留 2px 余量，字太小时也容易停上去。
+          // 只存展示需要的字段（p 是循环变量，不宜长期持有）。
+          beiHitBoxes.push({
+            x1: tx - tw / 2 - 4, x2: tx + tw / 2 + 4, y1: ty - 9, y2: ty + 8,
+            isSeg: isSeg, tag: tag,
+            // 三层原样带出去：判据（verdict）决定说辞，读数（read）填数字，派生（der）说后续
+            info: { verdict: p.verdict, read: p.read, der: p.der, five: !!isFive, dir: p.dir, a: p.a, c: p.c },
+          });
+          tagText(tx, ty, txt, col);
+        }
+        ctx.restore();
+      };
+      // 笔级别与线段级别各自独立开关：两个都关时根本不进这段。
+      // 段先画：级别高、且两者常落在同一个极值点上，让段的标签占住位置，笔的再避让。
+      if (showSegBei) drawBei(segBei, true);
+      if (showBiBei) drawBei(biBei, false);
+    }
+  }
+
+  // ---------- 走势（线段级别） ----------
+  // 端点取走势起止线段端点，不再取区间内全局最高/最低价。
+  function drawTrends(segTrends, segBis, merged, strokes, xAt, cw, y, plotW, mainH, zsLabelBoxes) {
+    if (showTrends && segTrends.length) {
+      const fs = Math.max(8.5, Math.min(12, 8 + cw * 0.55));
+      const colOf = t => 'rgba(255,112,112,.98)';
+      const lineOf = t => 'rgba(255,88,88,.92)';
+      const xMid = m => (xAt(m.s) + xAt(m.e) + cw) / 2;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      let lastLabelX = -1e9;
+      for (let i = 0; i < segTrends.length; i++) {
+        const t = segTrends[i];
+        const sg0 = segments[t.s], sg1 = segments[t.e];
+        if (!sg0 || !sg1) continue;
+        const b0 = segBis[sg0.start], b1 = segBis[sg1.end];
+        const m0 = b0 && merged[b0.s], m1 = b1 && merged[b1.e];
+        if (!m0 || !m1) continue;
+        // 端点落在走势起止段端点上：y 用 t.p0/t.p1，x 用对应段端点 K 线。
+        const mP0 = t.p0K != null ? merged[t.p0K] : null;
+        const mP1 = t.p1K != null ? merged[t.p1K] : null;
+        const pStart = { x: mP0 ? xMid(mP0) : xMid(m0), y: y(t.p0) };
+        const endP = { x: mP1 ? xMid(mP1) : xMid(m1), y: y(t.p1) };
+        // 几何来自 trendSketch()（整段走势的两个极值端点，一条直线），这里只做视图映射。
+        const pts = [];
+        for (const q of trendSketch(t)) {
+          const mm = merged[q.k];
+          if (!mm) continue;
+          const x = xMid(mm), yy = y(q.px);
+          const last = pts[pts.length - 1];
+          if (last && Math.abs(last.x - x) < 0.75) { last.x = x; last.y = yy; continue; }
+          pts.push({ x, y: yy });
+        }
+        if (!pts.length) pts.push(pStart);
+        const tail = pts[pts.length - 1];
+        if (Math.abs(tail.x - endP.x) > 0.5) pts.push(endP);
+        // 命中框先按「只有折线、没有标签」登记；下面若真的画出标签再补标签框。
+        const ok = t.confirmed !== false;
+        trendHitBoxes.push({ x1: -9, x2: -9, y1: -9, y2: -9,
+                             pts: pts.map(p => ({ x: p.x, y: p.y })),
+                             info: { i, s: t.s, e: t.e, kind: t.kind, dir: t.dir,
+                                     hi: t.hi, lo: t.lo, nz: (t.zs || []).length,
+                                     zs: (t.zs || []), text: 'W' + (i + 1),
+                                     confirmed: ok, status: t.status || (ok ? '已确认' : '未离开') } });
+        // 走势线：细而克制——它是高层抽象，不该盖过 K 线；靠端点与 W 标签表达分段。
+        // 盘整用虚线，与趋势（实线）区分。
+        ctx.setLineDash(ok ? [] : [6, 4]);
+        ctx.strokeStyle = lineOf(t);
+        ctx.lineWidth = ok ? 1.8 : 1.4;
+        ctx.beginPath();
+        pts.forEach((p, k) => (k ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (pts.length >= 2) {
+          const q1 = pts[pts.length - 1], q0 = pts[pts.length - 2];
+          const dx = q1.x - q0.x, dy = q1.y - q0.y, dl = Math.hypot(dx, dy);
+          if (dl > 3) {
+            const ux = dx / dl, uy = dy / dl, az = Math.max(5, Math.min(9, fs));
+            ctx.beginPath();
+            ctx.moveTo(q1.x, q1.y);
+            ctx.lineTo(q1.x - ux * az - uy * az * 0.45, q1.y - uy * az + ux * az * 0.45);
+            ctx.lineTo(q1.x - ux * az + uy * az * 0.45, q1.y - uy * az - ux * az * 0.45);
+            ctx.closePath();
+            ctx.fillStyle = lineOf(t); ctx.fill();
+          }
+        }
+        // 端点小圆：走势的起止就是分界点
+        ctx.fillStyle = lineOf(t);
+        for (const p of [pts[0], pts[pts.length - 1]]) {
+          if (p.x < -4 || p.x > plotW + 4) continue;
+          ctx.beginPath(); ctx.arc(p.x, p.y, 1.7, 0, Math.PI * 2); ctx.fill();
+        }
+        // 标签 W1涨 / W2跌 / W3盘↑：取走势在可视区内的中点，按折线插值定位，避开上一个标签
+        const xa = Math.max(0, pts[0].x), xb = Math.min(plotW, pts[pts.length - 1].x);
+        if (xb - xa < fs * 2.2) continue;
+        const xm = (xa + xb) / 2;
+        if (xm - lastLabelX < fs * 3.4) continue;
+        let ym = pts[0].y;
+        for (let k = 1; k < pts.length; k++) {
+          if (pts[k].x >= xm) {
+            const seg = pts[k].x - pts[k - 1].x;
+            const r = seg > 1e-6 ? (xm - pts[k - 1].x) / seg : 0;
+            ym = pts[k - 1].y + (pts[k].y - pts[k - 1].y) * r;
+            break;
+          }
+        }
+        const typeTxt = t.kind === 'trend'
+          ? (t.dir === 'up' ? '上涨趋势' : t.dir === 'down' ? '下跌趋势' : '趋势')
+          : '盘整';
+        const txt = 'W' + (i + 1) + typeTxt + (ok ? '' : '·当前·未离开');
+        ctx.font = `700 ${fs}px -apple-system,sans-serif`;
+        const tw = ctx.measureText(txt).width;
+        const bw = tw + 8, bh = fs + 5;
+        // 放在折线下方：段序号固定在线段中点上方，两者同 x 时上下错开，不会叠成「W9」
+        let bx = xm - bw / 2, by = ym + 7;
+        if (by + bh > mainH - 1) by = ym - bh - 7;
+        if (by < 1) by = 1;
+        bx = Math.max(1, Math.min(plotW - bw - 1, bx));
+        by = Math.max(1, Math.min(mainH - bh - 1, by));
+        // 避开已经画好的「中枢区间·质量·拉力」文字（zsLabelBoxes 里是它们的占位），
+        // 否则 W1 会被「Z1 · 16.09–16.26 · 质1.1万」整条盖住
+        for (let guard = 0; guard < 4; guard++) {
+          const hit = zsLabelBoxes.some(o => bx < o.x2 && bx + bw > o.x1 && by < o.y2 && by + bh > o.y1);
+          if (!hit) break;
+          by = Math.min(mainH - bh - 1, by + bh + 2);
+        }
+        ctx.fillStyle = '#0b0e14';
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = lineOf(t);
+        ctx.lineWidth = 1;
+        ctx.setLineDash(ok ? [] : [3, 2]);
+        ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+        ctx.setLineDash([]);
+        ctx.fillStyle = colOf(t);
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(txt, bx + bw / 2, by + bh / 2 + 0.5);
+        // 标签占位，后面的动力/买卖点文字会避开
+        zsLabelBoxes.push({ x1: bx - 1, x2: bx + bw + 1, y1: by - 1, y2: by + bh + 1 });
+        // 标签框补进已登记的命中项（线细，命中带放宽到 ±6px）
+        const hb = trendHitBoxes[trendHitBoxes.length - 1];
+        if (hb) { hb.x1 = bx - 1; hb.x2 = bx + bw + 1; hb.y1 = by - 1; hb.y2 = by + bh + 1; hb.info.text = txt; }
+        lastLabelX = xm;
+      }
+      ctx.restore();
+    }
+  }
+
+  // ---------- 分型标记 ----------
+  function drawFractals(fractals, merged, start, end, cw, xAt, y, plotW, mainH) {
+    if (fractals.length && cw >= 0.55 && (showFrac || showBad || showPend)) {
+      const size = Math.min(5.5, Math.max(2.6, cw * 0.55));
+      // 集合按数组引用缓存（见 _endIdxCache 声明处）：结构没重算就直接复用。
+      const C = _endIdxCache;
+      if (C.strokes !== strokes) { C.strokes = strokes; C.valid = new Set((strokes || []).map(s => s.i)); }
+      if (C.pend !== pendingBi) { C.pend = pendingBi; C.pendSet = new Set((pendingBi || []).map(s => s.i)); }
+      const validIdx = C.valid, pendIdx = C.pendSet;
+      let l0 = 0, h0 = fractals.length;
+      while (l0 < h0) {
+        const mid = (l0 + h0) >> 1;
+        if (merged[fractals[mid].i].e < start - 1) l0 = mid + 1; else h0 = mid;
+      }
+      for (let k = l0; k < fractals.length; k++) {
+        const f = fractals[k];
+        if (merged[f.i].s > end + 1) break;
+        const mf = merged[f.i];
+        if (!mf) continue;
+        const cx = (xAt(mf.s) + xAt(mf.e) + cw) / 2;
+        if (cx < -6 || cx > plotW + 6) continue;
+        const isTop = f.kind === 'top';
+        const yRef = isTop ? y(mf.h) : y(mf.l);
+        const r = Math.max(1.15, Math.min(3.4, size * 0.62));
+        const cy = Math.max(2.5, Math.min(mainH - 2.5, isTop ? yRef - r - 1.2 : yRef + r + 1.2));
+        const tone = isTop ? '242,176,61' : '69,200,216';
+
+        if (validIdx.has(f.i)) {
+          if (showFrac) {
+            ctx.fillStyle = `rgba(${tone},.92)`;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (pendIdx.has(f.i)) {
+          if (showPend) {
+            // 空心圈：分型形态已成立、等待成笔确认（下一步要么成笔、要么被新极值否定）
+            ctx.strokeStyle = `rgba(${tone},.95)`;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r * 1.15, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        } else if (showBad) {
+          const s = r * 1.5;
+          ctx.strokeStyle = 'rgba(240,86,74,.95)';
+          ctx.lineWidth = 1.3;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(cx - s, cy - s); ctx.lineTo(cx + s, cy + s);
+          ctx.moveTo(cx - s, cy + s); ctx.lineTo(cx + s, cy - s);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  // ---------- 线段中枢 ----------
+  function drawSegZs(segZsDraw, segments, segBis, merged, xAt, cw, y, plotW, mainH, zsInfo) {
+    if (showSegZs && segZsDraw.length) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+      for (let zi = 0; zi < segZsDraw.length; zi++) {
+        const z = segZsDraw[zi];
+        const st = zsState(z);
+        const meta = ZS_STATE_META[st] || ZS_STATE_META.plain;
+        const stopB = (z.stopBi != null) ? z.stopBi : (z.endBi + 1);
+        const sa = strokes[z.startBi], eb = strokes[stopB];
+        if (!sa || !eb) continue;          // 段/笔序列与 strokes 的索引偶尔会对不上（数据源根数不同），先挡一下
+const ms = merged[sa.i], me = merged[eb.i];        
+        if (!ms || !me) continue;
+        const x1 = xAt(ms.s), x2 = xAt(me.e) + cw;
+        if (x2 < 0 || x1 > plotW) continue;
+        const yt = y(z.ZG), yb = Math.max(yt + 1.5, y(z.ZD));
+        // 合并中枢（60课中枢扩展）：核心 [ZD,ZG] 仍是首个中枢的三段区间，后面那些段只是「回到区间内震荡」，
+        // 画成虚框标出完整波动范围，并在框上写清核心段——否则看起来像是「三十几段都属于这个中枢」。
+        // 九段延伸（29课）同样标 ext，但没有额外的 GG/DD 范围，不画虚框。
+        const ext = !!z.up || !!z.lv2, mrg = (z.subCount || 1) > 1;
+        if (mrg && z.GG > z.ZG) {
+          const yrT = y(z.GG), yrB = y(z.DD);
+          ctx.fillStyle = 'rgba(155,89,255,0.05)';
+          ctx.fillRect(x1, yrT, x2 - x1, yrB - yrT);
+          ctx.strokeStyle = 'rgba(255,153,77,0.36)';
+          ctx.setLineDash([4, 3]); ctx.lineWidth = 1;
+          ctx.strokeRect(x1 + 0.5, yrT + 0.5, x2 - x1 - 1, yrB - yrT - 1);
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = ext ? 'rgba(155,89,255,0.17)' : 'rgba(155,89,255,0.13)';
+        ctx.fillRect(x1, yt, x2 - x1, yb - yt);
+        ctx.strokeStyle = meta.border;
+        ctx.lineWidth = meta.lw;
+        ctx.strokeRect(x1 + 0.5, yt + 0.5, x2 - x1 - 1, yb - yt - 1);
+        // 核心三段加粗：段中枢动辄十几二十段，粗线单独框出决定 [ZG,ZD] 的头三段
+        if (z.idxStart != null && segments[z.idxStart] && segments[z.idxStart + 2]) {
+          const sg0 = segments[z.idxStart], sg2 = segments[z.idxStart + 2];
+          const b0 = segBis[sg0.start], b2 = segBis[sg2.end];
+          if (b0 && b2 && merged[b0.s] && merged[b2.e]) {
+            const cx1 = xAt(merged[b0.s].s), cx2 = xAt(merged[b2.e].e) + cw;
+            if (cx2 > cx1 + 2 && cx1 < plotW && cx2 > 0) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(222,203,255,.96)';
+              ctx.lineWidth = 2.4;
+              ctx.strokeRect(cx1 + 1, yt + 1, cx2 - cx1 - 2, Math.max(2, yb - yt - 2));
+              ctx.restore();
+            }
+          }
+        }
+        // 价格区间 · 质量 · 拉力/推力（段中枢用淡紫；最新中枢用实时离开段）
+        const lvo2 = (z === segZs[segZs.length - 1] && curState && curState.seg && curState.seg.zp) ? curState.seg.zp.out : null;
+        zsHitBoxes.push({
+          x1: Math.max(0, x1), x2: Math.min(plotW, x2), y1: Math.min(yt, yb), y2: Math.max(yt, yb),
+          z, i: zi, isBi: false, alg: showZsExpand ? '扩张升级' : (showZsUp9 ? '九段升级' : '不升级'), state: st,
+        });
+        const lb2 = zsInfo(z, Math.max(0, x1), Math.min(plotW, x2), yt, yb, 'rgba(196,168,255,.92)', 9, lvo2,
+               'S' + (zi + 1) + (mrg ? '×' + z.subCount : ''), meta.color);
+        drawZsState(ctx, z, x1, x2, yt, yb, lb2 ? lb2.x2 : x1);
+        if (mrg || (z.extLen || 0) >= 9) {
+          const cs = (z.idxStart != null ? z.idxStart + 1 : '?');
+          const ce = (z.idxStart != null ? z.idxStart + 3 : '?');
+          const txt = '核心段' + cs + '-' + ce;
+          ctx.font = '9px -apple-system,sans-serif';
+          ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+          if (x2 - x1 > ctx.measureText(txt).width + 6) {
+            ctx.fillStyle = 'rgba(196,168,255,.9)';
+            ctx.fillText(txt, x1 + 3, y(z.GG) + 2.5);
+          }
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  // ---------- 笔中枢 ----------
+  // zsInfo 是 drawScene 里的局部闭包（负责标签排版与占位），所以由调用方传进来。
+  function drawBiZs(biZsDraw, strokes, merged, xAt, cw, y, plotW, mainH, zsInfo, curState) {
+    if (showBiZs && biZsDraw.length) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+      for (let zi = 0; zi < biZsDraw.length; zi++) {
+        const z = biZsDraw[zi];
+        const st = zsState(z);
+        const meta = ZS_STATE_META[st] || ZS_STATE_META.plain;
+        const stopB = (z.stopBi != null) ? z.stopBi : (z.endBi + 1);
+        const sa = strokes[z.startBi], eb = strokes[stopB];
+        if (!sa || !eb) continue;          // 段/笔序列与 strokes 的索引偶尔会对不上（数据源根数不同），先挡一下
+const ms = merged[sa.i], me = merged[eb.i];        
+        if (!ms || !me) continue;
+        const x1 = xAt(ms.s), x2 = xAt(me.e) + cw;
+        if (x2 < 0 || x1 > plotW) continue;
+        const yt = y(z.ZG), yb = Math.max(yt + 1.5, y(z.ZD));   // 零宽中枢（一个价位）也要看得见
+        // 合并中枢（60课：与前一中枢区间重叠 → 走势回到原中枢，属同一中枢的延伸）：
+        // 核心 [ZD,ZG] 沿用首个中枢（区间由前三个 Z 段确定，延伸不改变它），
+        // GG/DD 虚框画合并后的完整波动范围。
+        // ext  = 已升级（60课合并 或 延伸超过 9 段）
+        // mrg  = 确由多个中枢并成（才需要 GG/DD 虚框；九段升级没有额外的波动范围）
+        const ext = !!z.up || !!z.lv2, mrg = (z.subCount || 1) > 1;
+        if (mrg && z.GG > z.ZG) {
+          const yrT = y(z.GG), yrB = y(z.DD);
+          ctx.fillStyle = 'rgba(76,141,255,0.06)';
+          ctx.fillRect(x1, yrT, x2 - x1, yrB - yrT);
+          ctx.strokeStyle = 'rgba(255,153,77,0.36)';
+          ctx.setLineDash([4, 3]); ctx.lineWidth = 1;
+          ctx.strokeRect(x1 + 0.5, yrT + 0.5, x2 - x1 - 1, yrB - yrT - 1);
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = ext ? 'rgba(76,141,255,0.26)' : 'rgba(76,141,255,0.18)';
+        ctx.fillRect(x1, yt, x2 - x1, yb - yt);
+        ctx.strokeStyle = meta.border;
+        ctx.lineWidth = meta.lw;
+        ctx.strokeRect(x1 + 0.5, yt + 0.5, x2 - x1 - 1, yb - yt - 1);
+        // 核心三笔加粗：中枢延伸/合并后框会拉得很长，用粗线单独框出真正决定 [ZG,ZD] 的头三笔，
+        // 其余延伸段保持细线——一眼能看出这个框是「哪三笔搭出来的」。
+        if (z.startBi != null && z.startBi + 3 < strokes.length) {
+          const k0 = merged[strokes[z.startBi].i], k3 = merged[strokes[z.startBi + 3].i];
+          if (k0 && k3) {
+            const cx1 = xAt(k0.s), cx2 = xAt(k3.s) + cw;
+            if (cx2 > cx1 + 2 && cx1 < plotW && cx2 > 0) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(185,220,255,.95)';
+              ctx.lineWidth = 2.4;
+              ctx.strokeRect(cx1 + 1, yt + 1, cx2 - cx1 - 2, Math.max(2, yb - yt - 2));
+              ctx.restore();
+            }
+          }
+        }
+        // 价格区间 · 质量 · 拉力/推力（最新中枢用实时离开段）
+        const lvo = (z === biZs[biZs.length - 1] && curState && curState.bi && curState.bi.zp) ? curState.bi.zp.out : null;
+        // 整个矩形（含延伸段）都登记命中框：标签只落在左边一小块，延伸区内悬停也要出卡
+        zsHitBoxes.push({
+          x1: Math.max(0, x1), x2: Math.min(plotW, x2), y1: Math.min(yt, yb), y2: Math.max(yt, yb),
+          z, i: zi, isBi: true, alg: showZsExpand ? '扩张升级' : (showZsUp9 ? '九段升级' : '不升级'), state: st,
+        });
+        const lb = zsInfo(z, Math.max(0, x1), Math.min(plotW, x2), yt, yb, 'rgba(150,200,255,.92)', 9, lvo,
+               'Z' + (zi + 1), meta.color);
+        drawZsState(ctx, z, x1, x2, yt, yb, lb ? lb.x2 : x1);
+      }
+      ctx.restore();
+    }
+  }
+
+
+  // ---------- 日期轴（装饰层） ----------
+  // 轴线横跨全宽、刻度 x 会被 clamp 到 [20, plotW-20] 并按像素间距剔除——
+  // 平移后贴图里的位置与剔除结果都会错，所以整段放在装饰遍跟着重画。
+  function drawDateAxis(vis, start, end, cw, xAt, plotW, totalH) {
+    if (_chromeOn()) {
+      ctx.strokeStyle = '#161c25'; ctx.beginPath();
+      ctx.moveTo(0, totalH + 0.5); ctx.lineTo(plotW, totalH + 0.5); ctx.stroke();
+    }
+    const labelCount = Math.max(2, Math.min(6, Math.floor(plotW / 70)));
+    const spanDays = (end - start);
+    const every = Math.max(1, Math.round(view.count / labelCount));
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#66707f';
+    let lastLabelX = -999;
+    const withYear = spanDays > 160;
+    if (_chromeOn()) for (let i = 0; i < vis.length; i++) {
+      const gIdx = start + i;
+      if (gIdx % every !== 0 && i !== 0) continue;
+      let x = xAt(gIdx) + cw / 2;
+      x = Math.max(20, Math.min(plotW - 20, x));
+      if (x - lastLabelX < 54) continue;
+      lastLabelX = x;
+      const d = vis[i].d;
+      let txt;
+      if (isMinPeriod()) {
+        // 分钟线：显示 MM/DD HH:MM
+        txt = d.slice(5, 10).replace('-', '/') + ' ' + d.slice(11, 16);
+      } else {
+        txt = withYear ? d.slice(2, 7).replace('-', '/') : d.slice(5).replace('-', '/');
+      }
+      ctx.fillText(txt, x, totalH + 11);
+    }
+  }
+
+  // ---------- 最新价虚线（装饰层） ----------
+  // 只保留虚线，不画价签；价格优先取全局实时快照，缺少时退回最后一根完整 K 线收盘，
+  // 每次重绘 / 实时报价变化都按当前最新价重算 y，平移历史时超出当前纵轴范围则不画。
+  function drawLastPrice(y, plotW, mainH) {
+    const live = Number(livePx);
+    const last = bars.length ? Number(bars[bars.length - 1].c) : 0;
+    const px = (Number.isFinite(live) && live > 0) ? live : last;
+    if (!(px > 0)) return;
+    const ly = Math.round(y(px)) + 0.5;
+    if (ly < 0 || ly > mainH) return;
+    ctx.save();
+    ctx.setLineDash([2, 4]); ctx.strokeStyle = 'rgba(120,140,170,.5)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(plotW, ly); ctx.stroke();
+    ctx.restore();
+  }
+
+  // ---------- 可视区间的最高价 / 最低价（装饰层） ----------
+  // 通达信手机版的做法：不拉横线，价格直接写在「创出这个极值的那根 K 线」旁边，
+  // 平移缩放时跟着那根走。横线会横穿整张图，压住均线、中枢框和背驰连线，
+  // 而一个数字贴在自己的 K 线上就能说清「这一段看到的顶和底各是多少」
+  // （2026-11-21 按用户要求去掉虚线）。右轴价签也一并去掉：同一个价格在图里写一次就够，
+  // 轴上再挂一个只是重复。hi/lo 每帧按可见 K 线重算，不做缓存。
+  function drawRangeHiLo(vis, start, xAt, cw, y, plotW, mainH, hi, lo) {
+    if (!Number.isFinite(hi) || !Number.isFinite(lo) || hi <= lo) return;
+    // 极值可能落在多根上（双顶 / 双底），取最靠右的那根：它离最新价最近，
+    // 观感和「当前这一段的高点」一致，也不会把标注丢到屏幕外的老数据上。
+    let iHi = -1, iLo = -1;
+    for (let i = 0; i < vis.length; i++) {
+      const b = vis[i];
+      if (b.h >= hi - 1e-9) iHi = i;
+      if (b.l <= lo + 1e-9) iLo = i;
+    }
+    if (iHi < 0 && iLo < 0) return;
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+    ctx.font = '10px -apple-system,sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+    // 标注一律「让开那根 K 线」：横向优先写在极值右侧，右边放不下就写左侧，
+    // 纵向沿极值价（顶价往上、底价往下）偏 4px，贴边时向内侧翻。
+    // v85 之前是按 K 线中心居中、纵向 ±9px 直接压在实体上，用户反馈「标签盖住 K 线」。
+    const tag = (idx, v, above) => {
+      if (idx < 0) return;
+      // xAt 收的是「整段数据里的绝对序号」，vis 是可见切片，所以要加回 start
+      const cx = xAt(start + idx) + cw / 2;                // 极值那根 K 线的中心
+      const py = y(v);
+      const txt = formatPrice(v);
+      const tw = ctx.measureText(txt).width;
+      const bw = tw + 6, bh = 14;
+      const GAP = 4;
+      const barHalf = Math.max(cw / 2, 1.5);               // 那根 K 实体/影线的半宽
+      // 纵向：顶价写在影线上方、底价写在下方，都留 4px 间隙；贴边就夹住不外溢
+      // （不再翻面：翻面会直接压回 K 线上，正是「标签盖住 K 线」的由来）
+      let ty = above ? py - GAP - bh / 2 : py + GAP + bh / 2;
+      ty = Math.max(bh / 2 + 2, Math.min(mainH - bh / 2 - 2, ty));
+      // 横向：先试右侧（cx + 半宽 + 间隙 + 整个标签），放不下就挪到左侧
+      let tx;
+      if (cx + barHalf + GAP + bw <= plotW - 2) tx = cx + barHalf + GAP + bw / 2;
+      else tx = cx - barHalf - GAP - bw / 2;
+      // 两侧都放不下（极值贴边 + 长价格）才退回居中，但优先保证不出绘图区
+      if (tx - bw / 2 < 2) tx = Math.min(plotW - bw / 2 - 2, cx + barHalf + GAP + bw / 2);
+      tx = Math.max(bw / 2 + 2, Math.min(plotW - bw / 2 - 2, tx));
+      // 半透明底衬 + 细边：压在均线/中枢框上也读得清，但面积比原来小一圈
+      ctx.fillStyle = 'rgba(11,14,20,.78)';
+      roundRect(tx - bw / 2, ty - bh / 2, bw, bh, 3);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(120,140,170,.42)';
+      ctx.lineWidth = 1;
+      roundRect(tx - bw / 2 + 0.5, ty - bh / 2 + 0.5, bw - 1, bh - 1, 3);
+      ctx.stroke();
+      ctx.fillStyle = '#c7d3e6';
+      ctx.fillText(txt, tx, ty);
+    };
+    tag(iHi, hi, true);
+    tag(iLo, lo, false);
+    ctx.restore();
+  }
+
+  // ---------- 账本成交标注（仅从「历史交易记录」定位过来后显示） ----------
+  // 和缠论买卖点是两套东西：这里画的是「这个账户实际在哪天成交」，红▲买 / 绿▼卖 + 账户字。
+  function drawLedgerMarks(vis, start, xAt, cw, y, plotW, mainH) {
+    if (!ledgerMarkOn || !ledgerTrades) return;
+    const it = ledgerIndex[lastCode];
+    if (!it || !it.byDate) return;
+    const barOf = {};
+    for (let k = 0; k < vis.length; k++) {
+      const b = vis[k];
+      if (b && b.d) barOf[String(b.d).slice(0, 10)] = start + k;
+    }
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+    ctx.textBaseline = 'middle';
+    const used = { B: [[], [], []], S: [[], [], []] };
+    for (const d of Object.keys(it.byDate).sort()) {
+      const idx = barOf[d];
+      if (idx === undefined) continue;
+      const b = vis[idx - start];
+      if (!b) continue;
+      const list = it.byDate[d];
+      for (let j = 0; j < list.length; j++) {
+        const t = list[j];
+        const buy = t.s === 'B';
+        const cx = xAt(idx) + cw / 2 + (j - (list.length - 1) / 2) * 8;
+        if (cx < -20 || cx > plotW + 20) continue;
+        const base = buy ? y(b.l) : y(b.h);
+        if (!Number.isFinite(base) || base < -8 || base > mainH + 8) continue;
+        const color = buy ? '#f04438' : '#12b76a';
+        const label = String(t.an || '账') + (buy ? '买' : '卖');
+        const showText = cw >= 1.6;
+        ctx.font = '9px -apple-system,sans-serif';
+        const tw = showText ? ctx.measureText(label).width : 0;
+        const half = showText ? tw / 2 + 8 : 4;
+        let placed = false;
+        for (let r = 0; r < 3 && !placed; r++) {
+          const yy = buy ? base + 13 + r * 12 : base - 13 - r * 12;
+          if (yy < 7 || yy > mainH - 7) continue;
+          const slots = used[t.s][r];
+          let hit = false;
+          for (let q = 0; q < slots.length; q += 2) {
+            if (cx - half < slots[q + 1] && cx + half > slots[q]) { hit = true; break; }
+          }
+          if (hit) continue;
+          slots.push(cx - half, cx + half);
+          placed = true;
+          const my = buy ? yy + 8 : yy - 8;
+          ctx.beginPath();
+          ctx.moveTo(cx, my - 3.5); ctx.lineTo(cx + 4, my + 3.5); ctx.lineTo(cx - 4, my + 3.5);
+          ctx.closePath();
+          ctx.fillStyle = color; ctx.fill();
+          if (showText) {
+            const lx = Math.max(tw / 2 + 3, Math.min(plotW - tw / 2 - 3, cx));
+            ctx.fillStyle = 'rgba(11,14,20,.72)';
+            roundRect(lx - tw / 2 - 2, yy - 6.5, tw + 4, 13, 2); ctx.fill();
+            ctx.fillStyle = color;
+            ctx.textAlign = 'center';
+            ctx.fillText(label, lx, yy);
+          }
+          // 刚点的那一笔：白圈高亮，一眼看出定位到了哪笔成交
+          const focusHit = d === ledgerFocusDate
+            && (!ledgerFocusTime || !t.tm || t.tm.slice(0, 5) === ledgerFocusTime.slice(0, 5));
+          if (focusHit) {
+            ctx.beginPath(); ctx.arc(cx, my, 8, 0, Math.PI * 2);
+            ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.stroke();
+          }
+        }
+        if (!placed) {
+          ctx.beginPath();
+          ctx.arc(cx, buy ? base + 10 : base - 10, 2, 0, Math.PI * 2);
+          ctx.fillStyle = color; ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------- 线段（尚未确认的兜底段用虚线） ----------
+  function drawSeg(merged, segBis, segments, xAt, cw, y, plotW, mainH) {
+  if (showSeg && segments.length) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+    ctx.strokeStyle = 'rgba(245,166,35,.95)';
+    ctx.lineWidth = 2.8;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const seg of segments) {
+      const a = segBis[seg.start], b = segBis[seg.end];
+      const ma = a && merged[a.s], mb = b && merged[b.e];
+      if (!ma || !mb) continue;
+      const x1 = (xAt(ma.s) + xAt(ma.e) + cw) / 2;
+      const y1 = a.dir === 'up' ? y(ma.l) : y(ma.h);
+      const x2 = (xAt(mb.s) + xAt(mb.e) + cw) / 2;
+      const y2 = b.dir === 'up' ? y(mb.h) : y(mb.l);
+      if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
+      // prov 表示该段终点尚未得到理论确认；无论它是否位于序列末端，都用虚线提示
+      const prov = !!seg.prov;
+      if (prov) { ctx.setLineDash([6, 4]); ctx.strokeStyle = 'rgba(245,166,35,.62)'; }
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (prov) { ctx.setLineDash([]); ctx.strokeStyle = 'rgba(245,166,35,.95)'; }
+    }
+    ctx.restore();
+  }
+  }
+
+  // ---------- 成交量子图（原名「成交额子图」） ----------
+  // 量程按「当前可视区间」的最大值自适应。口径是成交量（股）：
+  // 缠论里量能参与力度、背驰、中枢质量 M，用的都是 V；成交额 = 价 × 量，
+  // 同一段走势在 8 元和 80 元的票上差十倍，跨品种比不了。
+  // 只有数据源确实没给成交量时才退到成交额，并在标题上写明口径。
+  function drawAmountPanel(vis, start, cw, xAt, plotW, mainH, volH, totalH) {
+    const volTop = mainH, volBot = mainH + volH;
+    // 副图右轴（x=plotW）与上下分隔线（横跨全宽）：都是固定像素坐标 → 装饰遍
+    if (_chromeOn()) {
+    ctx.strokeStyle = '#1a2029'; ctx.beginPath();
+    ctx.moveTo(plotW + 0.5, mainH); ctx.lineTo(plotW + 0.5, totalH + 0.5); ctx.stroke();
+    ctx.strokeStyle = '#161c25'; ctx.beginPath();
+    ctx.moveTo(0, volTop + 0.5); ctx.lineTo(plotW, volTop + 0.5); ctx.stroke();
+    }
+
+    // 自适应量程：按「当前可视区间」的最大值缩放，而非全历史最大值，
+    // 否则在全历史视图下近期柱子会被历史巨量压扁到只剩一条线，根本看不清。
+    // 以成交量（v，单位股）为默认口径；数据源连量都没有时才退到成交额。
+    let visMaxQty = 0, useAmt = false;
+    for (const b of vis) { const v = b.v || 0; if (v > visMaxQty) visMaxQty = v; }
+    if (visMaxQty <= 0) {
+      for (const b of vis) { const a = b.a || 0; if (a > visMaxQty) visMaxQty = a; }
+      useAmt = visMaxQty > 0;
+    }
+    const volFs = 10;
+    const amtName = useAmt ? '成交额' : '成交量';
+    const amtOf = b => useAmt ? (b.a || 0) : (b.v || 0);
+    const fmtV = useAmt ? fmtAmt : fmtLots;
+
+    if (visMaxQty > 0) {
+      // 「当下」读数先算好：顶部留白要给它让位（两行牌 26px，比原来 10px 的标题高），
+      // 否则可视区里最高的那根柱子会从牌子底下穿出来。
+      const stV = (!useAmt && typeof volNowState === 'function') ? volNowState(start + vis.length - 1) : null;
+      const cardLines = stV ? (volH >= 46 ? 28 : 15) : 0;
+      const padTop = Math.max(Math.round(volFs + 8), cardLines ? cardLines + 6 : 0);
+      const baseY = volBot - 4;                       // 底部留 4px，与 MACD 分割线拉开
+      const usable = Math.max(4, volH - padTop - 5);
+      const bw = Math.max(1, Math.min(cw * 0.62, 9));
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, volTop, plotW, volH); ctx.clip();
+      for (let i = 0; i < vis.length; i++) {
+        const b = vis[i], gIdx = start + i;
+        const a = amtOf(b);
+        if (a <= 0) continue;
+        const cx = xAt(gIdx) + cw / 2;
+        if (cx < -bw || cx > plotW + bw) continue;
+        const hh = Math.max(1, (a / visMaxQty) * usable);
+        ctx.fillStyle = (b.c >= b.o) ? hexA(UP, 0.82) : hexA(DOWN, 0.82);
+        ctx.fillRect(cx - bw / 2, baseY - hh, bw, hh);
+      }
+      // 量程基准线（当前区间最大值）：横跨全宽且 y 由量程决定，属装饰遍
+      if (_chromeOn()) {
+      ctx.strokeStyle = 'rgba(124,135,152,.22)';
+      ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, baseY - usable + 0.5); ctx.lineTo(plotW, baseY - usable + 0.5); ctx.stroke();
+      ctx.setLineDash([]);
+      }
+      ctx.restore();
+
+      // 可视区间左段整段无数据（源数据历史限制）时，在空白处淡提示，避免误以为没渲染
+      let firstNz = -1;
+      for (let i = 0; i < vis.length; i++) { if (amtOf(vis[i]) > 0) { firstNz = i; break; } }
+      if (firstNz > 0) {
+        const x0 = Math.max(0, xAt(start + 1)), x1 = xAt(start + firstNz);
+        if (x1 - x0 > 84) {
+          ctx.font = (volFs - 1) + 'px -apple-system,sans-serif';
+          ctx.fillStyle = 'rgba(124,135,152,.5)';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText('该区间无' + amtName, (x0 + x1) / 2, volTop + volH * 0.6);
+        }
+      }
+
+      // 量程（右上角，固定 x=W-4）与「当下」牌（左上角）：先把量程的宽度量出来，
+      // 牌子可用宽度给它让位，两者不打架。
+      if (_chromeOn()) {
+      const amtTxt = fmtV(visMaxQty);
+      ctx.font = volFs + 'px -apple-system,sans-serif';
+      const atw = ctx.measureText(amtTxt).width;
+      // 「当下」读数：与日志里的「量能用法 → 当下」共用 volNowState，同一根K线不会读出两个数。
+      // 取可视区最后一根（= 右端柱子的位置）；停在最新一根时写「成交量」，往回翻时写那根的日期。
+      if (stV) {
+        const headV = stV.last ? '成交量' : (String(stV.date).slice(5, 10) || '当期');
+        const full1 = headV + ' · ' + stV.grade + ' ' + stV.r5.toFixed(2) + '× · ' + stV.quadShort;
+        const min1 = headV + ' · ' + stV.grade + ' ' + stV.r5.toFixed(2) + '×';
+        const full2 = stV.phaseShort || stV.trTxt;
+        const cardMaxW = Math.max(56, Math.min(plotW - 6, W - 4 - atw - 12));
+        ctx.save();
+        ctx.beginPath(); ctx.rect(0, volTop, plotW, volH); ctx.clip();
+        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.font = '600 10px -apple-system,sans-serif';
+        const l1 = ctx.measureText(full1).width + 12 <= cardMaxW ? full1 : min1;
+        // 矮屏（横屏手机副图只有几十像素）只留第一行，别把柱子糊住
+        const twoLine = volH >= 46;
+        ctx.font = '9px -apple-system,sans-serif';
+        let l2 = full2;
+        if (ctx.measureText(l2).width + 12 > cardMaxW) l2 = stV.phaseShort ? '' : (stV.tr || 0) > 0 ? '量能' + ((stV.tr >= 1.2) ? '走高 ' + Math.round((stV.tr - 1) * 100) + '%' : (stV.tr <= 0.83) ? '走低 ' + Math.round((1 - stV.tr) * 100) + '%' : '平稳') : '';
+        ctx.font = '600 10px -apple-system,sans-serif';
+        const w1 = ctx.measureText(l1).width;
+        ctx.font = '9px -apple-system,sans-serif';
+        const w2 = l2 ? ctx.measureText(l2).width : 0;
+        const useTwo = twoLine && !!l2;
+        const cardW = Math.min(cardMaxW, Math.max(w1, useTwo ? w2 : 0) + 12);
+        const cardH = useTwo ? 28 : 15;
+        const cx0 = 2, cy0 = volTop + 2;
+        ctx.fillStyle = 'rgba(11,14,20,.78)';
+        roundRect(cx0, cy0, cardW, cardH, 4); ctx.fill();
+        ctx.strokeStyle = '#2a3444'; ctx.lineWidth = 0.8; ctx.stroke();
+        ctx.font = '600 10px -apple-system,sans-serif';
+        ctx.fillStyle = stV.gcol;
+        ctx.fillText(l1, cx0 + 6, useTwo ? cy0 + 10 : cy0 + cardH / 2);
+        if (useTwo) {
+          ctx.font = '9px -apple-system,sans-serif'; ctx.fillStyle = '#93a0b3';
+          ctx.fillText(l2, cx0 + 6, cy0 + 20);
+        }
+        ctx.restore();
+      } else {
+        // 没有量（或已退到成交额）时只报名字，不编一个假的量能读数
+        subLabel(amtName, 4, volTop + volFs / 2 + 4, volFs, 'rgba(11,14,20,.92)');
+      }
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(11,14,20,.92)';
+      ctx.fillRect(W - 4 - atw - 3, volTop + 1, atw + 6, volFs + 6);
+      ctx.fillStyle = '#93a0b3';
+      ctx.font = volFs + 'px -apple-system,sans-serif';
+      ctx.fillText(amtTxt, W - 4, volTop + volFs / 2 + 4);
+      }
+    } else if (maxQty > 0 || maxAmount > 0) {
+      if (_chromeOn()) {
+      ctx.fillStyle = '#4d5869'; ctx.font = volFs + 'px -apple-system,sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('当前区间无' + amtName + '数据', plotW / 2, volTop + volH / 2);
+      }
+    } else {
+      if (_chromeOn()) {
+      ctx.fillStyle = '#4d5869'; ctx.font = volFs + 'px -apple-system,sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('无' + amtName + '数据', plotW / 2, volTop + volH / 2);
+      }
+    }
+  }
+
+  // ---------- 笔（已确认实线 / 未确认虚线） ----------
+  // 末尾这一笔的终点分型若已被后续K线破坏，这一笔就不算走完（按虚线画到新极值）：
+  //   · 底分型被跌破 / 顶分型被突破 → 该分型作废，笔的端点要后移；
+  //   · 这时用实线画会让人以为「笔已经确认」，所以降级成虚线（与未确定分型同一套画法）。
+  function drawBi(merged, strokes, xAt, cw, y, plotW, mainH) {
+    _pendBiHit = null;        // 命中段每帧重建（虚线的位置随最新价变）
+    // 笔：连接相邻有效分型（顶↔底交替的折线）
+    // 末尾这一笔的终点分型若已被后续K线破坏，这一笔就不算走完（下面按虚线画到新极值）：
+    //   · 底分型被跌破 / 顶分型被突破 → 该分型作废，笔的端点要后移（原文：分型的最高/最低那根
+    //     必须不被后续走势破坏，否则只是中继）；
+    //   · 这时用实线画这一笔会让人以为「笔已经确认」，和图上标的笔序号、日志里的笔数都对不上，
+    //     所以要降级成虚线（与「确定分型 → 未确定分型」的虚线同一套画法）。
+    let tailOpen = null;
+    if (showBi && strokes.length > 1) {
+      const lf = strokes[strokes.length - 1];
+      const lmm = merged[lf.i];
+      if (lmm) {
+        const base = lf.kind === 'bottom' ? lmm.l : lmm.h;
+        let exPx = null, exK = -1;
+        for (let k = lf.i + 1; k < merged.length; k++) {
+          const mm = merged[k];
+          if (!mm) continue;
+          const v = lf.kind === 'bottom' ? mm.l : mm.h;
+          if (lf.kind === 'bottom' ? v < base : v > base) {
+            if (exPx === null || (lf.kind === 'bottom' ? v < exPx : v > exPx)) { exPx = v; exK = k; }
+          }
+        }
+        if (exPx !== null && exK >= 0) tailOpen = { kind: lf.kind, px: exPx, k: exK };
+      }
+    }
+    if (showBi && strokes.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, plotW, mainH);
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(230,236,245,.82)';
+      ctx.lineWidth = 1.4;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      let started = false;
+      // 终点被破坏的那一笔不画实线（改由下面的虚线接管）
+      const solidN = tailOpen ? strokes.length - 1 : strokes.length;
+      for (let si = 0; si < solidN; si++) {
+        const f = strokes[si];
+        const mf = merged[f.i];
+        if (!mf) continue;
+        const cx = (xAt(mf.s) + xAt(mf.e) + cw) / 2;
+        const cy = f.kind === 'top' ? y(mf.h) : y(mf.l);
+        if (!started) { ctx.moveTo(cx, cy); started = true; }
+        else ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    // 未确认的一笔：从最后一个确定分型画到「被破坏后的新极值」，虚线 + 空心圈
+    if (tailOpen && strokes.length > 1) {
+      const f0 = strokes[strokes.length - 2];
+      const m0 = merged[f0.i], m1 = merged[tailOpen.k];
+      if (m0 && m1) {
+        const x0 = (xAt(m0.s) + xAt(m0.e) + cw) / 2;
+        const y0 = f0.kind === 'top' ? y(m0.h) : y(m0.l);
+        const x1 = (xAt(m1.s) + xAt(m1.e) + cw) / 2;
+        const y1 = y(tailOpen.px);
+        if (x1 > x0 + 0.5) {
+          ctx.save();
+          ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+          ctx.setLineDash([3.5, 3.5]);
+          ctx.strokeStyle = 'rgba(230,236,245,.52)';
+          ctx.lineWidth = 1.2;
+          ctx.lineCap = 'round';
+          _pendBiHit = {
+            // 序号按「笔序列的下一个」算：strokes 是分型数，bis 才是笔数，
+            // 拿 strokes.length 当笔号在个别情况下会跳号（分型比笔多 1 是常态，多 2 就错位）。
+            x0: x0, y0: y0, x1: x1, y1: y1, no: (bis || []).length + 1, kind: f0.kind,
+            fromPx: (f0.kind === 'top' ? m0.h : m0.l), toPx: tailOpen.px,
+            fromD: (bars[m0.e] || {}).d, toD: (bars[m1.e] || {}).d,
+            // 合并K线下标：悬停卡片要和已确认笔用同一套统计（biMetricRows），
+            // 只给像素坐标算不出成交量、换手、平均力度。
+            sM: f0.i, eM: tailOpen.k,
+          };
+          ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.arc(x1, y1, 2.3, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(11,14,20,.9)'; ctx.fill();
+          ctx.strokeStyle = 'rgba(230,236,245,.72)'; ctx.lineWidth = 1.1; ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    // 未确认的最后一笔：一端是**确定的分型**，另一端是**还没确定的分型**，用虚线连。
+    //   缠论里「当下」这一笔正在走，终点未定，所以不能画实线（会跟已确认笔混成一条）；
+    //   终点也不能直接取最后一根K线的价格——那是「现在多少钱」，不是「这一笔要走去哪」：
+    //   下跌笔进行中时最后一根往往是反抽的阳线，连过去会画成一条穿回中段的斜线。
+    //   正确做法是取「端点之后那个方向上的极值」：顶分型之后取后续最低点（正在构筑的底分型），
+    //   底分型之后取后续最高点（正在构筑的顶分型）；若价格反而创出同向新高/新低，
+    //   说明这一笔还在延伸，虚线就指向新的极值点（同一笔的延长，不是新的一笔）。
+    //   终点画一个空心圈＝「这个分型还没被反向一笔确认」。
+    //   tailOpen（末笔终点分型已被破坏）时不走这里：那种情况上面已经按「确定分型 → 新极值」
+    //   画过虚线了，再画一条会变成两条虚线交叉。
+    if (showBi && strokes.length > 1 && !tailOpen) {
+      const lastF = strokes[strokes.length - 1];
+      const lm = merged[lastF.i];
+      if (lm) {
+        const lx = (xAt(lm.s) + xAt(lm.e) + cw) / 2;
+        const ly = lastF.kind === 'top' ? y(lm.h) : y(lm.l);
+        let hi = -Infinity, hiK = -1, lo = Infinity, loK = -1;
+        for (let k = lastF.i + 1; k < merged.length; k++) {
+          const mm = merged[k];
+          if (!mm) continue;
+          if (mm.h > hi) { hi = mm.h; hiK = k; }
+          if (mm.l < lo) { lo = mm.l; loK = k; }
+        }
+        // 虚线方向必须与 lastF 相反：顶分型之后只能去找「正在构筑的底」（后续最低），
+        //   底分型之后只能去找「正在构筑的顶」（后续最高）。
+        //   不能因为「顶还在抬 / 底还在砸」就顺着同方向画到新极值——那会画出「顶→顶」的斜线，
+        //   而一笔的两端必须是顶底交替。同向创出新高/新低意味着这个已确认端点将来会被修正
+        //   （反向那一笔作废、端点后移），但在修正之前，图上只能表达「这一笔还没有反向端点」。
+        let eIdx = -1, ePx = null;
+        if (lastF.kind === 'top') {
+          if (loK >= 0) { eIdx = loK; ePx = lo; }
+        } else {
+          if (hiK >= 0) { eIdx = hiK; ePx = hi; }
+        }
+        if (eIdx >= 0 && ePx != null) {
+          const mm = merged[eIdx];
+          const ex = (xAt(mm.s) + xAt(mm.e) + cw) / 2;
+          if (ex > lx + 0.5) {
+            ctx.save();
+            ctx.beginPath(); ctx.rect(0, 0, plotW, mainH); ctx.clip();
+            ctx.setLineDash([3.5, 3.5]);
+            ctx.strokeStyle = 'rgba(230,236,245,.52)';
+            ctx.lineWidth = 1.2;
+            ctx.lineCap = 'round';
+            _pendBiHit = {
+              x0: lx, y0: ly, x1: ex, y1: y(ePx), no: (bis || []).length + 1, kind: lastF.kind,
+              fromPx: (lastF.kind === 'top' ? lm.h : lm.l), toPx: ePx,
+              fromD: (bars[lm.e] || {}).d, toD: (bars[mm.e] || {}).d,
+              sM: lastF.i, eM: eIdx,
+            };
+            ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(ex, y(ePx)); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath(); ctx.arc(ex, y(ePx), 2.3, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(230,236,245,.62)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+    }
+  }
+
+  // ---------- K 线层 ----------
+  // 先按涨/跌 × 普通/包含收进四条扁平缓冲（stride 5：x, yh, yl, top, hgt），再分四遍批量画。
+  // 普通：影线两批 stroke、实体两批 fillRect；包含：虚线影线两批、半透明实体两批、细描边两批。
+  // 原来包含 K 线是逐根 save/restore + setLineDash + 3 次 stroke，上证 8765 根全览时占约 15ms。
+  function drawCandles(vis, start, cw, bodyW, y, xAt, plotW) {
+    const wickW = Math.max(1, Math.min(cw * 0.16, 1.6));
+    const upF = _kFlat.up, dnF = _kFlat.dn, upI = _kFlat.upInc, dnI = _kFlat.dnInc;
+    upF.length = 0; dnF.length = 0; upI.length = 0; dnI.length = 0;
+    let lastRec = null;                 // 最后一根（当日未走完）单独记下来，批量画完再描一圈
+    for (let i = 0; i < vis.length; i++) {
+      const b = vis[i], gIdx = start + i;
+      const cx = xAt(gIdx) + cw / 2;
+      if (cx < -cw || cx > plotW + cw) continue;
+      const isInc = showInc && (incMask ? incMask.has(gIdx) : !!b.inc);
+      const up = b.c >= b.o;
+      const yo = y(b.o), yc = y(b.c);
+      const yh = y(b.h), yl = y(b.l);
+      let top = Math.min(yo, yc), hgt = Math.max(1, Math.abs(yc - yo));
+      // 最后一根若是「开收几乎相等」的小实体，整根只剩一条影线，放大后尤其看不清。
+      // 给它一个最小 4px 的实体（夹在影线区间内，不夸大价格），画完再描边强调。
+      const isLast = (i === vis.length - 1);
+      if (isLast && hgt < 4) {
+        const hi = Math.min(yh, yl), lo2 = Math.max(yh, yl);
+        hgt = Math.min(4, lo2 - hi);
+        top = Math.max(hi, Math.min((yo + yc) / 2 - hgt / 2, lo2 - hgt));
+      }
+      const rec = [Math.round(cx) + 0.5, yh, yl, top, hgt];
+      if (isLast) lastRec = { rec: rec, up: up, inc: !!isInc };
+      (isInc ? (up ? upI : dnI) : (up ? upF : dnF)).push(rec[0], rec[1], rec[2], rec[3], rec[4]);
+    }
+    ctx.save();
+    ctx.globalAlpha = showMerge ? 0.5 : 1;
+    ctx.lineWidth = wickW;
+    for (const [arr, color] of [[upF, UP], [dnF, DOWN]]) {
+      if (!arr.length) continue;
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      for (let k = 0; k < arr.length; k += 5) {
+        ctx.moveTo(arr[k], arr[k + 1]);
+        ctx.lineTo(arr[k], arr[k + 2]);
+      }
+      ctx.stroke();
+    }
+    for (const [arr, color] of [[upF, UP], [dnF, DOWN]]) {
+      if (!arr.length) continue;
+      ctx.fillStyle = color;
+      // 实体与影线共用同一个「取整后 +0.5」的中心：原实现影线用 round(cx)+0.5、实体用 cx，
+      // 高分屏上两者会差半个像素（宽影线窄实体的柱子上看得出来）。
+      for (let k = 0; k < arr.length; k += 5) {
+        ctx.fillRect(arr[k] - bodyW / 2, arr[k + 3], bodyW, arr[k + 4]);
+      }
+    }
+    ctx.restore();
+    // 包含处理的那批：setLineDash 只设一次，影线按涨跌两色批量描；实体先批量填充再批量描边。
+    if (upI.length || dnI.length) {
+      ctx.save();
+      ctx.setLineDash([3, 2.5]);
+      ctx.lineWidth = wickW;
+      for (const [arr, color] of [[upI, UP], [dnI, DOWN]]) {
+        if (!arr.length) continue;
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        for (let k = 0; k < arr.length; k += 5) {
+          ctx.moveTo(arr[k], arr[k + 1]);
+          ctx.lineTo(arr[k], arr[k + 2]);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      for (const [arr, color] of [[upI, UP], [dnI, DOWN]]) {
+        if (!arr.length) continue;
+        ctx.fillStyle = hexA(color, 0.16);
+        for (let k = 0; k < arr.length; k += 5) {
+          ctx.fillRect(arr[k] - bodyW / 2, arr[k + 3], bodyW, arr[k + 4]);
+        }
+        ctx.strokeStyle = hexA(color, 0.95);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let k = 0; k < arr.length; k += 5) {
+          ctx.rect(arr[k] - bodyW / 2 + 0.5, arr[k + 3] + 0.5, Math.max(0.5, bodyW - 1), Math.max(0.5, arr[k + 4] - 1));
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    // 最新（最后）一根描一圈亮边：放大后画布变高，小实体容易被右侧价签和影线淹没，
+    // 用户反馈就是「放大以后最后一根 K 线看不清」。只描实体轮廓，不改价格含义。
+    if (lastRec && lastRec.rec) {
+      const r = lastRec.rec;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(232,241,255,.92)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(r[0] - bodyW / 2 - 1.5, r[3] - 1.5, bodyW + 3, Math.max(3, r[4] + 3));
+      ctx.restore();
+    }
+  }
+
+  // ---------- MACD 副图（一个图层一个函数：原来这 90 行直接摊在 drawScene 里） ----------
+  // 零轴 → 黄白线之间面积染色 → 柱子（缩柱用棕色）→ DIF/DEA 两条线 → 每簇柱子的面积标注。
+  // 只碰副图的几何量（macdTop/macdBot/macdH）与横轴换算（xAt/cw），不读主图的 y 轴。
+  function drawMacdPanel(vis, start, end, cw, xAt, plotW, macdTop, macdBot, macdH) {
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < vis.length; i++) {
+      const m = macd[start + i];
+      if (m.dif < mn) mn = m.dif;
+      if (m.dea < mn) mn = m.dea;
+      if (m.hist < mn) mn = m.hist;
+      if (m.dif > mx) mx = m.dif;
+      if (m.dea > mx) mx = m.dea;
+      if (m.hist > mx) mx = m.hist;
+    }
+    if (!Number.isFinite(+mn) || !Number.isFinite(+mx) || mn === mx) { mn = -1; mx = 1; }
+    const pad2 = (mx - mn) * 0.1; mn -= pad2; mx += pad2;
+    const my = v => macdBot - ((v - mn) / (mx - mn)) * (macdH - 2);
+    const zero = my(0);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, macdTop, plotW, macdH); ctx.clip();
+    ctx.strokeStyle = '#232b38'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, zero + 0.5); ctx.lineTo(plotW, zero + 0.5); ctx.stroke();
+    // ① DRAWBAND(短, 红, 长, 绿)：黄白线之间的面积染色——差异放大，比两根细线容易看
+    for (let i = 0; i < vis.length; i++) {
+      const m = macd[start + i];
+      const x = xAt(start + i) + cw / 2;
+      const y1 = my(m.dif), y2 = my(m.dea);
+      ctx.fillStyle = m.dif >= m.dea ? 'rgba(240,68,56,.16)' : 'rgba(18,183,106,.16)';
+      ctx.fillRect(x - cw / 2, Math.min(y1, y2), Math.max(1, cw), Math.abs(y1 - y2));
+    }
+    // ② 柱子：正红负绿；缩柱（比前一根短）用棕色——原文「绿柱子明显比前面的要缩短」是背驰的第一眼信号
+    const hbw = Math.max(1, cw * 0.5);
+    for (let i = 0; i < vis.length; i++) {
+      const k = start + i, m = macd[k];
+      const prev = k > 0 ? macd[k - 1].hist : m.hist;
+      const shrinking = (m.hist > 0 && m.hist <= prev) || (m.hist < 0 && m.hist >= prev);
+      const cx = xAt(k) + cw / 2;
+      const yy = my(m.hist);
+      ctx.fillStyle = shrinking ? 'rgba(176,120,58,.85)'
+        : (m.hist >= 0 ? hexA(UP, 0.75) : hexA(DOWN, 0.75));
+      const top = Math.min(zero, yy), hgt = Math.max(1, Math.abs(yy - zero));
+      ctx.fillRect(cx - hbw / 2, top, hbw, hgt);
+    }
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#f5a623'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let i = 0; i < vis.length; i++) {
+      const x = xAt(start + i) + cw / 2, yy = my(macd[start + i].dif);
+      if (i === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = '#4c8dff'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let i = 0; i < vis.length; i++) {
+      const x = xAt(start + i) + cw / 2, yy = my(macd[start + i].dea);
+      if (i === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+    // ③之前：每一簇同向柱标出面积。原文 24 课把「C 段柱子面积 < A 段面积」当判定式，
+    // 图上直接给数值，不用再去目测。只给足宽的簇（>=26px），避免小尺寸下满屏字。
+    const _minAreaW = (cw >= 1.2) ? 18 : 34;   // 缩小时只给长簇，免得满屏重叠
+    if (cw >= 0.8) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, macdTop, plotW, macdH); ctx.clip();
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      let k0 = Math.max(0, start);
+      // 往左找到这一簇的起点（簇可能从屏幕外开始）
+      while (k0 > 0 && (macd[k0 - 1].hist >= 0) === (macd[k0].hist >= 0)) k0--;
+      let drawnArea = 0;
+      while (k0 < end) {
+        const sgn = (macd[k0].hist >= 0) ? 1 : -1;
+        let k1 = k0, sum = 0, peakK = k0, peakV = 0;
+        while (k1 < end && ((macd[k1].hist >= 0) ? 1 : -1) === sgn) {
+          const a = Math.abs(macd[k1].hist);
+          sum += a;
+          if (a > peakV) { peakV = a; peakK = k1; }
+          k1++;
+        }
+        if (sum > 0 && peakK >= start && (k1 - k0) * cw >= _minAreaW && drawnArea < 60) {
+          const x = xAt(peakK) + cw / 2;
+          const yy = my(peakV) + (sgn > 0 ? -9 : 9);
+          const ty = Math.max(macdTop + 9, Math.min(macdBot - 6, yy));
+          const txt = '面积' + (sum >= 1000 ? (sum / 1000).toFixed(1) + 'k'
+            : sum >= 100 ? sum.toFixed(0) : sum >= 10 ? sum.toFixed(1) : sum.toFixed(2));
+          ctx.font = '600 9px -apple-system,sans-serif';
+          ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(11,14,20,.88)';
+          ctx.strokeText(txt, x, ty);
+          ctx.fillStyle = sgn > 0 ? 'rgba(240,100,90,.98)' : 'rgba(40,196,124,.98)';
+          ctx.fillText(txt, x, ty);
+          drawnArea++;
+        }
+        k0 = k1;
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function subLabel(txt, x, y, fs, bg) {
+    const size = fs || 9;
+    ctx.font = size + 'px -apple-system,sans-serif';
+    const w = ctx.measureText(txt).width;
+    ctx.fillStyle = bg || 'rgba(11,14,20,.6)';
+    ctx.fillRect(x - 3, y - (size / 2 + 3), w + 6, size + 6);
+    ctx.fillStyle = '#7c8798';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(txt, x, y);
+  }
+  function fmtAmt(v) {
+    if (!Number.isFinite(+v) || v <= 0) return '--';
+    if (v >= 1e12) return (v / 1e12).toFixed(2) + '万亿';
+    if (v >= 1e8) { const x = v / 1e8; return (x >= 1000 ? Math.round(x).toString() : x.toFixed(x >= 100 ? 0 : 2)) + '亿'; }
+    if (v >= 1e4) { const x = v / 1e4; return (x >= 100 ? Math.round(x).toString() : x.toFixed(1)) + '万';
+    }
+    return Math.round(v).toString();
+  }
+  function fmtVol(v) {
+    if (!Number.isFinite(+v) || v <= 0) return '--';
+    if (v >= 1e8) return (v / 1e8).toFixed(2) + '亿股';
+    if (v >= 1e4) { const x = v / 1e4; return (x >= 100 ? Math.round(x).toString() : x.toFixed(1)) + '万股'; }
+    return Math.round(v).toString();
+  }
+  // 成交量统一按「手」报（1 手 = 100 股）：A 股行情软件（含同花顺区间统计）的成交量单位就是手，
+  // 数据源（腾讯 v）给的是股，所以每次显示都要折一次。三个函数分工：
+  //   fmtLots()      —— 只出手，副图右上角的量程用它（位置窄，不挂括号）
+  //   fmtVolLots()   —— 手 + 括号股数，悬停卡片的指标行用它（股数是 M、换手率的计算单位，留着好对账）
+  //   fmtVol()       —— 只出股，给「不足 1 万手」的零星小量兜底（这时说手反而更绕）
+  const _numCn = v => (v >= 1e8 ? (v / 1e8).toFixed(2) + ' 亿'
+    : v >= 1e4 ? (v / 1e4).toFixed(v / 1e4 >= 100 ? 0 : 1) + ' 万'
+      : Math.round(v).toString());
+  function fmtLots(shares) {
+    if (!Number.isFinite(+shares) || shares <= 0) return '--';
+    const lots = shares / 100;
+    if (lots >= 1e4) return _numCn(lots) + '手';
+    if (lots >= 1) return Math.round(lots) + '手';
+    return fmtVol(shares);
+  }
+  function fmtVolLots(shares) {
+    if (!Number.isFinite(+shares) || shares <= 0) return '';
+    const lots = shares / 100;
+    // 不足 1 万手时不报手数（「860手（8.6万股）」这种两头都很小，写一个就够了）
+    if (lots < 1e4) return fmtVol(shares) + '（' + _numCn(lots) + '手）';
+    return _numCn(lots) + '手（' + _numCn(shares) + '股）';
+  }
+  function formatPrice(p, code) {
+    p = +p;
+    if (!Number.isFinite(p)) return '--';   // B1：接口偶尔给缺字段/空值的 K 线
+    // 三位精度标的（ETF/LOF/可转债等）：无论价位（含 100 元以上的转债/ETF）都固定三位
+    if (priceDp(code) === 3) return p.toFixed(3);
+    // 其余标的保持原有按价位分档的格式不变（两位精度标的显示不受影响）
+    if (Math.abs(p) >= 1000) return p.toFixed(1);
+    if (Math.abs(p) >= 100) return p.toFixed(2);
+    if (Math.abs(p) >= 10) return p.toFixed(2);
+    return p.toFixed(3);
+  }
+  // 透明度档位只有 .16/.5/.75/.82 这么几个，颜色字符串又是逐根 K 线调用的热路径
+  // （MACD 柱、成交量柱每帧上万次），这里按 `hex|a` 记忆化，避免重复 parseInt + 拼串。
+  const _hexACache = new Map();
+  function hexA(hex, a) {
+    const k = hex + '|' + a;
+    let s = _hexACache.get(k);
+    if (s !== undefined) return s;
+    const n = parseInt(hex.slice(1), 16);
+    s = `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+    if (_hexACache.size < 64) _hexACache.set(k, s);
+    return s;
+  }
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // ---------- 交互 ----------
+  const pointers = new Map();
+  let dragStart = null, pinchStart = null, lastTap = 0;
+  let lpTimer = null, lpTriggered = false;   // 长按定时器与触发标记
+  let glideRaf = 0;                          // 平移惯性动画句柄
+  let zoomTipT = null, zoomTipAt = 0;         // 单指缩放提示的收起定时器 / 上次续期时间
+  // 幽灵指针兜底：按住手指时切窗口/系统手势抢走指针，pointerup 可能永远不来，
+  // pointers 里就会残留一个永远删不掉的 id —— 此后 pointermove 的
+  // `if (e.pointerType !== 'mouse' || pointers.size > 0) return;` 会让桌面悬停永久失效。
+  function resetPointers() {
+    pointers.clear(); dragStart = null; pinchStart = null;
+    clearTimeout(lpTimer); lpTimer = null; lpTriggered = false;
+  }
+  window.addEventListener('blur', resetPointers);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) resetPointers(); });
+
+  // 视图状态只读出口：自动化回归与线上排查手势手感时用，不参与任何渲染
+  try {
+    window.__chanView = () => ({
+      start: view.start, count: view.count, total: total,
+      code: (current && current.code) || lastCode, period: currentPeriod,
+    });
+  } catch (e) {}
+
+  // 长按显示 K 线信息浮层
+  // ---------- 力度拾取与分解（hover 学习用） ----------
+  // 鼠标悬停在某笔/段/中枢上时，在信息框里展开它的力度分解，方便对照「标度 / 均力度 / 反抗质量占比 /
+  // 中枢质量 / 拉力推力 / 标度比」逐条看。数据都已在 pw 对象里算好，这里只做「拾取 + 展示」。
+  function prevSameDir(arr, i) {
+    const d = arr[i] && arr[i].dir;
+    if (!d) return null;
+    for (let j = i - 1; j >= 0; j--) if (arr[j].dir === d) return arr[j];
+    return null;
+  }
+  // 同上，但按方向找：进行中的虚线笔/段不在数组里，hit.i 落在数组外，不能用下标版本。
+  function prevSameDirOf(arr, dir) {
+    if (!dir) return null;
+    for (let j = arr.length - 1; j >= 0; j--) if (arr[j] && arr[j].dir === dir) return arr[j];
+    return null;
+  }
+  // 标注文字命中：光标落在「序号/力度/能量」三行上时，直接认这一笔/段。
+  function numHitAt(x, y) {
+    for (let i = numHitBoxes.length - 1; i >= 0; i--) {
+      const b = numHitBoxes[i];
+      if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) return b;
+    }
+    return null;
+  }
+  // 屏幕坐标 → 落在哪一笔/段/中枢
+  function hoverForce(x, y) {
+    if (!total) return null;
+    const nh = numHitAt(x, y);
+    if (nh) {
+      if (nh.isSeg) {
+        if (nh.pend) {
+          const p = segPending;
+          if (p) return { o: { start: p.start, end: p.ext, dir: p.dir, pend: true }, isSeg: true, i: segments.length, pend: true, num: true };
+        }
+        const s = nh.i >= 0 && segments[nh.i];
+        if (s && s.pw) return { o: s, isSeg: true, i: nh.i, num: true };
+      } else {
+        const b = bis[nh.i];
+        if (b && b.pw) return { o: b, isSeg: false, i: nh.i, num: true };
+      }
+    }
+    const idx = barIndexAtX(x);
+    // 中枢优先：光标 x 落进中枢 K 线区间、y 落进 [ZG, ZD] 价格矩形
+    const pickZs = (zs, arr, tagPre) => {
+      for (let zi = zs.length - 1; zi >= 0; zi--) {
+        const z = zs[zi];
+        if (!z || (z.ZD == null && z.ZG == null)) continue;
+        const a0 = arr[z.idxStart], a1 = arr[z.idxEnd];
+        if (!a0 || !a1 || !a0.pw || !a1.pw) continue;
+        const sK = a0.pw.sK, eK = a1.pw.eK;
+        if (idx < sK || idx > eK) continue;
+        const yyZG = gy(z.ZG), yyZD = gy(z.ZD);
+        const top = Math.min(yyZG, yyZD), bot = Math.max(yyZG, yyZD);
+        if (y < top - 2 || y > bot + 2) continue;
+        return { z, tag: tagPre + (zi + 1) + ((z.subCount || 1) > 1 ? '×' + z.subCount : ''), seg: tagPre === 'S', i: zi };
+      }
+      return null;
+    };
+    let zp = null;
+    // 与画面同一套：先按当前选中的中枢算法取整套，再在其内拾取
+    const segZsHit = zsLayerOf(segZsPlain, segZsUp9, segZsExpand);
+    const biZsHit = zsLayerOf(biZsPlain, biZsUp9, biZsExpand);
+    if (showSegZs && segZsHit.length) zp = pickZs(segZsHit, segments, 'S');
+    if (!zp && showBiZs && biZsHit.length) zp = pickZs(biZsHit, bis, 'Z');
+    if (zp) return { kind: 'zs', z: zp.z, tag: zp.tag, seg: zp.seg, i: zp.i, state: zsState(zp.z) };
+    // 笔/段：光标 x 落进结构 K 线区间，取离那根线屏幕 y 最近者（≤14px）
+    const lineY = (sK, eK, y0, y1) => {
+      if (idx < sK || idx > eK || eK <= sK) return null;
+      const t = (idx - sK) / (eK - sK);
+      return y0 + (y1 - y0) * t;
+    };
+    let best = null, bestD = 14;
+    const scan = (arr, isSeg) => {
+      for (let i = arr.length - 1; i >= 0; i--) {
+        const o = arr[i]; if (!o.pw) continue;
+        const m0 = merged[isSeg ? segBis[o.start].s : o.s];
+        const m1 = merged[isSeg ? segBis[o.end].e : o.e];
+        if (!m0 || !m1) continue;
+        const sK = m0.s, eK = m1.s;
+        if (idx < sK || idx > eK) continue;
+        const y0 = isSeg ? (o.dir === 'up' ? gy(m0.l) : gy(m0.h)) : (o.dir === 'up' ? gy(m0.l) : gy(m0.h));
+        const y1 = isSeg ? (o.dir === 'up' ? gy(m1.h) : gy(m1.l)) : (o.dir === 'up' ? gy(m1.h) : gy(m1.l));
+        const ly = lineY(sK, eK, y0, y1);
+        if (ly == null) continue;
+        const d = Math.abs(y - ly);
+        if (d < bestD) { bestD = d; best = { o, isSeg, i }; }
+      }
+    };
+    if (showSeg && segments.length) scan(segments, true);
+    if (showBi && bis.length) scan(bis, false);
+    // 进行中的线段画的是虚线，它不在 segments 里、也没有 pw（还没算动力），上面那趟 scan 扫不到，
+    // 于是「鼠标放在虚线上没有悬停日志」。这里按「起点极值 → 段内极值」这条线与绘制同口径再判一次。
+    if (showSeg && segPending && !best) {
+      const b0p = segBis[segPending.start], bep = segBis[segPending.ext];
+      const m0p = b0p && merged[b0p.s], m1p = bep && merged[bep.e];
+      if (m0p && m1p) {
+        const dirUpP = segPending.dir === 'up';
+        const y0p = gy(dirUpP ? b0p.lo : b0p.hi);
+        let eBarP = null, ePxP = dirUpP ? -Infinity : Infinity;
+        const kEndP = Math.min(bep.e, merged.length - 1);
+        for (let k = b0p.s; k <= kEndP; k++) {
+          const mm = merged[k]; if (!mm) continue;
+          if (dirUpP ? mm.h > ePxP : mm.l < ePxP) { ePxP = dirUpP ? mm.h : mm.l; eBarP = mm; }
+        }
+        if (!eBarP) { eBarP = m1p; ePxP = dirUpP ? m1p.h : m1p.l; }
+        // 与 drawSegPending 保持同一终点价格口径：横坐标取扫描到的极值K线，
+        // 纵坐标取末端笔自身的 hi/lo，避免悬停线与实际绘制虚线错位。
+        const endPxP = dirUpP ? bep.hi : bep.lo;
+        // 绘图端点取合并K线中心；悬停也直接按屏幕横坐标插值，避免把合并K线
+        // 的原始起始下标当作线段端点，导致包含K线较多时命中区域与虚线错位。
+        if (typeof gxAt === 'function' && Number.isFinite(gcw)) {
+          const x1p = (gxAt(m0p.s) + gxAt(m0p.e) + gcw) / 2;
+          const x2p = (gxAt(eBarP.s) + gxAt(eBarP.e) + gcw) / 2;
+          const y1p = gy(endPxP);
+          if (x2p > x1p && x >= x1p && x <= x2p) {
+            const lyp = y0p + (y1p - y0p) * ((x - x1p) / (x2p - x1p));
+            const dp = Math.abs(y - lyp);
+            if (dp < bestD) {
+              best = { o: { start: segPending.start, end: segPending.ext, dir: segPending.dir, pend: true },
+                       isSeg: true, i: segments.length, pend: true };
+              bestD = dp;
+            }
+          }
+        }
+      }
+    }
+    if (best) return { kind: 'bi', o: best.o, isSeg: best.isSeg, i: best.i, pend: !!best.pend };
+    return null;
+  }
+  // 把拾取到的结构转成信息框 HTML（标度 / 均力度 / 反抗质量占比 / 中枢质量 / 拉力推力 / 标度比）
+  // 悬停面板的「区间信息」：起止日期 / 走了几根K线 / 期间成交量 / 价差。
+  // 笔和段的 s/e 都是合并K线下标，必须经 merged[i].s / merged[i].e 映射回原始K线，
+  // 直接用合并下标去取 bars 会算错根数与成交量（合并K线一根本身含多根原始K线）。
+  //
+  // 只算数据，不拼 HTML：中枢卡和笔卡都要这几项，拼法不同（行名/顺序），
+  // 但数字必须出自同一处，否则同一区间在两张卡上能差出几百万。
+  function spanStat(sM, eM) {
+    const B = bars || [], M = merged || [];
+    const a = M[sM], b = M[eM];
+    if (!a || !b) return null;
+    const s = a.s, e = (b.e != null && b.e >= s) ? b.e : (b.s != null ? b.s : s);
+    const d1 = (B[s] && B[s].d) || '', d2 = (B[e] && B[e].d) || '';
+    const n = Math.max(1, e - s + 1);
+    // 成交额仍要算：均价（VWAP = 额 ÷ 量）靠它。但卡片上只显示成交量——
+    // 量的变化才是力度/背驰的基础，而成交额受股价高低影响，同一形态在不同价位的票上没法比。
+    let amt = 0, mv = 0, miss = 0, missV = 0;
+    for (let k = s; k <= e && k < B.length; k++) {
+      const x = B[k]; if (!x) continue;
+      if (x.a > 0) amt += x.a; else miss++;
+      if (x.v > 0) mv += x.v; else missV++;
+    }
+    let hi = -Infinity, lo = Infinity;
+    for (let k = sM; k <= eM && k < M.length; k++) {
+      const x = M[k]; if (!x) continue;
+      if (x.h > hi) hi = x.h;
+      if (x.l < lo) lo = x.l;
+    }
+    const spread = (Number.isFinite(+hi) && Number.isFinite(+lo)) ? hi - lo : NaN;
+    const pct = (Number.isFinite(+spread) && lo > 0) ? spread / lo * 100 : NaN;
+    const amtTxt = amt <= 0 ? '—（数据源未给成交额）'
+      : (amt >= 1e12 ? (amt / 1e12).toFixed(2) + ' 万亿' : fmtMass(amt))
+        + (miss > 0 ? '（' + miss + ' 根缺额）' : '');
+    const volTxt = mv <= 0 ? '—（数据源未给成交量）'
+      : fmtVolLots(mv) + (missV > 0 ? '（' + missV + ' 根缺量）' : '');
+    return { s: s, e: e, d1: d1, d2: d2, n: n, amt: amt, amtTxt: amtTxt,
+      mv: mv, volTxt: volTxt, spread: spread, pct: pct };
+  }
+
+  // 中枢的区间信息：中枢的 idxStart/idxEnd 是「笔/段序号」，笔用 {s,e}（合并下标），
+  // 段用 {start,end}（笔序号），所以要分别映射到笔、再映射到合并K线，最后才到原始K线。
+  function zsStat(z, isSeg) {
+    try {
+      if (!z || z.idxStart == null) return null;
+      if (isSeg) {
+        const a = segments[z.idxStart], b = segments[z.idxEnd] || segments[segments.length - 1];
+        if (!a || !b) return null;
+        const ba = bis[a.start], bb = bis[b.end] || bis[bis.length - 1];
+        if (!ba || !bb) return null;
+        return spanStat(ba.s, bb.e);
+      }
+      const a = bis[z.idxStart], b = bis[z.idxEnd] || bis[bis.length - 1];
+      if (!a || !b) return null;
+      return spanStat(a.s, b.e);
+    } catch (e) { return null; }
+  }
+  // 笔 / 段 / 末笔（待定笔）共用的区间指标行：
+  //   起止 · 走了 · 成交量 · 区间涨幅 · K线数量（合并后）· 最高 · 最低 · 空间幅度（振幅%）·
+  //   均价（VWAP）· 换手 · 平均力度 · 总能量。
+  // 三条路径必须走同一份计算——末笔也是「一笔」，只是终点还没被反向分型确认；
+  // 若给虚线笔另写一套简化版，就会出现「虚线笔没有换手、没有平均力度」这种半张卡，
+  // 而两张卡的数字又对不上（2026-11-21）。
+  //
+  // 口径统一按「同花顺区间统计」那一套（2026-11-21 校准，601808 实测）：
+  //   ① 区间 = 极值所在的原始K线，而不是合并K线覆盖的第一根/最后一根。
+  //      合并K线会把好几根原始K线并成一根，直接拿 mS.s 会把上一笔尾巴算进来
+  //      （601808：多算 10/26、10/27 → 与同花顺的区间量、换手 13.01% vs 10.70% 都对不上）；
+  //   ② 涨幅与振幅的分母都用「区间前一根K线的收盘」（前收），不是区间首日收盘、也不是最低价
+  //      （同花顺：区间涨幅 -6.90%、振幅 13.88% = 1.83 / 13.18；按最低价算会得到 15.1%）。
+  function biMetricRows(sM, eM) {
+    const B = bars || [], M = merged || [];
+    const mS = M[sM], mE = M[eM];
+    const row = (k, v, cls) => `<div class="kr"><span class="kk">${k}</span><span class="kv ${cls || ''}">${v}</span></div>`;
+    if (!mS || !mE) return { pre: '', post: '', nM: 0, hi: NaN, lo: NaN, dP: NaN, dPct: NaN, vwap: NaN, dC: NaN, sR: null, eR: null };
+
+    // 合并后K线数量：原文「平均力度 = 空间幅度 ÷ 合并后K线数量」的分母。
+    const nM = (eM >= sM) ? (eM - sM + 1) : 0;
+    // 全局极值（合并口径）：最高 / 最低 / 空间幅度用
+    let hi = -Infinity, lo = Infinity, hiK = sM, loK = sM;
+    for (let k = sM; k <= eM && M[k]; k++) {
+      const x = M[k];
+      if (x.h > hi) { hi = x.h; hiK = k; }
+      if (x.l < lo) { lo = x.l; loK = k; }
+    }
+    // 这一笔的方向：低点在后 → 向下（起点是顶分型的最高价）
+    const down = loK >= hiK;
+    // 在指定合并K线里找装极值的那根原始K线
+    const rawAt = (m, wantHigh) => {
+      const a = m.s, b = (m.e != null && m.e >= a) ? m.e : a;
+      let best = a, bv = wantHigh ? -Infinity : Infinity;
+      for (let k = a; k <= b && B[k]; k++) {
+        const v = wantHigh ? B[k].h : B[k].l;
+        if (wantHigh ? v > bv : v < bv) { bv = v; best = k; }
+      }
+      return best;
+    };
+    const sR = rawAt(mS, down);      // 向下笔从最高价那根起，向上笔从最低价那根起
+    const eR = rawAt(mE, !down);     // 终点同理
+    const nRaw = Math.max(1, eR - sR + 1);
+
+    // 区间成交量 / 成交额 / 逐根换手 / 均价（只用极值之间那几根原始K线）
+    // 成交额只用于算均价（额 ÷ 量），卡片上不显示：同一形态在 8 元和 80 元的票上成交额差 10 倍，
+    // 拿来比「这段走得费不费钱」没有意义；成交量才是可比的。
+    let mv = 0, amt = 0, miss = 0, missV = 0, hsSum = 0, hsOk = true;
+    for (let k = sR; k <= eR && B[k]; k++) {
+      const x = B[k];
+      if (x.v > 0) mv += x.v; else missV++;
+      if (x.a > 0) amt += x.a; else miss++;
+      if (x.hs > 0) hsSum += x.hs; else hsOk = false;
+    }
+    const dP = (Number.isFinite(+hi) && Number.isFinite(+lo)) ? Math.abs(hi - lo) : NaN;
+    // 前收：区间第一根之前那根的收盘。同花顺的区间涨幅/振幅都以它为基准。
+    const prevC = (sR > 0 && B[sR - 1]) ? B[sR - 1].c : NaN;
+    const cP0 = (B[sR] || {}).c, cP1 = (B[eR] || {}).c;
+    const dC = (Number.isFinite(+cP0) && Number.isFinite(+cP1)) ? (cP1 - cP0) : NaN;
+    // 区间涨幅 = (末收 − 前收) ÷ 前收
+    const chg = (Number.isFinite(+cP1) && prevC > 0) ? (cP1 / prevC - 1) * 100 : NaN;
+    // 振幅 = 空间幅度 ÷ 前收（不是 ÷ 最低价：后者会把振幅放大两三个点）
+    const dPct = (Number.isFinite(+dP) && prevC > 0) ? (dP / prevC * 100) : NaN;
+    const vwap = (mv > 0 && amt > 0) ? amt / mv : (Number.isFinite(+hi) && Number.isFinite(+lo) ? (hi + lo) / 2 : NaN);
+    const hs = hsOk && hsSum > 0 ? hsSum : NaN;
+    const fp = v => (Number.isFinite(+v) ? formatPrice(v) : '—');
+    const dTxt = i => (B[i] && B[i].d ? String(B[i].d).slice(0, 10) : '—');
+
+    const amtTxt = amt <= 0 ? '—（数据源未给成交额）'
+      : (amt >= 1e12 ? (amt / 1e12).toFixed(2) + ' 万亿' : fmtMass(amt))
+        + (miss > 0 ? '（' + miss + ' 根缺额）' : '');
+    const volTxt = mv <= 0 ? '—（数据源未给成交量）'
+      : fmtVolLots(mv) + (missV > 0 ? '（' + missV + ' 根缺量）' : '');
+    const pre = row('起止', dTxt(sR) + ' → ' + dTxt(eR))
+      + row('走了', nRaw + ' 根K线')
+      + row('成交量', volTxt)
+      + row('区间涨幅', Number.isFinite(+chg)
+          ? (chg > 0 ? '+' : '') + chg.toFixed(2) + '%' : '—', chg < 0 ? 'kdown' : 'kup')
+      + row('K线数量', nM + ' 根（合并后）');
+
+    let post = row('最高', fp(hi))
+      + row('最低', fp(lo))
+      + row('空间幅度', Number.isFinite(+dP) ? fmt(dP) + (Number.isFinite(+dPct) ? '（' + dPct.toFixed(1) + '%）' : '') : '—');
+    // 指数没有「流通股本」，腾讯给的成交额是全市场口径：均价 / 换手 / 力度都没有意义，
+    // 与其算出一堆假数字（指数「换手 112%」），不如不显示。
+    const isIdx = (typeof isIndexCode === 'function') && current && isIndexCode(current.code);
+    if (!isIdx && Number.isFinite(+vwap)) post += row('均价', fp(vwap));
+    // 换手率：数据源给了逐根 hs（换手%）就直接累加；没给就用盘口「流通市值」折算股本——
+    // 股本（股）= 流通市值（元）÷ 最新价（元/股），于是区间换手 = 区间成交量 ÷ 股本 × 100。
+    // 实测这套折算和同花顺的换手率同口径（601808：18 根 31689 万股 / 29.6 亿股 = 10.70%）。
+    const qv0 = (typeof INFO_Q !== 'undefined' && INFO_Q && INFO_Q.val
+      && INFO_Q.val.code === ((current && current.code) || '')) ? INFO_Q.val : null;
+    const lastC = (B[B.length - 1] || {}).c;
+    const floatCap = (qv0 && qv0.floatCap > 0) ? qv0.floatCap : 0;
+    const hsEst = (floatCap > 0 && mv > 0 && lastC > 0) ? (mv * lastC / floatCap * 100) : NaN;
+    const hsUse = Number.isFinite(+hs) ? hs : hsEst;
+    const hsSrc = Number.isFinite(+hs) ? '' : (Number.isFinite(+hsEst) ? '（按流通市值折算）' : '');
+    if (!isIdx) post += row('换手', Number.isFinite(+hsUse) ? hsUse.toFixed(2) + '%' + hsSrc : '—（取不到流通市值）');
+    // 平均力度与总能量都用「振幅百分比」这一无量纲量：
+    //   V = 振幅% / K线数量（每根K线平均走出多少个百分点）
+    //   S = 振幅% × K线数量（这段走势累计的百分比能量）
+    // 用百分比而不用元，是为了跨价位、跨品种可比。
+    // 力度 / 总能量是无量纲的百分比，指数照样有意义（背驰比较就靠它），不要一起藏掉
+    if (nM > 0 && Number.isFinite(+dPct)) {
+      post += row('平均力度', (dPct / nM).toFixed(3) + ' %/根');
+      post += row('总能量', (dPct * nM).toFixed(1) + ' %·根');
+    }
+    return { pre, post, nM, hi, lo, dP, dPct, chg, vwap, dC, sR, eR, nRaw, mv, volTxt, amtTxt };
+  }
+
+  // 柱面积取数：区间 =「起笔第一根合并K线 .. 终笔那根合并K线」，与 attachAreaPower 完全一致，
+  // 所以虚线段现算出来的数，和它转成实线后 pw.area 里的数是同一个口径。
+  function areaOfRange(dir, sIdx, eIdx) {
+    const a = merged && merged[sIdx], b = merged && merged[eIdx];
+    if (!a || !b || typeof macd === 'undefined' || !macd) return null;
+    const sK = a.s, eK = b.s;
+    if (!(eK >= sK)) return null;
+    return {
+      area: macdPower({ sK, eK, dir }, macd),
+      n: eK - sK + 1,
+      // 反向柱面积：这一段一根同向柱都没有时（例如反弹全程 DIF 还在 DEA 下方），
+      // 把反向的面积也报出来，读数才不是「0」这么空。
+      opp: macdPower({ sK, eK, dir: dir === 'up' ? 'down' : 'up' }, macd),
+      oppDir: dir === 'up' ? 'down' : 'up',
+    };
+  }
+  // 柱面积几行（原文 24 课「力度」口径）：总量 + 每根均值 + 与前一同向笔/段之比。
+  // 已确认笔/段传 pw.area（与背驰判定同源）；虚线的笔/段还没有 pw，传 areaOfRange 现算——
+  // 两者只差「柱子还会不会继续长」，算法不分叉。
+  function areaRowsHTML(dir, AR, nM, pend, prev) {
+    const rowA = (k, v, cls) => `<div class="kr"><span class="kk">${k}</span><span class="kv ${cls || ''}">${v}</span></div>`;
+    if (!AR || !Number.isFinite(+AR.area)) return '';
+    const area = +AR.area;
+    const na = AR.n > 0 ? AR.n : (nM || 0);
+    // 面积可能真的是 0（这一段涨/跌里一根同向柱都没有，例如反弹时 DIF 仍在 DEA 下方）——
+    // 这是有效读数，不能像以前那样整行不显示，否则卡里会「缺一块」。
+    let h;
+    if (area > 0) {
+      h = rowA('柱面积' + (pend ? '（进行中）' : ''),
+        area.toFixed(2) + '（' + (dir === 'up' ? '红柱' : '绿柱') + '）',
+        dir === 'up' ? 'kup' : 'kdown');
+    } else if (AR.opp > 0) {
+      h = rowA('柱面积' + (pend ? '（进行中）' : ''),
+        '0.00（同向无柱 · 反向 ' + (+AR.opp).toFixed(2) + (AR.oppDir === 'up' ? ' 红柱' : ' 绿柱') + '）');
+    } else {
+      h = rowA('柱面积' + (pend ? '（进行中）' : ''), '0.00');
+    }
+    if (na > 0) h += rowA('柱面积/根', (area / na).toFixed(3));
+    if (prev && prev.pw && typeof macd !== 'undefined' && macd) {
+      // prev 是已确认笔/段：attachAreaPower 已把同向柱面积挂在 pw.area 上，直接用；
+      // 只有极少数对象没有 pw.area 时，才回落到用它的合并K线下标现算。
+      let a0 = (+prev.pw.area > 0) ? +prev.pw.area : 0;
+      if (!a0 && prev.s != null && prev.e != null && merged[prev.s] && merged[prev.e]) {
+        a0 = macdPower({ sK: merged[prev.s].s, eK: merged[prev.e].s, dir: prev.dir }, macd);
+      }
+      if (a0 > 0) {
+        const r = area / a0;
+        h += rowA('柱面积/前同向', r.toFixed(2), r < 1 ? 'kdown' : 'kup');
+      }
+    }
+    return h;
+  }
+  function forceHTML(hit) {
+    const row = (k, v, cls) => `<div class="kr"><span class="kk">${k}</span><span class="kv ${cls || ''}">${v}</span></div>`;
+    if (hit.kind === 'zs') {
+      // 中枢只有一张卡（zsCardHTML）：矩形命中与 pickZs 命中走同一条生成路径，
+      // 否则同一中枢会叠两份（编号还不一致），2026-11-21 用户反馈的「重复」就是这个。
+      return zsCardHTML(hit.z, { isBi: !hit.seg, i: hit.i, state: hit.state });
+    }
+    const o = hit.o, isSeg = hit.isSeg;
+    // 虚线（hit.pend）的 hit.i 落在数组外（= segments.length / bis.length），
+    // 下标版取不到「前同向」，必须按方向从尾部找。
+    const prev = hit.pend ? prevSameDirOf(isSeg ? segments : bis, o.dir)
+      : prevSameDir(isSeg ? segments : bis, hit.i);
+    // 进行中的段还没有 pw（动力只在 confirmed 段上算），面积比不可比——不要拿 NaN 去 toFixed
+    // 区间端点：笔自带 s/e（合并下标）；段要先映射到首末笔，再取合并下标。
+    // 注意必须用 segBis（含末端延伸笔），不能用 bis：末段的最后一笔常是「进行中」的笔，
+    // withPendingTail() 把它的 e 延伸到了最新合并K线，主图 drawSeg() 画的也是 segBis；
+    // 用 bis 会让段卡停在最后一个已确认笔的终点（601808 30分：卡片写 11-18，图上却连到 11-24）。
+    const SB = (typeof segBis !== 'undefined' && segBis && segBis.length) ? segBis : bis;
+    const sM = isSeg ? ((SB[o.start] || {}).s) : o.s;
+    const eM = isSeg ? (((SB[o.end] || SB[SB.length - 1]) || {}).e) : o.e;
+    // 指标行（价差 / K线数量 / 最高 / 最低 / 空间幅度 / 均价 / 换手 / 平均力度 / 总能量）
+    // 与末笔（待定笔）共用 biMetricRows()，口径不会分叉。
+    const met = biMetricRows(sM, eM);
+    const nM = met.nM, hi = met.hi, lo = met.lo;
+    const fp = v => (Number.isFinite(+v) ? formatPrice(v) : '—');
+    // 序号与主图一致：主图标的是「第几笔」从 1 数起，这里 hit.i 是数组下标（从 0 数起）。
+    // 末段（进行中）：把「为什么还叫未确认」写清楚——段本身已经成立，待确认的是「终点」。
+    // 缠论 67 课：线段结束要等它自己的特征序列出现分型；这里直接把元素数与分型状态摊开，
+    // 免得把「终点待确认」误读成「这一笔段还没成段」。
+    const pendRows = () => {
+      const upSeg = o.dir === 'up';
+      const nBi = (o.end != null && o.start != null) ? (o.end - o.start + 1) : 0;
+      const fq = (featSeqs || []).find(f => f && f.pending);
+      const nEl = (fq && fq.std) ? fq.std.length : 0;
+      const nRaw = (fq && fq.raw) ? fq.raw.length : 0;
+      let frac = '数据不足（要 3 个元素才可能成' + (upSeg ? '顶' : '底') + '分型）';
+      if (fq && fq.std && fq.std.length >= 3) {
+        const z = fq.std, a = z[z.length - 3], b = z[z.length - 2], c = z[z.length - 1];
+        const ok = upSeg ? (b.hi > a.hi && b.hi > c.hi) : (b.lo < a.lo && b.lo < c.lo);
+        frac = ok ? ('已出现' + (upSeg ? '顶' : '底') + '分型') : ('未形成' + (upSeg ? '顶' : '底') + '分型');
+      }
+      return row('状态', '已成立（段内 ' + nBi + ' 笔）· 终点 ' + fp(upSeg ? hi : lo) + ' 待确认')
+           + row('特征序列', nEl + ' 个元素（原始 ' + nRaw + ' 笔）· ' + frac
+             + ' → 终点还可能' + (upSeg ? '上移' : '下移'));
+    };
+    let h = `<div class="kft">${isSeg ? '段' : '笔'} #${hit.i + 1} · ${o.dir === 'up' ? '↑' : '↓'}`
+      + (hit.pend ? ' · 末段（终点待确认，可能延伸）' : '') + `</div>`
+      + met.pre
+      + (hit.pend ? pendRows() : '')
+      + met.post;
+    // 本笔/本段的 MACD 柱面积（原文 24 课「力度」的口径：区间内同向柱面积总量，
+    // 向上累加红柱、向下累加绿柱）。已确认的笔/段直接读 pw.area（attachAreaPower 写入，
+    // 与背驰判定里 rArea 的分子分母是同一个数）；进行中的段/笔（虚线、没有 pw）按同一口径现算。
+    const areaNow = (o && o.pw && Number.isFinite(+o.pw.area) && +o.pw.area > 0)
+      ? { area: +o.pw.area, n: (o.pw.areaN > 0 ? o.pw.areaN : 0) }
+      : areaOfRange(o.dir, sM, eM);
+    h += areaRowsHTML(o.dir, areaNow, nM, !!hit.pend, prev);
+    return h;
+  }
+
+  // 鼠标停在主图背驰标签上 → 找出这条标签并展开解释。
+  // 从后往前找：后画的标签在上层，与视觉叠放顺序一致。
+  function hoverBei(x, y) {
+    for (let i = beiHitBoxes.length - 1; i >= 0; i--) {
+      const b = beiHitBoxes[i];
+      if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) return b;
+    }
+    return null;
+  }
+  // 把「笔类盘背 541→543 0.89」这类缩写逐项讲清楚：
+  //   级别与类型 / 哪两段在比 / 数字是什么口径 / 这个结论有多硬。
+  function beiExplainHTML(b) {
+    const I = b.info || {};
+    const lv = b.isSeg ? '段' : '笔';
+    // 原文把两个级别的背驰分开叫：笔的背驰属「笔类背驰」，线段的背驰属「线段类背驰」。
+    const lvCls = b.isSeg ? '线段类' : '笔类';
+    const up = I.dir === 'up';
+    const isFive = !!I.five;
+    const K = (I.verdict && I.verdict.kind) || '';
+    const pan = K === '盘整背驰';
+    const clsPan = K === '类盘整背驰';
+    const clsTrend = K === '类趋势背驰';
+    const RD = I.read || {}; const DR = I.der || {};
+    const seq = (I.a != null && I.c != null) ? (I.a + 1) + '→' + (I.c + 1) : '';
+    const mid = (I.a != null && I.c != null && I.c - I.a > 1) ? (I.a + 2) : null;
+    // 注意 Number.isFinite(+null) 是 true（Number(null)=0），直接 .toFixed 会抛异常，
+    // 所以这里连类型一起判：null/undefined 一律当「无数据」。
+    const num = v => typeof v === 'number' && Number.isFinite(+v);
+    const r2 = v => (num(v) ? v.toFixed(2) : '--');
+    const cmp = (v, t, f) => (num(v) ? (v < 1 ? t : f) : '');
+    // 原文把两级的背驰分开叫「笔类 / 线段类」；类盘整背驰没有中枢参与，标题里点明，
+    // 避免读成「盘整背驰」的一个子类。
+    const head = isFive ? lvCls + '趋势背驰' : pan ? lvCls + '盘整背驰'
+      : clsTrend ? lvCls + '类趋势背驰'
+      : clsPan ? lvCls + '盘整背驰（无中枢）' : lvCls + '延续';
+    let h = '<div class="bex"><div class="bex-h">' + head + '</div>';
+    if (seq) {
+      h += '<div class="bex-r"><span class="bex-k">对比</span><span class="bex-v">第 ' + seq + ' ' + lv
+        + (isFive ? '（进入段的 a 与离开段的 c，中间隔着 b、d 两个标准中枢）'
+                  : clsTrend ? '（b、d 是反向类中枢，比同向离开段 c 与 e 的面积）'
+                  : clsPan ? (mid ? '（中间第 ' + mid + ' ' + lv + '只是一笔连线，这一段没有中枢参与）' : '')
+                  : mid ? '（中间第 ' + mid + ' ' + lv + '起三笔构成中枢 A，比的是进入段 a 与离开段 b）' : '') + '</span></div>';
+    }
+    // 原文判定式：C 段柱面积 < A 段柱面积。总量口径；末段还在走时按 24 课「已出现面积 ×2」外推。
+    if (num(RD.rArea)) {
+      h += '<div class="bex-r"><span class="bex-k">面积' + r2(RD.rArea) + '</span><span class="bex-v">离开段 MACD 柱面积 ÷ 进入段（原文判定式），'
+        + cmp(RD.rArea, '&lt;1 面积已缩，背驰成立（24 课）',
+                       '≥1 面积没缩，只能按延续看')
+        + (RD.zeroAlt ? '　本条走的是 27 课「回抽 0 轴 + DIF 不创新低」那一支。' : '') + '</span></div>';
+    }
+    if (num(RD.rMacd)) {
+      h += '<div class="bex-r"><span class="bex-k">M' + r2(RD.rMacd) + '</span><span class="bex-v">同向柱面积比（每周期平均）= 后段 ÷ 前段，'
+        + '跨长度可比；只作读数——原文比的是总面积（上一行）。</span></div>';
+    }
+    if (isFive && num(RD.zeroBack)) {
+      h += '<div class="bex-r"><span class="bex-k">0轴' + r2(RD.zeroBack) + '</span><span class="bex-v">两段之间的中枢区里最小的 |DIF| ÷ 本趋势极值 |DIF|。'
+        + (RD.zeroNear ? '≈0，符合原文「B 中枢一般会把黄白线回拉到 0 轴附近」'
+                      : '偏大：黄白线没回抽到 0 轴，这组比较只能打折看（原文这条用的是「一般会」，不是硬条件）') + '</span></div>';
+    }
+    if (isFive && DR.rev) {
+      const revWhy = {
+        '反趋势': '背驰后的回抽越过了前一个中枢的波动区间（GG/DD），按原文属于「该级别以上级别的反趋势」——转折最彻底。',
+        '更大级别盘整': '背驰后的回抽进入了前一个中枢的区间 [ZD,ZG]，按原文属于「该级别更大级别的盘整」——趋势结束，但不反转。',
+        '级别扩展': '背驰后的回抽只碰到前一个中枢的 DD/GG（波动下 / 上沿），没进中枢区间——按原文是「最后一个中枢的级别扩展」，最弱的一种转折。',
+        '未兑现': '背驰后的回抽连前一个中枢的 DD/GG 都没碰到，之后还创了新极值：这个背驰点没兑现，只作观察，不当作走势的分解点。',
+      }[DR.rev] || '';
+      h += '<div class="bex-r"><span class="bex-k">' + escapeHtml(DR.rev) + '</span><span class="bex-v">'
+        + '<b>背驰-转折定理</b>（29 课）三分类：' + escapeHtml(revWhy) + '</span></div>';
+    }
+    if (DR.nested) {
+      h += '<div class="bex-r"><span class="bex-k">区间套</span><span class="bex-v">这条段级背驰的最后一笔同时是笔级背驰：'
+        + '两个级别在同一点共振，符合 14 课「精确大转折点寻找程序定理」——级别越小越早确认，共振点最硬。</span></div>';
+    }
+    let note;
+    if (isFive) {
+      note = (up ? '顶' : '底') + '部' + lvCls + '趋势背驰成立：a+A+b+B+c 里，进入段 a 与离开段 c 之间'
+        + '夹着两个不重叠、同向递进的中枢，且 c 段的 MACD 柱面积小于 a 段（原文 24 课的判定式）。'
+        + '这是原文里说的「背驰」本义，一类买卖点只用这一档。';
+    } else if (clsTrend) {
+      note = '类趋势背驰：a+b+c+d+e 五段里 b、d 是两个反向类中枢且同向递进、不重叠，'
+        + '比较同向离开段 c 与 e 的 MACD 柱面积（e < c）。它不要求标准中枢序列，只作展示与读数，'
+        + '不直接标成一类买卖点。';
+    } else if (pan) {
+      note = '盘整背驰：a+A+b 里只有一个标准中枢，离开段 b 的 MACD 柱面积小于进入段 a（不要求价格创新极值）'
+        + '。按原文它只保证其后有一次回抽，不保证反转；要构成趋势背驰还得有两个不重叠的中枢。';
+    } else if (clsPan) {
+      note = '类盘整背驰：a+b+c 三段里没有一个已确认中枢参与（中间那段只是一笔连线），'
+        + '所以只做 a 与 c 的面积比较——原文「没有趋势，没有背驰」，这类只作参考，不标成一类买卖点。';
+    } else {
+      note = '延续：进入段与离开段的面积没有缩小（或零轴支路不满足），这一段是原方向的延续。';
+    }
+    h += '<div class="bex-n">' + note + '</div></div>';
+    return h;
+  }
+
+  // 主图文字标注 → 释义。包装后的 fillText 每帧把主图文字连同屏幕包围盒登记进
+  // textTags，这里按缩写反查它属于哪一类注释，把「这行字在说什么」逐项展开。
+  // 坐标轴刻度、纯数字序号、加载/错误提示都不属于「注释」，返回空串不弹框。
+  // 同级别分解标注的日期/说明卡（与背驰的 beiExplainHTML 对称）
+  function opItemDate(it) {
+    try {
+      if (!it) return '';
+      const b = (it.s != null) ? (it.end != null ? bis[it.end] : bis[it.s]) : null;
+      const mi = (b != null) ? (it.end != null ? b.e : b.e) : it.e;
+      const mm = (mi != null) ? merged[mi] : null;
+      const k = mm ? mm.e : null;
+      return (k != null && bars[k]) ? String(bars[k].d).slice(0, 10) : '';
+    } catch (e) { return ''; }
+  }
+  function opExplainHTML(I) {
+    const px = v => (typeof v === 'number' && Number.isFinite(+v)) ? formatPrice(v) : '—';
+    if (!I) return '';
+    const R = (k, v) => '<div class="bex-r"><span class="bex-k">' + k + '</span><span class="bex-v">' + v + '</span></div>';
+    const up = I.dir === 'up';
+    const lvTxt = I.isBi ? '笔级别' : '线段级别';
+    const head = I.pending ? '同级别分解 · 等（末段/末笔还在走）'
+      : I.kind === 3 ? '同级别分解 · 等（回抽确认中）'
+      : (I.kind === 1 || I.kind === 2) ? '同级别分解 · ' + I.act + '（反手信号）'
+      : '同级别分解 · 等（延续档）';
+    const aTxt = 'A' + (I.i + 1) + '（' + lvTxt + '）' + (I.aD ? ' ' + I.aD : '') + ' @' + px(I.aPx);
+    const bTxt = 'A' + (I.i2 + 1) + '（相隔一个反向段）' + (I.bD ? ' ' + I.bD : '') + ' @' + px(I.bPx);
+    let rows = R('级别', lvTxt + '；方向 ' + (up ? '向上（对比高点）' : '向下（对比低点）')) + R('比较', aTxt + ' → ' + bTxt);
+    // 末段/末笔还在走时，这两行只能说「到目前为止」：高点/低点还可能外扩、柱面积还在变，
+    // 所以既不能写死「未创新高（该卖）」，也不能写死「不可比」——统一加「暂」字并与结论一致。
+    const tailLv = I.isBi ? '这一笔' : '这一段';
+    rows += R('极值', (I.pending && I.bPx == null)
+      ? '待定（' + tailLv + '还没走完，极值还可能继续外扩）'
+      : I.pending
+      ? (I.ext ? (up ? '暂创新高：' : '暂创新低：') : (up ? '暂未创新高：' : '暂未创新低：'))
+        + px(I.bPx) + (I.ext ? (up ? ' > ' : ' < ') : (up ? ' ≤ ' : ' ≥ ')) + px(I.aPx)
+        + '（' + tailLv + '还没走完，极值还可能外扩）'
+      : (I.ext ? (up ? '创新高：' : '创新低：') + px(I.bPx) + (up ? ' > ' : ' < ') + px(I.aPx)
+        : (up ? '未创新高' : '未创新低') + '：' + px(I.bPx) + (up ? ' ≤ ' : ' ≥ ') + px(I.aPx)));
+    rows += R('面积比', I.pending ? '不可比（' + tailLv + '还在走，柱面积每根都在变，等它结束再比）'
+      : I.rArea != null ? 'C÷A = ' + I.rArea.toFixed(3) + '（' + (I.rArea < 1 ? '<1 → 背驰成立' : '≥1 → 力度没衰减，不算背驰') + '）'
+      : '不可比（前段没有同向 MACD 柱）');
+    if (I.why) rows += R('状态机', escapeHtml(I.why));
+    const step = I.pending ? '不下结论：末一' + (I.isBi ? '笔' : '段') + '还在走，它的柱面积还会变；等它结束（出现反向的下一个' + (I.isBi ? '笔' : '段') + '）再比。'
+      : I.kind === 1 ? '下一步：盘整背驰当场反手，按信号' + (up ? '减仓 / 离场' : '建仓 / 回补') + '；后续按新一段重新计算。'
+      : I.kind === 2 ? '下一步：回抽已证实破位、同向段又不创新极值，反手成立；不再等确认。'
+      : I.kind === 3 ? '下一步：这是中间态，持仓不动；等 A' + (I.i2 + 3) + '（回抽之后的同向段）不创新极值或背驰才反手。'
+      : '下一步：延续档不操作；' + (I.hold ? '持股等卖点出现' : '空仓等买点出现') + '。';
+    rows += R('依据', '38/39/40 课：同级别分解把走势拆成 a+A1+A2+A3…，只拿同向的 Ai 与 Ai+2 相比；'
+      + '81 课：盘整背驰就地反手，否则先看回抽是否跌破前高，再看同向段是否不创新极值；24 课：面积比 <1 才是背驰。'
+      + '本档与一/二/三类买卖点、中枢、走势分解无关，是独立的一套操作节奏。');
+    return '<div class="bex"><div class="bex-h">' + head + '</div>' + rows
+      + '<div class="bex-n">' + step + '</div></div>';
+  }
+  function tagExplainHTML(s, gate) {
+    const t = String(s == null ? '' : s).trim();
+    if (!t) return '';
+    const R = (k, v) => '<div class="bex-r"><span class="bex-k">' + k + '</span><span class="bex-v">' + v + '</span></div>';
+    const box = (h, rows, note) => '<div class="bex"><div class="bex-h">' + h + '</div>' + rows
+      + (note ? '<div class="bex-n">' + note + '</div>' : '') + '</div>';
+
+    // 1) 均线「吻」与体位（11/12/14 课）
+    if (/^湿\d+$/.test(t)) return box('均线 · 湿吻 ' + t.slice(1),
+      R('定义', '短期均线反复缠绕长期均线、多次交叉，是三类「吻」里最能引发转折的一种')
+      + R('序号', '同一体位（男/女上位）里的第 N 次湿吻；原文：转折多半由湿吻引发')
+      + R('用法', '湿吻之后看是否转成唇吻/飞吻或出现背驰，单凭一次湿吻不直接下结论'));
+    if (t === '唇') return box('均线 · 唇吻',
+      R('定义', '短期均线靠近长期均线但不突破（或刚碰即回），力度最轻的一吻')
+      + R('用法', '唇吻多为原趋势的中继；只有转成湿吻才谈得上转折'));
+    if (t === '飞') return box('均线 · 飞吻',
+      R('定义', '短期均线稍碰长期均线就迅速弹开，几乎不缠绕')
+      + R('用法', '趋势强势的表现，通常按原方向延续看待'));
+    if (/^(女上位|男上位)/.test(t)) {
+      const up = t.indexOf('女上位') === 0;
+      return box('均线 · ' + (up ? '女上位（多头）' : '男上位（空头）'),
+        R('体位', up ? '短期均线在长期均线之上 → 多头排列' : '短期均线在长期均线之下 → 空头排列')
+        + R('后半段', '「吻名 + 后 N 根」＝距上一次同类吻已走过 N 根 K 线，用来数湿吻序号、看转折窗口')
+        + R('来源', '《教你炒股票11/12》：5、10 两条均线足以应对一般走势，体位与三类吻合起来判强弱'));
+    }
+    // 2) 106 课八线分类 / 均线数值
+    if (/^压\d+$/.test(t)) return box('106 课 · 压制线 ' + t.slice(1),
+      R('含义', '八条均线 MA5/13/21/34/55/89/144/233 里当前正压在价格上方的那一条（序号＝第几条线）')
+      + R('分类', '按「本轮曾攻克到第几条」分 9 类，直到跌回全部 8 线之下才回到第 1 类')
+      + R('用法', '站上这条线才升一类，所以它是当下「再涨多少算升一类」的唯一读数'));
+    if (/^MA\d+\s/.test(t)) return box('均线数值',
+      R(t.split(/\s/)[0], '当前这根 K 线的该周期均线值，用于看价格与均线的位置关系')
+      + R('口径', 'MA5/MA10 是 11/12 课原配主线；MA20/MA60 是勾了「辅助均线」才出现的细线'));
+
+    // 3) 中枢标注
+    if (/^[ZS]\d+(?:[×x]\d+)?$/.test(t)) {
+      const seg = t[0] === 'S';
+      return box('中枢 · ' + escapeHtml(t),
+        R('级别', seg ? 'S＝段中枢，由至少 3 个线段重叠构成（级别更高）' : 'Z＝笔中枢，由至少 3 笔重叠构成')
+        + R('编号', '按时间从左往右编号，数字即第几个同级别中枢')
+        + (/[×x]/.test(t) ? R('后缀', '×n＝该中枢由 n 个子中枢合并/扩张而来（九段升级或扩张升级）') : '')
+        + R('区间', '中枢区间 [ZD, ZG] 只由核心三段的重叠决定，之后延伸段是震荡，不改区间'));
+    }
+    if (/^核心段/.test(t)) return box('中枢 · 核心段',
+      R('含义', '决定 [ZD, ZG] 的前三个次级别走势（核心三段）的编号范围')
+      + R('为什么标', '中枢超过三段时，后面的都只是延伸震荡；不标出来容易把「39–42」误读成由 40/41/42 构成')
+      + R('依据', '缠论 17 课「走势终完美」与 60 课中枢扩展：后一中枢回到前一中枢区间即扩展，区间保持前一中枢'));
+    if (/(质|拉力|推力|未离开|·释)/.test(t) && /[·–\-]/.test(t)) {
+      return box('中枢信息标注',
+        R('区间', 'ZD–ZG 是中枢波动区间（下沿–上沿）')
+        + R('动力', '「已离开 / 未离开」＝离开段是否已经走出中枢；判定一律回到原文 24 课的面积比较')
+        + R('提示', '中枢区间始终由核心三段决定，延伸段并不改变 ZD/ZG'));
+    }
+
+    // 4) 买卖点 / 操作建议
+    //    标签可能带后缀（「禁开新仓 / 只减仓」大级别硬闸 / 「 0轴」/ 面积比数字），
+    //    后缀一律在这里翻译成来源口径，不让标题里出现没有解释的裸后缀。
+    const mBs = /^(笔|段)(类|盘)?(买|卖)([\d/]+)(.*)$/.exec(t);
+    if (mBs) {
+      const lv = mBs[1], cl = mBs[2], side = mBs[3], nos = mBs[4].split('/'), tail = mBs[5] || '';
+      const NAME = { '1': '一类（趋势背驰点，原文最确定）', '2': '二类（一类后次级别回抽不破前低/高）',
+                     '3': '三类（次级别离开中枢后回抽不重回 [ZD,ZG]）' };
+      const hard = /禁|减/.test(tail);
+      let rows = R('级别', lv === '段' ? '线段级别，稳定性高于笔级别' : '笔级别，反应更早但更易被破坏')
+        + R(hard ? '结构方向' : '方向', hard
+          ? (side === '买' ? '买点结构成立（不是可新开仓的买入指令）' : '卖点结构成立（受大级别方向约束，不能一次清仓）')
+          : (side === '买' ? '买点（做多 / 回补）' : '卖点（减仓 / 离场）'));
+      rows += nos.map(n => R(n + ' 类', NAME[n] || '组合/扩展标记')).join('');
+      if (cl) rows += R('「' + cl + '」', '由盘整背驰形成，比真一类点低一档：只保证一次回抽，不保证反转');
+      // 状态：把主图标签上的后缀说清楚。硬闸文案取 opGate 的同一份 why，
+      // 与图上灰化、方案层清零用的是同一个判定，不会各说各话。
+      const st = [];
+      if (hard) {
+        const typ = (side === '买' ? 'B' : 'S') + (nos.length > 1 ? nos.join('') : (cl ? 'P' : nos[0]));
+        const g = gate || opGate(typ, lv === '段');
+        rows += R('交易许可', escapeHtml(g.why || (side === '买' ? '大级别方向相反，禁止开新仓' : '大级别方向相反，只减仓、不清仓'))
+          + '。<br>这是仓位动作限制，不是买卖点结构失效。');
+      }
+      if (/0轴/.test(tail)) st.push('DIF 不在 0 轴同侧：原文对这一条用的是「一般」，只作标记，不影响判定');
+      const ratio = /(\d+\.\d+)/.exec(tail);
+      if (ratio) st.push('C 段 / A 段 MACD 柱面积比 ' + ratio[1] + '：<1 才是背驰，≥1 是延续');
+      if (st.length) rows += R('状态', escapeHtml(st.join('；')));
+      // 「一类点必须由趋势背驰确认」只在一买/一卖（含盘整背驰的「类」点）里讲，
+      // 二/三类点提示里不再混入这句。
+      return box('买卖点 · ' + escapeHtml(lv + (cl || '') + side + nos.join('/')), rows,
+        nos.includes('1') ? '一类点必须由趋势背驰（两个不重叠中枢）确认；盘整背驰只给「类」点，别当成反转用。' : '');
+    }
+    if (/^(买|卖|等)\s.*面积/.test(t)) return box('当下操作结论',
+      R('结论', '最近三段同级别比较给出的操作建议：买 / 卖；没有可操作结论时一律显示「等」')
+      + R('数字', escapeHtml(t) + '：C 段 / A 段 MACD 柱面积比，<1 才是背驰')
+      + R('注意', '背驰只保证回到最近中枢区间，不保证趋势反转'));
+    if (/^(买|卖|等|持|—)$/.test(t)) return box('操作建议 · ' + escapeHtml(t),
+      R('含义', t === '买' ? '同级别出现买点：按级别建仓'
+        : t === '卖' ? '同级别出现卖点：按级别减仓'
+        : t === '持' ? '延续档：创新高 / 新低且不背驰，按原文「继续持有」，不换手'
+        : '「等」：没有可操作结论——延续档空仓等待，或回抽确认中（持仓不动）')
+      + R('依据', '由最近两段的 MACD 柱面积比对得出（原文 24 课）；延续档按 39/40 课的「不背驰就继续持有」，右下角常驻结论同此'));
+
+    // 5) 中枢幅度比 / 特征序列 / 笔段序号
+    if (/^<?\d+(?:\.\d+)?×$/.test(t) || /^<\d/.test(t)) return box('幅度比 · ' + escapeHtml(t),
+      R('口径', '本中枢 GG−DD ÷ 前一同级中枢 GG−DD，只描述中枢的扩张/收缩')
+      + R('注意', '背驰/盘整背驰的判定不在这里，一律看 MACD 柱面积比'));
+    if (/^[×x]\d+$/.test(t)) return box('标准特征序列 · 合并',
+      R('×n', '这根标准特征序列元素由 n 笔做包含处理后并成一根（橙色虚线框）')
+      + R('依据', '67 课：划线段前先对段内反向笔序列做包含处理，再找分型'));
+    if (/^\d+$/.test(t)) return '';   // 笔/段序号：只是编号，弹框反而挡图
+
+    // 6) 坐标轴刻度、最新价、成交额、BOLL、加载提示等不作注释解释
+    return '';
+  }
+  // 从后往前找：后画的标注盖在上层，与视觉叠放顺序一致
+  function hoverOp(x, y) {
+    for (let i = opHitBoxes.length - 1; i >= 0; i--) {
+      const b = opHitBoxes[i];
+      if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) return opExplainHTML(b.info);
+    }
+    return '';
+  }
+  // 走势（W）的悬停：标签框直接命中，折线按点到线段的距离命中（±6px）。
+  function hoverTrend(x, y) {
+    const near = (b) => {
+      if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) return true;
+      const P = b.pts || [];
+      for (let i = 1; i < P.length; i++) {
+        const a = P[i - 1], c = P[i];
+        const dx = c.x - a.x, dy = c.y - a.y;
+        const L2 = dx * dx + dy * dy;
+        let t = L2 > 1e-9 ? ((x - a.x) * dx + (y - a.y) * dy) / L2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        const px = a.x + dx * t, py = a.y + dy * t;
+        if (Math.hypot(x - px, y - py) <= 6) return true;
+      }
+      return false;
+    };
+    for (let i = trendHitBoxes.length - 1; i >= 0; i--) {
+      if (near(trendHitBoxes[i])) return trendExplainHTML(trendHitBoxes[i].info);
+    }
+    return '';
+  }
+
+  // 走势的统计：K 线数量 / 成交额 / 区间幅度 / 平均力度 / 总能量（口径与笔、段一致：
+  // 平均力度 = 区间幅度% ÷ 合并后K线数，总能量 = 区间幅度% × 合并后K线数）。
+  function trendStat(I) {
+    const sg0 = segments[I.s], sg1 = segments[I.e];
+    if (!sg0 || !sg1) return null;
+    const b0 = segBis[sg0.start], b1 = segBis[sg1.end];
+    if (!b0 || !b1) return null;
+    const k0 = merged[b0.s], k1 = merged[b1.e];
+    if (!k0 || !k1) return null;
+    const i0 = k0.s, i1 = k1.e, n = i1 - i0 + 1;
+    let hi = -Infinity, lo = Infinity, mv = 0, vEst = 0;
+    for (let i = i0; i <= i1; i++) {
+      const b = bars[i];
+      if (!b) continue;
+      if (b.h > hi) hi = b.h;
+      if (b.l < lo) lo = b.l;
+      if (b.v > 0) mv += b.v;
+      // 只有成交额、没有量时按收盘价倒推：量 ≈ 额 ÷ 价（分钟线老数据就是这种情况）
+      else if (b.a > 0 && b.c > 0) vEst += b.a / b.c;
+    }
+    if (!(mv > 0)) mv = vEst;
+    if (hi === -Infinity) { hi = I.hi; lo = I.lo; }
+    const pct = lo > 0 ? (hi - lo) / lo * 100 : 0;
+    const zIdx = [];
+    for (const z of (I.zs || [])) {
+      let ix = segZs ? segZs.indexOf(z) : -1;
+      if (ix < 0 && segZsRaw) ix = segZsRaw.indexOf(z);
+      zIdx.push(ix >= 0 ? ix + 1 : null);
+    }
+    return { i0, i1, n, hi, lo, mv, pct,
+             avg: n > 0 ? pct / n : 0, energy: pct * n,
+             d0: bars[i0] ? bars[i0].d : '', d1: bars[i1] ? bars[i1].d : '',
+             zIdx };
+  }
+
+  function trendExplainHTML(I) {
+    const num = v => typeof v === 'number' && Number.isFinite(+v);
+    const r2 = v => (num(v) ? v.toFixed(2) : '--');
+    const st = trendStat(I) || {};
+    const kindTxt = I.kind === 'trend'
+      ? ('趋势 · ' + (I.dir === 'up' ? '上涨' : I.dir === 'down' ? '下跌' : '—'))
+      : ('盘整 · 净位移' + (I.dir === 'up' ? '向上' : I.dir === 'down' ? '向下' : '持平'));
+    const segsTxt = '第 ' + (I.s + 1) + '–' + (I.e + 1) + ' 段（共 ' + (I.e - I.s + 1) + ' 段）';
+    const nZ = (st.zIdx || []).filter(v => v != null);
+    const zTxt = nZ.length
+      ? ('Z' + nZ[0] + (nZ.length > 1 ? '–Z' + nZ[nZ.length - 1] : '') + '（共 ' + nZ.length + ' 个）')
+      : ('无段中枢（' + (I.nz || 0) + ' 个）');
+    let h = '<div class="bex"><div class="bex-h">走势 ' + escapeHtml(I.text || '') + ' · ' + escapeHtml(kindTxt) + '</div>';
+    const confTxt = I.confirmed === false ? '未离开（未确认）' : (I.ended ? '已结束（已确认）' : '已确认');
+    h += '<div class="bex-r"><span class="bex-k">状态</span><span class="bex-v">' + escapeHtml(confTxt) + '</span></div>';
+    if (st.d0) {
+      h += '<div class="bex-r"><span class="bex-k">起止</span><span class="bex-v">'
+        + escapeHtml(st.d0) + ' → ' + escapeHtml(st.d1) + '</span></div>';
+    }
+    h += '<div class="bex-r"><span class="bex-k">线段</span><span class="bex-v">' + escapeHtml(segsTxt) + '</span></div>';
+    h += '<div class="bex-r"><span class="bex-k">段中枢</span><span class="bex-v">' + escapeHtml(zTxt) + '</span></div>';
+    if (num(st.n)) {
+      h += '<div class="bex-r"><span class="bex-k">K线</span><span class="bex-v">' + st.n + ' 根（合并后）</span></div>';
+      h += '<div class="bex-r"><span class="bex-k">区间</span><span class="bex-v">'
+        + formatPrice(st.lo) + ' – ' + formatPrice(st.hi) + '（' + r2(st.pct) + '%）</span></div>';
+    }
+    if (st.mv > 0) {
+      h += '<div class="bex-r"><span class="bex-k">成交量</span><span class="bex-v">' + fmtVolLots(st.mv) + '</span></div>';
+    }
+    if (num(st.avg)) {
+      h += '<div class="bex-r"><span class="bex-k">平均力度</span><span class="bex-v">' + r2(st.avg)
+        + ' %/根（区间幅度% ÷ K线数）</span></div>';
+      h += '<div class="bex-r"><span class="bex-k">总能量</span><span class="bex-v">' + r2(st.energy)
+        + ' %·根（区间幅度% × K线数）</span></div>';
+    }
+    h += '<div class="bex-r"><span class="bex-k">依据</span><span class="bex-v">'
+      + '17 课走势类型定义（只按线段中枢划分）· 中枢是否离开决定确认状态'
+      + '· 走势结束看离开段力度背驰与回抽/反向三类点</span></div>';
+    h += '</div>';
+    return h;
+  }
+
+
+  // 中枢矩形（含延伸段）的说明卡：矩形整体都能悬停，不再只认标签文字那几像素。
+  // 重叠时取面积最小的那个框（笔中枢常套在段中枢里，用户指哪层给哪层）。
+  function zsHitAt(x, y) {
+    let best = null, ba = Infinity;
+    for (let i = 0; i < zsHitBoxes.length; i++) {
+      const b = zsHitBoxes[i];
+      if (x < b.x1 || x > b.x2 || y < b.y1 || y > b.y2) continue;
+      const a = Math.max(1, (b.x2 - b.x1)) * Math.max(1, (b.y2 - b.y1));
+      if (a < ba) { ba = a; best = b; }
+    }
+    return best;
+  }
+  // 中枢信息卡：笔中枢 / 线段中枢共用这一张。
+  // 历史坑（2026-11-21 用户反馈「悬停信息重复」）：原来有两条通道各自生成一张卡——
+  //   矩形命中走 zsExplainHTML（ZS 编号 + 质量/烈度/依据），
+  //   pickZs 命中走 forceHTML 的 'zs' 分支（Z 编号 + 走了/成交额/价差/进入针）。
+  // 光标停在矩形里时两条同时命中，卡片上下叠着两份同一个中枢，编号还差一位（Z52 vs Z52…）。
+  // 现在只保留这一处生成，两边都调它，编号一律「Z序号×合并数 / S序号×合并数」，与图上标签同源。
+  function zsCardHTML(z, o) {
+    if (!z) return '';
+    o = o || {};
+    const isBi = o.isBi !== false;
+    const unit = isBi ? '笔' : '段';
+    const px = v => (typeof v === 'number' && Number.isFinite(+v)) ? formatPrice(v) : '—';
+    const R = (k, v, cls) => '<div class="bex-r"><span class="bex-k">' + k + '</span>'
+      + '<span class="bex-v ' + (cls || '') + '">' + v + '</span></div>';
+    const st = (o.state != null) ? o.state : (typeof zsState === 'function' ? zsState(z) : 'plain');
+    const n = (z.subCount || 1);
+    const tag = (isBi ? 'Z' : 'S') + ((o.i != null ? o.i : 0) + 1) + (n > 1 ? '×' + n : '');
+    // 状态只写档位与原因，价格区间交给下一行——两行都印一遍 ZD/ZG 就是用户说的「重复」
+    const stTxt = st === 'expand'
+      ? '升级 · 扩张（并 ' + n + ' 个，按定理二并进高一级中枢）'
+      : st === 'up9'
+        ? '升级 · 九段延伸（' + (z.extLen || 0) + ' ' + unit + '，三组三段区间交集升为更大级别）'
+        : (n > 1
+          ? '不升级 · 延伸（并入 ' + n + ' 个，按定理一回到区间仍属同一中枢）'
+          : '不升级 · 初始区间不动（' + (z.extLen || 0) + ' ' + unit + '，一直延伸到整段离开）');
+    const zero = (z.ZG === z.ZD);
+    const endTxt = z.endBy === '9段' ? '九段升级（29 课，三组三段区间交集）'
+      : z.endBy === 'B3' ? '第三类买点（向上离开后回抽不回区间）'
+      : z.endBy === 'S3' ? '第三类卖点（向下离开后反抽不回区间）'
+      : z.endBy === 'other' ? '离开段再没回到区间（按 20 课定理一，中枢在此结束）'
+      : z.endBy === 'tail' ? '数据末端，仍在延伸中'
+      : '';
+    // 公式说明只留一处（末尾依据段），读数行只给数字——卡片在手机上只有 320px 宽，
+    // 每个数字后面再挂一截推导，一行就占掉三四行高度。
+    const kNum = v => {
+      const f = Math.abs(+v).toFixed(2).split('.');
+      return f[0].replace(/\B(?=(\d{3})+$)/g, ',') + '.' + f[1];
+    };
+    const massTxt = !z.mass ? '' : (z.mass.M >= 1e8
+      ? kNum(z.mass.M / 1e8) + ' 亿元·股'
+      : kNum(z.mass.M) + ' 元·股')
+      + (z.mass.frozen ? '' : ' · 未冻结');
+    let h = '<div class="bex">'
+      + '<div class="bex-h">中枢 ' + tag + ' · ' + (isBi ? '笔级别 · 笔中枢' : '线段级别 · 线段中枢') + '</div>'
+      + R('状态', stTxt)
+      + R('区间 ZD–ZG', zero ? (px(z.ZD) + '（零宽，54 课：同一价位的重叠也算中枢）')
+        : (px(z.ZD) + ' – ' + px(z.ZG)));
+    if (z.lv2) h += R('高一级区间', px(z.ZD) + ' – ' + px(z.ZG)) + R('本级别区间', px(z.coreZD) + ' – ' + px(z.coreZG));
+    h += R('波动 DD–GG', px(z.DD) + ' – ' + px(z.GG));
+    // 指数没有流通股本：M = H·T·V 里那个 V 是全市场成交量，乘出来的「元·股」没有意义
+    // （上证日线能到 11 万亿级），所以指数只留烈度 I（H÷T，纯几何），M 直接不给。
+    const isIdx = (typeof isIndexCode === 'function') && current && isIndexCode(current.code);
+    if (z.mass && !isIdx) {
+      h += R('中枢质量 M', massTxt);
+    }
+    if (z.mass) {
+      h += R('震荡烈度 I', (z.mass.I * 1000).toFixed(1) + ' ‰/根');
+    }
+    if (z.idxStart != null) {
+      const cs = z.idxStart + 1, ce = z.idxStart + 3;
+      const nSub = (z.endBi != null && z.startBi != null) ? (z.endBi - z.startBi + 1) : null;
+      h += R('核心', '头三' + unit + ' #' + cs + '–#' + ce + (nSub ? '（共 ' + nSub + ' 个' + unit + '）' : ''));
+      // 进入段：中枢第一段之前那一段（走势进出中枢的连接段），序号与图上编号一致（下标+1）
+      const arr = isBi ? bis : segments;
+      const inb = arr[z.idxStart - 1];
+      if (inb) h += R('进入' + unit, z.idxStart + (inb.dir === 'up' ? ' ↑' : ' ↓'));
+      // 延伸几段、有没有升级，状态行已经说了，这里只写覆盖到哪一段
+      h += R('覆盖', unit + cs + '–' + (z.idxEnd + 1) + (n > 1 ? '（并 ' + n + '）' : ''));
+    }
+    const stat = (typeof zsStat === 'function') ? zsStat(z, !isBi) : null;
+    if (stat) {
+      h += R('起止', (stat.d1 ? String(stat.d1).slice(0, 10) : '—') + ' → ' + (stat.d2 ? String(stat.d2).slice(0, 10) : '—'));
+      h += R('走了', stat.n + ' 根K线');
+      h += R('成交量', stat.volTxt);
+      h += R('价差', Number.isFinite(+stat.spread) ? fmt(stat.spread)
+        + (Number.isFinite(+stat.pct) ? '（' + stat.pct.toFixed(1) + '%）' : '') : '—');
+    }
+    h += R('结束', endTxt || '—');
+    const out = z.pw && z.pw.out;
+    if (out) h += R('离开段', '面积比 ' + (Number.isFinite(+out.rArea) ? out.rArea.toFixed(2) : '不可比') + (out.dir === 'down' ? '（向下离开）' : '（向上离开）'));
+    else if (z.endBy === 'tail') h += R('离开段', '还没走出来（中枢仍在延伸）');
+    h += '<div class="bex-n">依据 18/20 课中枢定义（连续三个次级别走势类型的重叠）、54 课零宽、'
+      + '60 课延伸与扩展、29 课九段升级。'
+      + (st === 'up9' ? '九段区间取初始/中间/最后三组三段区间交集，达到九段后继续延伸，三买/三卖结束。'
+        : st === 'expand' ? '扩张区间取两中枢波动区间交集，达到更大级别。'
+        : '不升级区间 ZD–ZG 只由头三段决定，延伸不改区间，三买/三卖结束。')
+      + 'M = H·T·V̄（H=ZG−ZD，T=合并后K线根数，V̄=均量；无量能时 H·T 只是几何面积），'
+      + 'I = H÷T（避免宽幅短时与窄幅长时被同一面积混同）；仍在延伸的中枢 M 不冻结。</div></div>';
+    return h;
+  }
+  function zsExplainHTML(b) {
+    return b ? zsCardHTML(b.z, b) : '';
+  }
+
+  // 未确认的那一笔画成虚线，没有任何文字标注，所以命中不能靠标签，只能算「到线段的距离」。
+  // 实线笔靠笔序号文字命中（textTags），虚线笔在这里补一条。
+  function hoverPendBi(x, y) {
+    const h = _pendBiHit;
+    if (!h) return '';
+    const dx = h.x1 - h.x0, dy = h.y1 - h.y0;
+    const L2 = dx * dx + dy * dy;
+    let t = L2 > 0 ? ((x - h.x0) * dx + (y - h.y0) * dy) / L2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx0 = h.x0 + dx * t, cy0 = h.y0 + dy * t;
+    if (Math.hypot(x - cx0, y - cy0) > 6) return '';   // 6px 容差，和文字命中框手感一致
+    const up = h.kind === 'bottom';                   // 从底分型出发＝这一笔向上
+    const a = Number(h.fromPx), b2 = Number(h.toPx);
+    const pct = (Number.isFinite(a) && Number.isFinite(b2) && a) ? ((b2 - a) / a * 100) : null;
+    const dTxt = v => (v ? String(v).slice(0, 10) : '—');
+    const R = (k, v) => '<div class="kr"><span class="kk">' + k + '</span><span class="kv">' + v + '</span></div>';
+    // 指标行与已确认笔同一套算法（biMetricRows）：起止 / 走了 / 成交量 / 价差 / K线数量 /
+    // 最高 / 最低 / 空间幅度 / 均价 / 换手 / 平均力度 / 总能量，一行不少。
+    const met = biMetricRows(h.sM, h.eM);
+    // 柱面积：虚线这笔还没进笔序列、没有 pw，按同一区间口径（起点分型那根合并K线 ..
+    // 当前终点那根）现算；比较对象是「前一个同向的已确认笔」。
+    const pendDir = up ? 'up' : 'down';
+    const areaRows = areaRowsHTML(pendDir, areaOfRange(pendDir, h.sM, h.eM), met.nM, true,
+      prevSameDirOf(bis, pendDir));
+    // 最后补「为什么这一笔还算待定」——指标是读数，这段是性质，两者不能互相替代。
+    return '<div class="kft">笔 #' + h.no + ' · ' + (up ? '↑' : '↓') + ' · 待定（虚线，终点未确认）</div>'
+      + met.pre
+      + met.post
+      + areaRows
+      + R('状态', '尚未成笔（不进入笔序列）')
+      // 日期取「装极值的那根K线」：fromD/toD 存的是合并K线的末端，
+      // 会把 10-28 的最高价标成 10-29（那根只是同一合并K线里的最后一根）。
+      + R('起于', (up ? '底分型 ' : '顶分型 ') + formatPrice(a) + ' · ' + dTxt(met.sR != null ? (bars[met.sR] || {}).d : h.fromD))
+      + R('当前终点', (up ? '后续最高 ' : '后续最低 ') + formatPrice(b2) + ' · ' + dTxt(met.eR != null ? (bars[met.eR] || {}).d : h.toD))
+      + R('幅度', (Number.isFinite(a) && Number.isFinite(b2)
+          ? ((b2 - a >= 0 ? '+' : '-') + fmt(Math.abs(b2 - a))) : '—')
+          + (pct == null ? '' : '（' + (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%）'))
+      + '<div class="bex-n">虚线＝这一笔还没被反向分型确认：终点只是当下那个方向的极值，随时可能被延伸或改写。'
+      + '出现满足笔成立条件的反向分型后它会转实线并在图上编号；在此之前它不进入笔序列，也不参与中枢与买卖点判定。'
+      + '上面的指标按「起点分型 → 当前终点」这段已走出的走势统计，跟着最新价每帧重算。</div>';
+  }
+
+  // wantText=true 时只回命中框上的文字（调用方要先判它是「中枢标签」还是「买/卖/吻」再决定出哪张卡）
+  function hoverTag(x, y, wantText) {
+    for (let i = textTags.length - 1; i >= 0; i--) {
+      const b = textTags[i];
+      if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) {
+        if (wantText) return b.s || '';
+        const h = tagExplainHTML(b.s);
+        if (h) return h;
+      }
+    }
+    return '';
+  }
+  // 买卖点独立命中：桌面覆盖标签与圆点，触屏（pinned）再扩到整块易点区域；
+  // 重叠时取离标签中心最近者，避免相邻信号互相抢命中。
+  function hoverBs(x, y, expanded) {
+    let hit = null, best = Infinity;
+    for (const b of bsHitTags) {
+      const x1 = expanded ? b.mx1 : b.x1, x2 = expanded ? b.mx2 : b.x2;
+      const y1 = expanded ? b.my1 : b.y1, y2 = expanded ? b.my2 : b.y2;
+      if (x < x1 || x > x2 || y < y1 || y > y2) continue;
+      const d = (x - b.cx) * (x - b.cx) + (y - b.cy) * (y - b.cy);
+      if (d < best) { best = d; hit = b; }
+    }
+    return hit;
+  }
+
+  let kPinned = false;   // 手机长按触发后信息框钉住，轻点任意处才关
+  function hideKInfo() {
+    const el = $('kinfo');
+    el.classList.remove('show');
+    el.classList.remove('pinned');
+    kPinned = false;
+    // 尺寸缓存作废：再次弹出时先量一次。中间可能改过窗口大小（窄屏下卡片 max-width 会变），
+    // 拿旧尺寸定位会偏。
+    _kiKey = '';
+    hideCross();          // 手机上长按会画十字线，收起浮层时一并撤掉
+  }
+  let _kiKey = '', _kiW = 0, _kiH = 0;
+  function showKInfo(x, y, pinned) {
+    if (!total) return;
+    // 先读后写：rect 在写 innerHTML 之前量，此时布局是干净的，读一次几乎不要钱；
+    // 反过来（先写再读）每帧都会触发一次强制同步布局。
+    const rect = cv.getBoundingClientRect();
+    const idx = barIndexAtX(x);
+    const b = bars[idx];
+    if (!b) return;
+    const prev = idx > 0 ? bars[idx - 1] : null;
+    const chg = prev && prev.c ? (b.c - prev.c) / prev.c * 100 : null;
+    const up = chg === null ? (b.c >= b.o) : (chg >= 0);
+    const cls = up ? 'kup' : 'kdown';
+    const fmtV = v => (Number.isFinite(+v) ? formatPrice(v) : '--');
+    const chgTxt = chg === null ? '--' : (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%';
+    let html = `<div class="kd">${escapeHtml(b.d)}</div>`
+      + `<div class="kr"><span class="kk">开</span><span class="kv">${fmtV(b.o)}</span></div>`
+      + `<div class="kr"><span class="kk">高</span><span class="kv">${fmtV(b.h)}</span></div>`
+      + `<div class="kr"><span class="kk">低</span><span class="kv">${fmtV(b.l)}</span></div>`
+      + `<div class="kr"><span class="kk">收</span><span class="kv ${cls}">${fmtV(b.c)}</span></div>`
+      + `<div class="kr"><span class="kk">涨跌</span><span class="kv ${cls}">${chgTxt}</span></div>`;
+    // 量在前、额在后：量是可比的（跨价位、跨品种），额只是「价 × 量」的派生。
+    if (b.v > 0) html += `<div class="kr"><span class="kk">成交量</span><span class="kv">${fmtVolLots(b.v)}</span></div>`;
+    if (b.a > 0) html += `<div class="kr"><span class="kk">成交额</span><span class="kv">${fmtAmt(b.a)}</span></div>`;
+    // 理论模式下主图不画缠论，悬停卡也不该解释缠论：OHLC/量额/账本保留，其余（包含标记、
+    // 背驰/买卖/走势/中枢/分型/虚线笔/力度）全部不展开。
+    const thAny = origOnly || theoryLayerOn();
+    if (!thAny && (incMask ? incMask.has(idx) : b.inc)) html += `<div class="kr"><span class="kk">标记</span><span class="kv">参与包含（已并入同一根标准K线，笔与分型按合并后的K线判定）</span></div>`;
+    // 账本定位过来的那根 K 线：把当天实际成交也列出来（主图标注的读数来源）
+    if (!origOnly && ledgerMarkOn) {
+      const li = ledgerIndex[lastCode];
+      const lt = li && li.byDate[String(b.d).slice(0, 10)];
+      if (lt && lt.length) {
+        html += '<div class="ksep"></div><div class="ledger-h">账本成交 · ' + lt.length + ' 笔</div>'
+          + lt.map(t => '<div class="kr"><span class="kk ' + (t.s === 'B' ? 'lg-buy' : 'lg-sell') + '">'
+              + escapeHtml(String(t.an || '账') + (t.s === 'B' ? '买' : '卖')) + '</span>'
+              + '<span class="kv">' + (t.tm ? escapeHtml(t.tm.slice(0, 5)) + ' · ' : '')
+              + fmtV(t.p) + ' × ' + fmtLots(t.q) + ' · ' + money2(t.m)
+              + (t.k > 1 ? ' (' + t.k + '笔)' : '') + '</span></div>').join('');
+      }
+    }
+    // 力度分解：光标落在某笔/段/中枢上时，在 K 线信息下方展开它的力度各参数（标度 / 均力度 /
+    // 反抗质量占比 / 中枢质量 / 拉力推力 / 标度比），方便逐条对照学习。
+    // 买卖点优先于背景里的中枢/背驰：点圆点或触屏热区都要能打开同一张读数卡。
+    const bhBs = thAny ? '' : hoverBs(x, y, !!pinned);
+    // 停在背驰标签上时，先把这条缩写展开，再列 K 线
+    const bh = (thAny || bhBs) ? '' : hoverBei(x, y);
+    // 同级别分解的买/卖/等：用自己的命中框，不走 fillText 钩子
+    const oh = (thAny || bhBs || bh) ? '' : hoverOp(x, y);
+    const th0 = (thAny || bhBs || bh || oh) ? '' : hoverTrend(x, y);
+    // 主图文字注释（买卖点、均线吻、动力倍数…）优先于中枢大框：一个「买」字压在矩形里，
+    // 用户想知道的是这个买点怎么来的，不是这个中枢多大。命中文字就不再出中枢卡。
+    // 例外：中枢自己的标签（Z98 / S12×2）就贴在矩形里，这里指的是「这个中枢」，
+    // 该给完整读数卡，而不是「Z＝笔中枢」这种定义卡 —— 所以先取文本再决定用哪张。
+    const thTxt = (thAny || bhBs || bh || oh || th0) ? '' : hoverTag(x, y, true);
+    const isZsTag = !!thTxt && /^[ZS]\d/.test(thTxt);
+    // 中枢矩形（含延伸段）整块可悬停
+    const zh = (thAny || bhBs || bh || oh || th0) ? '' : zsExplainHTML(zsHitAt(x, y));
+    // 命中的是中枢标签、且矩形也命中 → 只出完整读数卡（定义卡会跟它重复一次编号/区间）
+    const th = (thTxt && !(isZsTag && zh)) ? tagExplainHTML(thTxt) : '';
+    // 虚线笔（末端未确认）：只在上面几层都没命中时才出手，避免压住买卖点/中枢的卡
+    const pb = (thAny || bhBs || bh || oh || th0 || th) ? '' : hoverPendBi(x, y);
+    // 完整中枢卡这次到底会不会画出来（else-if 链里 th 排在 zh 前面）
+    const zsShown = !!zh && !th;
+    if (bhBs) html = tagExplainHTML(bhBs.s, bhBs.gate) + '<div class="ksep"></div>' + html;
+    else if (bh) html = beiExplainHTML(bh) + '<div class="ksep"></div>' + html;
+    else if (oh) html = oh + '<div class="ksep"></div>' + html;
+    else if (th0) html = th0 + '<div class="ksep"></div>' + html;
+    else if (th) html = th + '<div class="ksep"></div>' + html;
+    else if (pb) html = pb + '<div class="ksep"></div>' + html;
+    else if (zh) html = zh + '<div class="ksep"></div>' + html;
+
+    const fh = (thAny || bhBs) ? null : hoverForce(x, y);
+    // 中枢卡已经出过就别再让 forceHTML 出一张：
+    // 两条通道会命中同一个中枢，叠起来就是两份几乎一样的读数。
+    if (fh && !(zsShown && fh.kind === 'zs')) html += '<div class="ksep"></div>' + forceHTML(fh);
+    const el = $('kinfo');
+    // 只在内容真的变了才重建 DOM、才测尺寸。桌面悬停是每个 rAF 帧调用一次，
+    // 原写法每帧都 innerHTML 之后立刻读 offsetWidth/offsetHeight —— 每帧两次强制同步布局，
+    // 鼠标在图上划动时主线程被布局占满，跟手性明显变差（触摸路径 11148 早已节流 55ms 规避）。
+    // 注意顺序：.kinfo 是 display:none，必须先 .show 再量，否则 offsetWidth 恒为 0，
+    // 下面的「上/下翻转 + 左右收敛」全失效（卡片永远贴在光标右下角，出屏也不收敛）。
+    const kiChanged = _kiKey !== html;
+    if (kiChanged) { _kiKey = html; el.innerHTML = html; }
+    // 卡片改用 position:fixed（见 style.css .kinfo）：笔/段的读数条数多，卡片常比主图还高，
+    // 绝对定位会被 .chartwrap 的 overflow:hidden 拦腰切掉。所以坐标一律按视口算，
+    // 每次先清掉上一次的限高再量，保证量到的是自然高度。
+    el.classList.remove('scroll');
+    el.style.maxHeight = '';
+    el.classList.add('show');
+    if (kiChanged || !_kiW) { _kiW = el.offsetWidth; _kiH = el.offsetHeight; }
+    const vw = window.innerWidth, vh = window.innerHeight;
+    // 比屏幕还高（小屏 + 长读数）：限高 + 内部滚动，钉住时开放 pointer-events 才能滑
+    if (_kiH > vh - 12) {
+      el.style.maxHeight = (vh - 12) + 'px';
+      el.classList.add('scroll');
+    }
+    el.classList.toggle('pinned', !!pinned);
+    kPinned = !!pinned;
+    // 定位：默认浮在触点上方的左侧，放不下就翻到下方 / 左侧，最后按视口边界收敛
+    const w = _kiW, h = el.offsetHeight || _kiH;
+    const ax = rect.left + x, ay = rect.top + y;      // 触点 → 视口坐标
+    let left = ax + 14, top = ay - h - 12;
+    if (left + w > vw - 6) left = ax - w - 14;
+    if (left < 6) left = 6;
+    if (top < 6) top = ay + 26;                       // 上方放不下 → 转下方
+    if (top + h > vh - 6) top = Math.max(6, vh - 6 - h);   // 下方也放不下 → 贴视口底，不再被切
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+  }
+
+  // 单指纵向缩放时的「N 根」提示：通达信手机版同款反馈，滑完 0.9s 自动淡出。
+  // 高频 pointermove 下用 60ms 节流重建定时器，避免每秒造上百个 setTimeout。
+  function showZoomTip() {
+    const el = $('zoomTip'); if (!el) return;
+    const txt = Math.round(view.count) + ' 根';
+    if (el.textContent !== txt) el.textContent = txt;
+    if (!el.classList.contains('show')) el.classList.add('show');
+    const now = Date.now();
+    if (now - zoomTipAt < 60) return;
+    zoomTipAt = now;
+    clearTimeout(zoomTipT);
+    zoomTipT = setTimeout(() => el.classList.remove('show'), 900);
+  }
+
+  // 平移惯性：抬手时按最后速度继续滑一段再自然停住。
+  // 速度按 px/ms 采样，指数衰减（时间常数 240ms），撞到数据两端立刻停。
+  function stopGlide() {
+    if (glideRaf) { cancelAnimationFrame(glideRaf); glideRaf = 0; }
+  }
+  function startGlide(vx) {
+    stopGlide();
+    if (!total) return;
+    let v = vx;
+    let last = performance.now();
+    const step = t => {
+      const dt = Math.min(48, Math.max(1, t - last)); last = t;
+      const plotW = W - AXIS_W;
+      if (plotW <= 0) { glideRaf = 0; return; }
+      const before = view.start;
+      view.start -= (v * dt) / (plotW / Math.max(1, view.count));
+      clampView();
+      drawSoon();
+      const stuck = Math.abs(view.start - before) < 1e-6;
+      v *= Math.exp(-dt / 240);
+      if (stuck || Math.abs(v) < 0.02) { glideRaf = 0; return; }
+      glideRaf = requestAnimationFrame(step);
+    };
+    glideRaf = requestAnimationFrame(step);
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    dayZoom = false;                   // 用户自己动了图就不再自动回到当天
+    if (errState && !total) { errState = null; load(lastCode); return; }
+    stopGlide();                         // 新按压立刻打断惯性，否则会「抢」手指
+    cv.setPointerCapture(e.pointerId);
+    if (e.pointerType === 'mouse') { hideKInfo(); hideCross(); }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 1) {
+      // axis 留空：首帧移动后再锁定「平移 / 缩放」，避免斜向拖动时两者打架
+      dragStart = {
+        x: e.clientX, y: e.clientY, viewStart: view.start, count: view.count,
+        axis: null, vx: 0, lx: e.clientX, lt: e.timeStamp || performance.now(),
+      };
+      pinchStart = null;
+      lpTriggered = false;
+      clearTimeout(lpTimer);
+      const rect = cv.getBoundingClientRect();
+      const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+      lpTimer = setTimeout(() => {
+        lpTimer = null; lpTriggered = true;
+        // 轻微震动告知「已进入看 K 线模式」（Android 有效，iOS 静默忽略）
+        try { if (navigator.vibrate) navigator.vibrate(10); } catch (err) {}
+        showKInfo(cx, cy, true);
+        updateCross(cx, cy);
+      }, 500);
+    } else if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchStart = {
+        dist: Math.hypot(a.x - b.x, a.y - b.y), count: view.count,
+        mid: (a.x + b.x) / 2, viewStart: view.start,
+      };
+      dragStart = null;
+      clearTimeout(lpTimer); lpTimer = null;
+      hideKInfo();
+    }
+  });
+
+  // Android 长按 canvas 会弹系统上下文菜单（存图/选择文字），菜单一弹就发
+  // pointercancel，500ms 的信息卡当场被收掉——真机上「长按没反应」多半是它。
+  // 无头浏览器不弹菜单，所以自动化测不出来，必须在真机路径上主动挡掉。
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+
+  cv.addEventListener('pointermove', e => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // 手指明显移动即视为拖拽，取消/关闭长按信息；
+    // 但长按浮层已经弹出时改为「移动光标」——浮层跟着手指换 K 线看，不平移也不缩放。
+    // 触屏统一 12px 容差：微抖既不算平移/缩放，也不算拖拽；轻点也能落在标记的扩大热区内。
+    // 一旦长按已触发，容差归零——这时任何移动都是「跟着手指看 K 线」，
+    // 不该再走平移/缩放，否则用户会觉得卡片时有时无、图还乱动。
+    if (dragStart) {
+      const moved = Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y);
+      if (lpTriggered) dragStart.follow = true;
+      else if (moved > (e.pointerType === 'mouse' ? 6 : 12)) { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }
+    }
+    if (dragStart && dragStart.follow) {
+      const now = e.timeStamp || performance.now();
+      if (now - (dragStart.ft || 0) > 55) {    // 浮层每次都要重排 DOM，60fps 全量刷新会卡手
+        dragStart.ft = now;
+        const rect = cv.getBoundingClientRect();
+        const fx = e.clientX - rect.left, fy = e.clientY - rect.top;
+        showKInfo(fx, fy, true);
+        updateCross(fx, fy);                   // 十字线跟着走，和桌面悬停一致
+      }
+      return;
+    }
+    const plotW = W - AXIS_W;
+    if (pointers.size === 1 && dragStart) {
+      const dx = e.clientX - dragStart.x;
+      const dy = e.clientY - dragStart.y;
+      // 主方向锁定：鼠标超过 6px、触屏超过 12px 才判定，且整段手势内不再切换。
+      // 竖屏手机宽高接近，斜向拖动若不锁定，会一边平移一边缩放，画面乱抖。
+      if (!dragStart.axis) {
+        if (Math.hypot(dx, dy) < (e.pointerType === 'mouse' ? 6 : 12)) return;
+        // 分时图固定看一天，纵向滑动不缩放（否则只弹提示、画面不动，反而像坏了）
+        dragStart.axis = (e.pointerType !== 'mouse' && !crossGeom.isTrend
+                          && Math.abs(dy) > Math.abs(dx) * 1.2) ? 'y' : 'x';
+      }
+      if (plotW <= 0) return;
+      if (dragStart.axis === 'x') {
+        // 单指平移：内容 1:1 跟手
+        view.count = dragStart.count;
+        view.start = dragStart.viewStart - (dx / plotW) * dragStart.count;
+        // 速度采样（指数平滑，抑制单帧毛刺），抬手后交给 startGlide() 继续滑
+        const now = e.timeStamp || performance.now();
+        const dt = Math.max(1, now - dragStart.lt);
+        const inst = (e.clientX - dragStart.lx) / dt;
+        dragStart.vx = dragStart.vx * 0.7 + inst * 0.3;
+        dragStart.lx = e.clientX; dragStart.lt = now;
+        // 拖拽每帧都会触发 pointermove：这里同步 draw() 会在万根 K 线上把主线程压满
+        // （120Hz 的鼠标/触摸事件 → 每秒 120 次全量重绘）。统一走 drawSoon() 合帧。
+        clampView(); drawSoon();
+      } else {
+        // 单指纵向缩放（通达信手机版）：向下拖放大、向上拖缩小，锚在按下的那根 K 线上。
+        // 1.0045/px → 滑 100px 约 1.57 倍，滑 300px 约 3.8 倍。
+        if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+        const mult = Math.pow(1.0045, -dy);
+        const target = Math.max(Math.min(total, 12), Math.min(total, dragStart.count * mult));
+        const rect = cv.getBoundingClientRect();
+        const axRatio = Math.max(0, Math.min(1, (dragStart.x - rect.left) / plotW));
+        const anchorIdx = dragStart.viewStart + axRatio * dragStart.count;
+        view.count = target;
+        view.start = anchorIdx - axRatio * target;
+        clampView(); drawSoon();
+        showZoomTip();
+      }
+    } else if (pointers.size === 2 && pinchStart) {
+      if (plotW <= 0) return;
+      const [a, b] = [...pointers.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const rect = cv.getBoundingClientRect();
+      const midX = (a.x + b.x) / 2 - rect.left;
+      const ratio = Math.max(0.15, Math.min(6, pinchStart.dist / Math.max(1, dist)));
+      const target = Math.max(Math.min(total, 12), Math.min(total, pinchStart.count * ratio));
+      // 双指：既按间距缩放，也跟随两指中点平移（捏着往左拖 = 往历史看）
+      const ax0 = Math.max(0, Math.min(1, (pinchStart.mid - rect.left) / plotW));
+      const ax1 = Math.max(0, Math.min(1, midX / plotW));
+      const anchorIdx = pinchStart.viewStart + ax0 * pinchStart.count;
+      view.count = target;
+      view.start = anchorIdx - ax1 * target;
+      clampView(); drawSoon();
+    }
+  });
+
+  function endPointer(e, cancelled) {
+    clearTimeout(lpTimer); lpTimer = null;
+    const wasLp = lpTriggered; lpTriggered = false;
+    // 长按触发的浮层松手后钉住不关：手机上手指一抬就 hide 的话根本来不及读。
+    // 关闭交给「轻点任意处」；普通轻点 / 拖拽仍按原逻辑收起。
+    if (!wasLp && !cancelled) hideKInfo();
+    pointers.delete(e.pointerId);
+    // pointercancel 表示手势被系统抢走（来电、通知栏下拉、浏览器手势），
+    // 它不是「用户抬手」：既不该启动惯性把图滑走，也不该当作轻点弹信息卡。
+    if (cancelled) {
+      if (pointers.size === 0) { dragStart = null; pinchStart = null; }
+      return;
+    }
+    if (pointers.size === 0) {
+      // 平移惯性：拖动够远、抬手够快才继续滑一段。长按浮层、缩放、轻点都不触发。
+      if (!wasLp && dragStart && dragStart.axis === 'x'
+          && Math.abs(e.clientX - dragStart.x) > 12 && Math.abs(dragStart.vx) > 0.16) {
+        startGlide(dragStart.vx);
+      }
+      if (!wasLp && dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y)
+          < (e.pointerType === 'mouse' ? 8 : 12)) {
+        const now = Date.now();
+        if (now - lastTap < 300) { setDefaultRange(); lastTap = 0; hideKInfo(); }
+        else {
+          lastTap = now;
+          // 轻点即出信息卡：手机钉住，桌面点击也保持展开（后续悬停可继续更新）；双击仍复位视口
+          const rect = cv.getBoundingClientRect();
+          try { showKInfo(e.clientX - rect.left, e.clientY - rect.top, e.pointerType !== 'mouse'); } catch (err) {}
+        }
+      }
+      dragStart = null; pinchStart = null;
+    } else if (pointers.size === 1) {
+      const p = [...pointers.values()][0];
+      dragStart = {
+        x: p.x, y: p.y, viewStart: view.start, count: view.count,
+        axis: null, vx: 0, lx: p.x, lt: e.timeStamp || performance.now(),
+      };
+      pinchStart = null;
+    }
+  }
+  cv.addEventListener('pointerup', endPointer);
+  // 系统把手势抢走（来电、通知栏、浏览器返回手势）时会发 pointercancel：
+  // 它不是抬手，必须走 cancelled 分支，否则会误触发惯性滑动/轻点弹卡。
+  cv.addEventListener('pointercancel', e => endPointer(e, true));
+
+  // 长按钉住的信息框：轻点页面任意处关闭。放 capture 阶段，保证其它按钮的
+  // pointerdown 即使 stopPropagation 也能先收起浮层；kinfo 本身 pointer-events:none。
+  document.addEventListener('pointerdown', e => {
+    if (!kPinned) return;
+    const ki = $('kinfo');
+    if (ki && (e.target === ki || ki.contains(e.target))) return;
+    hideKInfo();
+  }, true);
+
+  cv.addEventListener('wheel', e => {
+    dayZoom = false;                   // 同上：手动缩放后不抢用户的视图
+    e.preventDefault();
+    zoomAt(e.deltaY > 0 ? 1.12 : 0.89, e.clientX - cv.getBoundingClientRect().left);
+  }, { passive: false });
+
+  // 桌面端：鼠标悬停是完整十字光标（竖线贯穿全高 + 横线只走主图 + 右轴价格 + 底轴时间），
+  // 触摸端仍用长按浮层，互不影响。四条线全用绝对定位的 DOM，鼠标移动不触发 canvas 重绘
+  // ——上万根 K 线的重绘要几十毫秒，跟着鼠标跑必然拖影。
+  function crossEls() {
+    return { xl: $('xline'), yl: $('yline'), yt: $('ytag'), xt: $('xtag') };
+  }
+  function barIndexAtX(x) {
+    const pw = crossGeom.plotW > 0 ? crossGeom.plotW : Math.max(10, W - AXIS_W);
+    return Math.max(0, Math.min(total - 1, Math.floor(view.start + (x / pw) * view.count)));
+  }
+  function hideCross() {
+    crossOn = false;
+    const { xl, yl, yt, xt } = crossEls();
+    if (xl) xl.style.display = 'none';
+    if (yl) yl.style.display = 'none';
+    if (yt) yt.style.display = 'none';
+    if (xt) xt.style.display = 'none';
+  }
+  // 平移缩放、切周期、改窗口大小之后，光标还停在旧像素位置上会指着别的K线，必须重算一次
+  function syncCross() {
+    if (crossOn) { updateCross(crossXY.x, crossXY.y); broadcastHoverAtX(crossXY.x); }
+    else renderSyncLine();
+  }
+  // ---------- 多周期联动竖线：源窗格取游标所在K线时间，目标窗格按时间找对应K线 ----------
+  function crossTimeAtX(x) {
+    const g = crossGeom;
+    if (!g.plotW || g.isTrend || !total || !bars.length || !(view.count > 0)) return null;
+    if (x < 0 || x > g.plotW) return null;
+    const idx = barIndexAtX(x);
+    const b = bars[idx];
+    if (!b) return null;
+    const t = parseDate(b.d);
+    return t > 0 ? { t: t, d: String(b.d) } : null;
+  }
+  function barIndexForTime(t, rawD) {
+    if (!t || !total || !bars.length) return -1;
+    let lo = 0, hi = total;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const mt = parseDate(bars[mid].d);
+      if (mt < t) lo = mid + 1; else hi = mid;
+    }
+    if (lo < total && parseDate(bars[lo].d) === t) return lo;
+    const ds = String(rawD || '');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ds)) {
+      // 日/周/月/季/年源只给日期：目标为分钟线时归到该日第一根；否则取不晚于它的最近一根
+      if (lo < total && String(bars[lo].d).slice(0, 10) === ds) return lo;
+      if (lo > 0) return lo - 1;
+      return 0;
+    }
+    // 分钟源：分钟线时间戳是周期末（如 09:35 / 10:30），归到第一根 >= t 的目标分钟线；
+    // 日/周/月目标只带日期，取不晚于 t 的最近一根（当天盘中归当天）；越界贴首/末根。
+    const targetTimed = /\d{1,2}:\d{2}/.test(String(bars[0].d || ''));
+    if (targetTimed) {
+      if (lo >= total) return total - 1;
+      return lo < 0 ? 0 : lo;
+    }
+    if (lo <= 0) return 0;
+    return lo - 1;
+  }
+  function showSyncLineAt(x) {
+    const xl = $('xline'); if (!xl) return;
+    if (syncLineX === x && xl.style.display === 'block') return;
+    syncLineX = x;
+    xl.style.left = x + 'px';
+    xl.style.display = 'block';
+  }
+  function hideSyncLineDom() {
+    const xl = $('xline'); if (!xl) return;
+    if (syncLineX === null && xl.style.display === 'none') return;
+    syncLineX = null;
+    xl.style.display = 'none';
+  }
+  function renderSyncLine() {
+    if (crossOn) return;
+    if (!syncCrossState.active) { hideSyncLineDom(); return; }
+    const g = crossGeom;
+    if (!g.plotW || !g.mainH || g.isTrend || !total || !bars.length || !(view.count > 0)) {
+      hideSyncLineDom(); return;
+    }
+    const idx = barIndexForTime(syncCrossState.t, syncCrossState.d);
+    if (idx < 0) { hideSyncLineDom(); return; }
+    const x = ((idx + 0.5 - view.start) / view.count) * g.plotW;
+    if (!(x >= 0 && x <= g.plotW)) { hideSyncLineDom(); return; }
+    showSyncLineAt(x);
+  }
+  function postPaneCross(active, ct, at) {
+    if (!IS_EMBED) return;
+    const key = active && ct ? ('1|' + ct.t + '|' + ct.d) : '0';
+    if (key === crossMsgLast) return;
+    crossMsgLast = key;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'chan-pane-cross', active: !!active,
+          t: ct ? ct.t : 0, d: ct ? ct.d : '', at: at || Date.now() }, '*');
+      }
+    } catch (e) {}
+  }
+  function setLocalSyncState(ct) {
+    const cur = syncCrossState;
+    if (cur.active && cur.local && cur.t === ct.t && cur.d === ct.d) return;
+    syncCrossState = { active: true, local: true, t: ct.t, d: ct.d, at: Date.now() };
+  }
+  function broadcastHoverAtX(x) {
+    if (!IS_EMBED) return;
+    const ct = crossTimeAtX(x);
+    if (!ct) {
+      if (syncCrossState.active) syncCrossState = { active: false, local: false, t: 0, d: '', at: Date.now() };
+      postPaneCross(false, null, Date.now());
+      return;
+    }
+    setLocalSyncState(ct);
+    postPaneCross(true, ct, syncCrossState.at);
+  }
+  function setLocalSyncFromX(x) {
+    if (!IS_EMBED) return false;
+    const ct = crossTimeAtX(x);
+    if (!ct) { clearLocalSync(true); return false; }
+    setLocalSyncState(ct);
+    postPaneCross(true, ct, syncCrossState.at);
+    renderSyncLine();
+    return true;
+  }
+  function clearLocalSync(notify) {
+    if (!IS_EMBED) return;
+    syncCrossState = { active: false, local: false, t: 0, d: '', at: Date.now() };
+    if (!crossOn) hideSyncLineDom();
+    if (notify) postPaneCross(false, null, syncCrossState.at);
+  }
+  function applyRemoteCross(d) {
+    const at = +d.at || 0;
+    if (syncCrossState.active && syncCrossState.local && at && syncCrossState.at && at < syncCrossState.at) return;
+    if (!d.active) {
+      syncCrossState = { active: false, local: false, t: 0, d: '', at: at };
+      if (!crossOn) hideSyncLineDom();
+      return;
+    }
+    const t = +d.t || 0, ds = String(d.d || '');
+    if (!t) return;
+    if (syncCrossState.active && !syncCrossState.local && syncCrossState.t === t && syncCrossState.d === ds) return;
+    syncCrossState = { active: true, local: false, t: t, d: ds, at: at };
+    renderSyncLine();
+  }
+  function updateCross(x, y) {
+    const g = crossGeom;
+    const { xl, yl, yt, xt } = crossEls();
+    if (!g.plotW || !g.mainH || (!total && !g.isTrend)) { hideCross(); return; }
+    crossOn = true; crossXY = { x, y };
+    const inX = x >= 0 && x <= g.plotW;                 // 竖线只在绘图区内显示，免得压到价格轴
+    const inY = y >= 0 && y <= g.mainH;                 // 横线只走主图，不跨进成交量/MACD
+    if (xl) { xl.style.left = x + 'px'; xl.style.display = inX ? 'block' : 'none'; }
+    if (yl) {
+      yl.style.top = y + 'px';
+      yl.style.width = g.plotW + 'px';
+      yl.style.display = inY ? 'block' : 'none';
+    }
+    // 右轴价格：和主图 y() 用同一套线性映射，读数与刻度线严丝合缝
+    if (yt) {
+      if (inY && g.yHi > g.yLo) {
+        const pv = g.yLo + (1 - y / g.mainH) * (g.yHi - g.yLo);
+        yt.textContent = formatPrice(pv);
+        yt.style.left = (AXIS_SHOW ? g.plotW : Math.max(0, g.plotW - 46)) + 'px';
+        yt.style.top = Math.max(0, Math.min(g.totalH - 16, y - 8)) + 'px';
+        yt.style.display = 'block';
+      } else yt.style.display = 'none';
+    }
+    // 底轴时间：跟着竖线，贴左右边时把标签推回画布内
+    if (xt) {
+      let txt = '';
+      if (g.isTrend) txt = '分时';
+      else if (total) {
+        const idx = barIndexAtX(x);
+        const b = bars[idx];
+        if (b) txt = isMinPeriod() ? b.d.slice(5, 10).replace('-', '/') + ' ' + b.d.slice(11, 16) : b.d;
+      }
+      if (inX && txt) {
+        xt.textContent = txt;
+        xt.style.top = (g.totalH + 1) + 'px';
+        xt.style.display = 'block';
+        const w = xt.offsetWidth || 64;
+        xt.style.left = Math.max(0, Math.min(W - w, x - w / 2)) + 'px';
+      } else {
+        xt.style.display = 'none';
+      }
+    }
+  }
+
+  // M1：悬停要写 DOM（十字线 4 个 style）再读 offsetWidth，每次 pointermove 都做一遍会造成
+  // 逐次强制同步重排。这里收进 rAF 合帧：一帧最多算一次，抬起鼠标也不丢最后一帧。
+  let _hoverRaf = 0, _hoverPt = null;
+  cv.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse' || pointers.size > 0) return;
+    _hoverPt = { x: e.clientX, y: e.clientY };
+    if (_hoverRaf) return;
+    _hoverRaf = requestAnimationFrame(() => {
+      _hoverRaf = 0;
+      const p = _hoverPt; if (!p) return;
+      const rect = cv.getBoundingClientRect();
+      const x = p.x - rect.left, y = p.y - rect.top;
+      if (x < 0 || x > rect.width || y < 0 || y > rect.height) {
+        clearLocalSync(true); hideCross(); hideKInfo(); return;
+      }
+      updateCross(x, y);
+      showKInfo(x, y);
+      broadcastHoverAtX(x);
+    });
+  });
+  cv.addEventListener('pointerleave', e => {
+    if (e.pointerType !== 'mouse') return;
+    // 必须把已排队的那一帧一起掐掉：pointermove 与 pointerleave 可能落在同一帧，
+    // leave 先 hide、随后排队的回调又把十字线/信息卡按旧坐标画回来，鼠标移出画布后
+    // 它们会冻在屏上直到再次进入。_hoverPt 也要清，否则回调里的 `if (!p) return` 永远不生效。
+    _hoverPt = null;
+    if (_hoverRaf) { cancelAnimationFrame(_hoverRaf); _hoverRaf = 0; }
+    hideCross();
+    hideKInfo();
+    clearLocalSync(true);
+  });
+
+  // 点击 / 拖动（触屏与鼠标同样）：竖线时间取当前指针位置对应的K线；拖动时随视图滚动更新。
+  // 用 capture=false 挂在原手势监听之后，复用原有平移/缩放结果，不改变手势判定；仅多周期窗格启用。
+  if (IS_EMBED) {
+    cv.addEventListener('pointerdown', e => {
+      localPointerIds.add(e.pointerId);
+      if (pointers.size > 1) { clearLocalSync(true); return; }
+      const rect = cv.getBoundingClientRect();
+      setLocalSyncFromX(e.clientX - rect.left);
+    });
+    cv.addEventListener('pointermove', e => {
+      if (!localPointerIds.has(e.pointerId)) return;
+      if (pointers.size > 1) return;
+      const rect = cv.getBoundingClientRect();
+      setLocalSyncFromX(e.clientX - rect.left);
+    });
+    cv.addEventListener('pointerup', e => {
+      if (!localPointerIds.has(e.pointerId)) return;
+      localPointerIds.delete(e.pointerId);
+      if (!localPointerIds.size) {
+        const rect = cv.getBoundingClientRect();
+        setLocalSyncFromX(e.clientX - rect.left);
+      }
+    });
+    cv.addEventListener('pointercancel', e => {
+      localPointerIds.delete(e.pointerId);
+      if (!localPointerIds.size) clearLocalSync(true);
+    });
+    window.addEventListener('message', e => {
+      const d = e.data;
+      if (!d || d.type !== 'chan-embed-cross') return;
+      applyRemoteCross(d);
+    });
+  }
+
+  document.querySelectorAll('.rangebtns button').forEach(b => {
+    b.addEventListener('click', () => {
+      const k = b.dataset.range;
+      if (!k) return;
+      if (k === 'custom') { openRangeModal(); return; }
+      if (k === 'latest') { goLatest(); return; }
+      if (!total) return;
+      if (k === 'all') {
+        stopGlide();
+        view.start = 0; view.count = total; clampView();
+        customRange = null; rangeMode = 'all'; syncRangeUI(); draw();
+        return;
+      }
+      customRange = null; rangeMode = k; syncRangeUI();
+      setRange(k);
+    });
+  });
+  (function initRangeModal() {
+    const m = $('rangeModal'); if (!m) return;
+    const form = $('rangeForm');
+    if (form) form.addEventListener('submit', e => { e.preventDefault(); submitRangeModal(); });
+    const close = $('rangeClose'); if (close) close.addEventListener('click', () => closeRangeModal());
+    const cancel = $('rangeCancel'); if (cancel) cancel.addEventListener('click', () => closeRangeModal());
+    const histOk = $('rangeHistOk');
+    if (histOk) histOk.addEventListener('click', () => {
+      if (rangeHistLoading) return;
+      if (!rangeHistPending) return;
+      rangeHistStartFetch();
+    });
+    const histCancel = $('rangeHistCancel');
+    if (histCancel) histCancel.addEventListener('click', () => {
+      if (rangeHistLoading) { rangeHistStopLoading(); return; }
+      rangeHistSkip();
+    });
+    m.addEventListener('click', e => {
+      if (!rangeModalOpen) return;
+      if (e.target === m || (e.target && e.target.getAttribute && e.target.getAttribute('data-range-close') === '1')) closeRangeModal();
+    });
+    const partsBox = $('rangeDateParts');
+    if (partsBox) {
+      partsBox.addEventListener('focusin', e => {
+        const inp = e.target && e.target.closest ? e.target.closest('input') : null;
+        if (!inp) return;
+        setTimeout(() => { try { if (document.activeElement === inp) inp.select(); } catch (err) {} }, 0);
+      });
+      partsBox.addEventListener('input', e => {
+        const inp = e.target && e.target.closest ? e.target.closest('input') : null;
+        if (!inp) return;
+        const s = String(inp.value || '').replace(/\D/g, '').slice(0, inp.maxLength);
+        if (inp.value !== s) inp.value = s;
+        rangeEditClear();
+        if (s.length >= inp.maxLength) {
+          const next = rangePartInputs()[RANGE_PARTS.indexOf(inp.id) + 1];
+          if (next && !next.disabled) { try { next.focus(); next.select(); } catch (err) {} }
+        }
+      });
+      partsBox.addEventListener('keydown', e => {
+        const inp = e.target && e.target.closest ? e.target.closest('input') : null;
+        if (!inp || e.ctrlKey || e.metaKey || e.altKey) return;
+        const idx = RANGE_PARTS.indexOf(inp.id), list = rangePartInputs();
+        const prev = list[idx - 1], next = list[idx + 1];
+        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && inp.selectionStart === inp.selectionEnd) {
+          const back = e.key === 'ArrowLeft';
+          if (back && inp.selectionStart === 0 && prev) { e.preventDefault(); prev.focus(); try { prev.setSelectionRange(prev.value.length, prev.value.length); } catch (err) {} return; }
+          if (!back && inp.selectionStart === inp.value.length && next) { e.preventDefault(); next.focus(); try { next.setSelectionRange(0, 0); } catch (err) {} return; }
+        }
+        if (e.key === 'Backspace' && inp.value === '' && prev) {
+          e.preventDefault(); prev.value = prev.value.slice(0, -1); prev.focus();
+          try { prev.setSelectionRange(prev.value.length, prev.value.length); } catch (err) {}
+          rangeEditClear(); return;
+        }
+        if ((e.key === '-' || e.key === ' ' || e.key === ':' || e.key === '/') && next) { e.preventDefault(); next.focus(); return; }
+        if (e.key.length === 1 && !/[0-9]/.test(e.key)) e.preventDefault();
+      });
+      partsBox.addEventListener('focusout', e => {
+        const inp = e.target && e.target.closest ? e.target.closest('input') : null;
+        if (inp && inp.id !== 'rangeYear' && inp.value.length === 1) inp.value = '0' + inp.value;
+      });
+      partsBox.addEventListener('paste', e => {
+        const inp = e.target && e.target.closest ? e.target.closest('input') : null;
+        const cd = e.clipboardData || window.clipboardData;
+        if (!inp || !cd) return;
+        const text = String(cd.getData('text') || '').trim(), digits = text.replace(/\D/g, '');
+        const dateShape = /^\d{4}\D+\d{1,2}\D+\d{1,2}\D+\d{1,2}\D+\d{1,2}/.test(text);
+        if (!(digits.length === 8 || digits.length === 12 || dateShape)) return;
+        e.preventDefault(); setRangeInputText(text); rangeEditClear();
+        const emptyPart = rangePartInputs().find(el => !el.disabled && !el.value);
+        focusRangeInput(emptyPart ? emptyPart.id : 'rangeMinute');
+      });
+    }
+    document.addEventListener('keydown', e => {
+      if (rangeModalOpen && (e.key === 'Escape' || e.key === 'Esc')) { e.preventDefault(); closeRangeModal(); }
+    });
+    const tag = $('rangeTag');
+    if (tag) tag.addEventListener('click', () => openRangeModal());
+    const rangeTrainBtn = $('rangeTrainBtn');
+    if (rangeTrainBtn) rangeTrainBtn.addEventListener('click', () => {
+      if (rangeHistLoading || form && form.getAttribute('aria-busy') === 'true') return;
+      rangeTrainIntent = true;
+      const title = $('rangeDialogTitle'), ok = $('rangeOk'), hint = $('rangeHint');
+      if (title) title.textContent = '训练起点';
+      if (ok) ok.textContent = '开始训练';
+      if (hint) hint.textContent = '填写起点日期时间；只显示起点及之前的历史K线，不载入未来行情。';
+      submitRangeModal();
+    });
+    const trainNext = $('trainNext'); if (trainNext) trainNext.addEventListener('click', () => trainNextBar());
+    const trainPlay = $('trainPlay'); if (trainPlay) trainPlay.addEventListener('click', () => toggleTrainPlay());
+    const trainRestart = $('trainRestart'); if (trainRestart) trainRestart.addEventListener('click', () => restartTrain());
+    const trainExit = $('trainExit'); if (trainExit) trainExit.addEventListener('click', () => exitTrainMode());
+    syncRangeUI();
+  })();
+
+  // ---------- 搜索 ----------
+  // 顶部代码输入框已整块移除，换标的统一走行情列表：分类 tab 下面的 #wlSearch（管五类）
+  // 或直接点列表条目。这里不再保留旧绑定——留着 q / clearBtn / goBtn 这几个对 null 元素的
+  // 引用，正是上一版「点列表不切换」的根因。
+
+  // ---------- 行情列表（指数 / 板块·申万 / 个股 / ETF / 外围） ----------
+  // 静态目录：A股指数/个股/ETF 直接走通用行情管线；申万行业(src=sw)、外围(src=global)走专用数据源。
+  const WATCHLIST = {
+    index: { label: '指数', items: [
+      // 按 g 分五类：上证 / 深证 / 科创 / 创业 / 北证（渲染时 x.g 变化处插一条分组小标题）
+      { code: '000001', name: '上证指数', g: '上证指数', market: 1 },
+      { code: '000016', name: '上证50', g: '上证指数', market: 1 },
+      { code: '000010', name: '上证180', g: '上证指数', market: 1 },
+      { code: '000009', name: '上证380', g: '上证指数', market: 1 },
+      { code: '000300', name: '沪深300', g: '上证指数', market: 1 },
+      { code: '000510', name: '中证A500', g: '上证指数', market: 1 },
+      { code: '000905', name: '中证500', g: '上证指数', market: 1 },
+      { code: '000852', name: '中证1000', g: '上证指数', market: 1 },
+      { code: '000985', name: '中证全指', g: '上证指数', market: 1 },
+      { code: '000922', name: '中证红利', g: '上证指数', market: 1 },
+      { code: '000015', name: '红利指数', g: '上证指数', market: 1 },
+
+      { code: '399001', name: '深证成指', g: '深证指数', market: 0 },
+      { code: '399106', name: '深证综指', g: '深证指数', market: 0 },
+      { code: '399330', name: '深证100', g: '深证指数', market: 0 },
+      { code: '399005', name: '中小100', g: '深证指数', market: 0 },
+      { code: '399303', name: '国证2000', g: '深证指数', market: 0 },
+
+      { code: '000688', name: '科创50', g: '科创', market: 1 },
+      { code: '000698', name: '科创100', g: '科创', market: 1 },
+      { code: '000680', name: '科创综指', g: '科创', market: 1 },
+      { code: '000685', name: '科创芯片', g: '科创', market: 1 },
+      { code: '000683', name: '科创生物', g: '科创', market: 1 },
+      { code: '000687', name: '科创高装', g: '科创', market: 1 },
+      { code: '000692', name: '科创新能', g: '科创', market: 1 },
+      { code: '000693', name: '科创机械', g: '科创', market: 1 },
+
+      { code: '399006', name: '创业板指', g: '创业', market: 0 },
+      { code: '399673', name: '创业板50', g: '创业', market: 0 },
+      { code: '399102', name: '创业板综', g: '创业', market: 0 },
+      { code: '399012', name: '创业300', g: '创业', market: 0 },
+      { code: '399019', name: '创业200', g: '创业', market: 0 },
+
+      { code: '899050', name: '北证50', g: '北证', market: 116 },
+    ] },
+    sector: { label: '板块', items: [
+      { code: '801010', name: '农林牧渔' }, { code: '801030', name: '基础化工' }, { code: '801040', name: '钢铁' },
+      { code: '801050', name: '有色金属' }, { code: '801080', name: '电子' }, { code: '801110', name: '家用电器' },
+      { code: '801120', name: '食品饮料' }, { code: '801130', name: '纺织服饰' }, { code: '801140', name: '轻工制造' },
+      { code: '801150', name: '医药生物' }, { code: '801160', name: '公用事业' }, { code: '801170', name: '交通运输' },
+      { code: '801180', name: '房地产' }, { code: '801200', name: '商贸零售' }, { code: '801210', name: '社会服务' },
+      { code: '801230', name: '综合' }, { code: '801710', name: '建筑材料' }, { code: '801720', name: '建筑装饰' },
+      { code: '801730', name: '电力设备' }, { code: '801740', name: '国防军工' }, { code: '801750', name: '计算机' },
+      { code: '801760', name: '传媒' }, { code: '801770', name: '通信' }, { code: '801780', name: '银行' },
+      { code: '801790', name: '非银金融' }, { code: '801880', name: '汽车' }, { code: '801890', name: '机械设备' },
+      { code: '801950', name: '煤炭' }, { code: '801960', name: '石油石化' }, { code: '801970', name: '环保' },
+      { code: '801980', name: '美容护理' },
+    ] },
+    stock: { label: '个股', items: [
+      { code: '600519', name: '贵州茅台' }, { code: '300750', name: '宁德时代' }, { code: '600036', name: '招商银行' },
+      { code: '000858', name: '五粮液' }, { code: '601318', name: '中国平安' }, { code: '601398', name: '工商银行' },
+      { code: '600276', name: '恒瑞医药' }, { code: '000333', name: '美的集团' }, { code: '002594', name: '比亚迪' },
+      { code: '600900', name: '长江电力' }, { code: '601899', name: '紫金矿业' }, { code: '600030', name: '中信证券' },
+      { code: '000651', name: '格力电器' }, { code: '601012', name: '隆基绿能' }, { code: '600887', name: '伊利股份' },
+      { code: '002415', name: '海康威视' }, { code: '601888', name: '中国中免' }, { code: '600309', name: '万华化学' },
+      { code: '603259', name: '药明康德' }, { code: '300059', name: '东方财富' }, { code: '601166', name: '兴业银行' },
+      { code: '600031', name: '三一重工' }, { code: '603288', name: '海天味业' }, { code: '688981', name: '中芯国际' },
+      { code: '002714', name: '牧原股份' }, { code: '000725', name: '京东方A' }, { code: '002230', name: '科大讯飞' },
+      { code: '600438', name: '通威股份' }, { code: '600009', name: '上海机场' }, { code: '601628', name: '中国人寿' },
+    ] },
+    etf: { label: 'ETF', items: [
+      { code: '510300', name: '沪深300ETF' }, { code: '510500', name: '中证500ETF' }, { code: '510050', name: '上证50ETF' },
+      { code: '588000', name: '科创50ETF' }, { code: '159915', name: '创业板ETF' }, { code: '512010', name: '医药ETF' },
+      { code: '512660', name: '军工ETF' }, { code: '512880', name: '证券ETF' }, { code: '515030', name: '新能源车ETF' },
+      { code: '512760', name: '芯片ETF' }, { code: '512000', name: '券商ETF' }, { code: '159919', name: '300ETF嘉实' },
+      { code: '510330', name: '300ETF华夏' }, { code: '588080', name: '科创50ETF易' }, { code: '512690', name: '酒ETF' },
+      { code: '515790', name: '光伏ETF' }, { code: '513050', name: '中概互联ETF' }, { code: '518880', name: '黄金ETF' },
+      { code: '511380', name: '可转债ETF' }, { code: '516160', name: '新能源ETF' }, { code: '515880', name: '通信ETF' },
+      { code: '562500', name: '机器人ETF' }, { code: '159928', name: '消费ETF' }, { code: '560010', name: '中证1000ETF' },
+      { code: '513100', name: '纳指ETF' }, { code: '159920', name: '恒生ETF' },
+    ] },
+    future: { label: '期货', items: [
+      // 国内期货主连：走东方财富行情（push2his，CORS 放行），code 是页面内部代号，
+      // 真实 secid 见 EM_SEC 映射表。全部为主力连续合约。
+      { code: 'IF', name: '沪深300股指', g: '金融期货', src: 'em' },
+      { code: 'IH', name: '上证50股指', g: '金融期货', src: 'em' },
+      { code: 'IC', name: '中证500股指', g: '金融期货', src: 'em' },
+      { code: 'IM', name: '中证1000股指', g: '金融期货', src: 'em' },
+      { code: 'T', name: '10年期国债', g: '金融期货', src: 'em' },
+      { code: 'TF', name: '5年期国债', g: '金融期货', src: 'em' },
+      { code: 'RB', name: '螺纹钢', g: '商品期货', src: 'em' },
+      { code: 'HC', name: '热卷', g: '商品期货', src: 'em' },
+      { code: 'I', name: '铁矿石', g: '商品期货', src: 'em' },
+      { code: 'J', name: '焦炭', g: '商品期货', src: 'em' },
+      { code: 'JM', name: '焦煤', g: '商品期货', src: 'em' },
+      { code: 'CU', name: '沪铜', g: '商品期货', src: 'em' },
+      { code: 'AL', name: '沪铝', g: '商品期货', src: 'em' },
+      { code: 'AU', name: '沪金', g: '商品期货', src: 'em' },
+      { code: 'AG', name: '沪银', g: '商品期货', src: 'em' },
+      { code: 'SC', name: '原油', g: '商品期货', src: 'em' },
+      { code: 'FU', name: '燃油', g: '商品期货', src: 'em' },
+      { code: 'RU', name: '橡胶', g: '商品期货', src: 'em' },
+      { code: 'M', name: '豆粕', g: '商品期货', src: 'em' },
+      { code: 'Y', name: '豆油', g: '商品期货', src: 'em' },
+      { code: 'P', name: '棕榈油', g: '商品期货', src: 'em' },
+      { code: 'C', name: '玉米', g: '商品期货', src: 'em' },
+      { code: 'SR', name: '白糖', g: '商品期货', src: 'em' },
+      { code: 'CF', name: '棉花', g: '商品期货', src: 'em' },
+      { code: 'TA', name: 'PTA', g: '商品期货', src: 'em' },
+      { code: 'MA', name: '甲醇', g: '商品期货', src: 'em' },
+      { code: 'FG', name: '玻璃', g: '商品期货', src: 'em' },
+      { code: 'SA', name: '纯碱', g: '商品期货', src: 'em' },
+    ] },
+
+    global: { label: '外围', items: [
+      // 全球指数（腾讯专用接口，能出完整日K）：港股 hk 前缀走 fqkline，美股 us 前缀走 usfqkline
+      { code: 'hkHSI', name: '恒生指数', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'hkHSTECH', name: '恒生科技', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'hkHSCEI', name: '国企指数', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'usDJI', name: '道琼斯', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'usIXIC', name: '纳斯达克', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'usINX', name: '标普500', unit: '点', g: '全球指数', src: 'global' },
+      { code: 'usNDX', name: '纳斯达克100', unit: '点', g: '全球指数', src: 'global' },
+      // 外盘商品：期货合约走东方财富（CORS 放行，能出完整日K）；伦敦金/银是现货，
+      // 东财无对应连续 K 线，保留 noKline 走腾讯实时价。
+      { code: 'hf_XAU', name: '伦敦金', unit: '美元/盎司', g: '外盘商品', src: 'global', noKline: 1 },
+      { code: 'hf_GC', name: '纽约黄金', unit: '美元/盎司', g: '外盘商品', src: 'em' },
+      { code: 'hf_XAG', name: '伦敦银', unit: '美元/盎司', g: '外盘商品', src: 'global', noKline: 1 },
+      { code: 'hf_SI', name: '纽约白银', unit: '美元/盎司', g: '外盘商品', src: 'em' },
+      { code: 'hf_HG', name: 'COMEX铜', unit: '美元/吨', g: '外盘商品', src: 'em' },
+      { code: 'hf_CL', name: 'WTI原油', unit: '美元/桶', g: '外盘商品', src: 'em' },
+      { code: 'hf_OIL', name: '布伦特原油', unit: '美元/桶', g: '外盘商品', src: 'em' },
+      { code: 'hf_NG', name: '天然气', unit: '美元', g: '外盘商品', src: 'em' },
+      // 导入的 XAUUSD 5 分 CSV 已合并进上面的「伦敦金 hf_XAU」：
+      // 分钟周期由 /api/hf 直接读本地 CSV，日线及以上仍走新浪外盘（历史更深）。
+    ] },
+  };
+
+  // ---------- 名录目录：板块 / 期货 / 外围，向本机服务要一份，不再写死 ----------
+  // 本机服务装了 pytdxdata，能直连通达信（TCP 7709）把板块指数、期货主连、国际指数拉全；
+  // 云端静态页没有 /api/catalog（404），拿不到就继续用上面写死的那几张表，不影响打开。
+  const CAT_KEY = 'chan.catalog';
+  const CAT_TTL = 6 * 3600 * 1000;
+  const catState = { loaded: false, loading: false, err: '' };
+
+  async function ensureCatalog(force) {
+    if (catState.loading) return;
+    if (catState.loaded && !force) return;
+    catState.loading = true;
+    let d = null;
+    if (!force) {
+      try {
+        const c = JSON.parse(localStorage.getItem(CAT_KEY) || 'null');
+        if (c && c.d && (Date.now() - (c.t || 0)) < CAT_TTL) d = c.d;
+      } catch (e) { /* 存档坏了就当没有 */ }
+    }
+    if (!d) {
+      try {
+        const r = await apiFetch('/api/catalog', { cache: 'no-store' });
+        d = await resJson(r);
+      } catch (e) { d = null; catState.err = String((e && e.message) || e); }
+      if (d && d.ok) { try { localStorage.setItem(CAT_KEY, JSON.stringify({ t: Date.now(), d: d })); } catch (e) {} }
+    }
+    catState.loading = false;
+    if (!d || !d.ok) return;          // 云端 / 没装 pytdxdata：保持静态表
+    catState.loaded = true;
+    applyCatalog(d);
+  }
+
+  function applyCatalog(d) {
+    // src 一律给空串：空串表示「交给服务端按代码自动挑源」，不会被分类默认源（申万 sw / 腾讯 global）顶掉
+    const norm = x => ({ code: String(x.code || ''), name: String(x.name || ''), g: x.g || '', src: '' });
+    if (Array.isArray(d.boards) && d.boards.length) {
+      WATCHLIST.sector.items = d.boards.map(norm);          // 行业 / 概念 / 地区板块指数 880xxx
+    }
+    if (Array.isArray(d.futures) && d.futures.length) {
+      WATCHLIST.future.items = d.futures.map(norm);         // 国内期货主连（通达信 L8 那一档）
+    }
+    if (Array.isArray(d.global) && d.global.length) {
+      // 外围：原来那几张腾讯的（恒生 / 道指 / 纳指 / 标普）保留，国际指数另起一组，同名不重复放
+      const have = new Set(WATCHLIST.global.items.map(x => String(x.name || '')));
+      const add = d.global.map(x => ({ ...norm(x), g: '国际指数' }));
+      const uniq = add.filter(x => x.name && !have.has(x.name));
+      if (uniq.length) WATCHLIST.global.items = WATCHLIST.global.items.concat(uniq);
+    }
+    renderWatchlist();
+  }
+  // 全量名录（离线内置）：A股指数 751 只、沪深 ETF 1717 只，点击时按 market 指明市场，避免 000838 这类与股票同码。
+  const WL_INDEX_ALL = [
+    ["000001","上证指数",1],
+    ["000002","A股指数",1],
+    ["000004","工业指数",1],
+    ["000005","商业指数",1],
+    ["000006","地产指数",1],
+    ["000007","公用指数",1],
+    ["000008","综合指数",1],
+    ["000009","上证380",1],
+    ["000010","上证180",1],
+    ["000015","红利指数",1],
+    ["000016","上证50",1],
+    ["000017","新综指",1],
+    ["000018","180金融",1],
+    ["000019","治理指数",1],
+    ["000020","中型综指",1],
+    ["000021","180治理",1],
+    ["000025","180基建",1],
+    ["000026","180资源",1],
+    ["000027","180运输",1],
+    ["000028","180成长",1],
+    ["000029","180价值",1],
+    ["000030","180R成长",1],
+    ["000031","180R价值",1],
+    ["000032","上证能源",1],
+    ["000033","上证材料",1],
+    ["000034","上证工业",1],
+    ["000035","上证可选",1],
+    ["000036","上证消费",1],
+    ["000037","上证医药",1],
+    ["000038","上证金融",1],
+    ["000039","上证信息",1],
+    ["000040","上证通信",1],
+    ["000041","上证公用",1],
+    ["000042","上证央企",1],
+    ["000043","超大盘",1],
+    ["000044","上证中盘",1],
+    ["000045","上证小盘",1],
+    ["000046","上证中小",1],
+    ["000047","上证全指",1],
+    ["000048","责任指数",1],
+    ["000049","上证民企",1],
+    ["000050","50等权",1],
+    ["000051","180等权",1],
+    ["000052","50基本",1],
+    ["000053","180基本",1],
+    ["000054","上证海外",1],
+    ["000055","上证地企",1],
+    ["000056","上证国企",1],
+    ["000057","全指成长",1],
+    ["000058","全指价值",1],
+    ["000059","全R成长",1],
+    ["000060","全R价值",1],
+    ["000062","上证沪企",1],
+    ["000063","上证周期",1],
+    ["000064","非周期",1],
+    ["000065","上证龙头",1],
+    ["000066","上证商品",1],
+    ["000067","上证新兴",1],
+    ["000068","上证资源",1],
+    ["000069","消费80",1],
+    ["000070","能源等权",1],
+    ["000071","材料等权",1],
+    ["000072","工业等权",1],
+    ["000073","可选等权",1],
+    ["000074","消费等权",1],
+    ["000075","医药等权",1],
+    ["000076","金融等权",1],
+    ["000077","信息等权",1],
+    ["000078","通信等权",1],
+    ["000079","公用等权",1],
+    ["000090","上证流通",1],
+    ["000091","沪财中小",1],
+    ["000092","资源50",1],
+    ["000093","180分层",1],
+    ["000094","上证上游",1],
+    ["000095","上证中游",1],
+    ["000096","上证下游",1],
+    ["000097","高端装备",1],
+    ["000098","上证F200",1],
+    ["000099","上证F300",1],
+    ["000100","上证F500",1],
+    ["000102","沪投资品",1],
+    ["000103","沪消费品",1],
+    ["000104","380能源",1],
+    ["000105","380材料",1],
+    ["000106","380工业",1],
+    ["000107","380可选",1],
+    ["000108","380消费",1],
+    ["000109","380医药",1],
+    ["000110","380金融",1],
+    ["000111","380信息",1],
+    ["000112","380通信",1],
+    ["000113","380公用",1],
+    ["000114","持续产业",1],
+    ["000115","380等权",1],
+    ["000117","380成长",1],
+    ["000118","380价值",1],
+    ["000119","380R成长",1],
+    ["000120","380R价值",1],
+    ["000121","医药主题",1],
+    ["000122","上证农业",1],
+    ["000123","180动态",1],
+    ["000125","180稳定",1],
+    ["000126","消费50",1],
+    ["000128","380基本",1],
+    ["000129","180波动",1],
+    ["000130","380波动",1],
+    ["000131","上证高新",1],
+    ["000132","上证100",1],
+    ["000133","上证150",1],
+    ["000134","上证银行",1],
+    ["000135","180高贝",1],
+    ["000136","180低贝",1],
+    ["000137","380高贝",1],
+    ["000138","380低贝",1],
+    ["000141","380动态",1],
+    ["000142","380稳定",1],
+    ["000145","优势资源",1],
+    ["000146","优势制造",1],
+    ["000147","优势消费",1],
+    ["000148","消费领先",1],
+    ["000149","180红利",1],
+    ["000150","380红利",1],
+    ["000151","上国红利",1],
+    ["000152","上央红利",1],
+    ["000153","上民红利",1],
+    ["000155","市值百强",1],
+    ["000158","上证环保",1],
+    ["000159","沪股通",1],
+    ["000160","沪新丝路",1],
+    ["000161","沪中国造",1],
+    ["000162","沪互联+",1],
+    ["000170","50AH优选",1],
+    ["000171","新兴成指",1],
+    ["000300","沪深300",1],
+    ["000500","内地企业",1],
+    ["000501","中国1000",1],
+    ["000510","中证A500",1],
+    ["000680","科创综指",1],
+    ["000681","科创价格",1],
+    ["000682","科创信息",1],
+    ["000683","科创生物",1],
+    ["000685","科创芯片",1],
+    ["000687","科创高装",1],
+    ["000688","科创50",1],
+    ["000689","科创材料",1],
+    ["000690","科创成长",1],
+    ["000691","科创ESG",1],
+    ["000692","科创新能",1],
+    ["000693","科创机械",1],
+    ["000695","科长三角",1],
+    ["000697","科大湾区",1],
+    ["000698","科创100",1],
+    ["000699","科创200",1],
+    ["000801","资源80",1],
+    ["000802","500沪市",1],
+    ["000803","300波动",1],
+    ["000804","500波动",1],
+    ["000805","A股资源",1],
+    ["000806","消费服务",1],
+    ["000807","食品饮料",1],
+    ["000808","医药生物",1],
+    ["000811","细分有色",1],
+    ["000812","细分机械",1],
+    ["000813","细分化工",1],
+    ["000814","细分医药",1],
+    ["000815","细分食品",1],
+    ["000816","细分地产",1],
+    ["000817","兴证海西",1],
+    ["000818","细分金融",1],
+    ["000819","有色金属",1],
+    ["000820","煤炭指数",1],
+    ["000821","300红利",1],
+    ["000822","500红利",1],
+    ["000823","800有色",1],
+    ["000824","国企红利",1],
+    ["000825","央企红利",1],
+    ["000826","民企红利",1],
+    ["000827","中证环保",1],
+    ["000828","300高贝",1],
+    ["000829","300低贝",1],
+    ["000830","500高贝",1],
+    ["000831","500低贝",1],
+    ["000838","创业价值",1],
+    ["000839","浙企综指",1],
+    ["000840","浙江民企",1],
+    ["000841","800医药",1],
+    ["000842","800等权",1],
+    ["000843","300动态",1],
+    ["000844","300稳定",1],
+    ["000846","ESG100",1],
+    ["000847","腾讯济安",1],
+    ["000849","300非银",1],
+    ["000850","300有色",1],
+    ["000852","中证1000",1],
+    ["000853","CSSW丝路",1],
+    ["000854","500原料",1],
+    ["000855","央视500",1],
+    ["000856","500工业",1],
+    ["000857","500医药",1],
+    ["000858","500信息",1],
+    ["000859","国企一带一路",1],
+    ["000860","结构调整",1],
+    ["000861","央企创新",1],
+    ["000863","CS精准医",1],
+    ["000865","上海国企",1],
+    ["000888","上证收益",1],
+    ["000891","新兴综指",1],
+    ["000894","中证A100USD",1],
+    ["000901","小康指数",1],
+    ["000902","中证流通",1],
+    ["000903","中证A100",1],
+    ["000904","中证200",1],
+    ["000905","中证500",1],
+    ["000906","中证800",1],
+    ["000907","中证700",1],
+    ["000908","300能源",1],
+    ["000909","300材料",1],
+    ["000910","300工业",1],
+    ["000911","300可选",1],
+    ["000912","300消费",1],
+    ["000913","300医药",1],
+    ["000914","300金融",1],
+    ["000915","300信息",1],
+    ["000916","300通信",1],
+    ["000917","300公用",1],
+    ["000918","300成长",1],
+    ["000919","300价值",1],
+    ["000920","300R成长",1],
+    ["000921","300R价值",1],
+    ["000922","中证红利",1],
+    ["000925","基本面50",1],
+    ["000926","中证央企",1],
+    ["000927","央企100",1],
+    ["000928","800能源",1],
+    ["000929","800材料",1],
+    ["000930","800工业",1],
+    ["000931","800可选",1],
+    ["000932","800消费",1],
+    ["000933","800医卫",1],
+    ["000934","800金地",1],
+    ["000935","800信息",1],
+    ["000936","800通信",1],
+    ["000937","800公用",1],
+    ["000938","中证民企",1],
+    ["000939","民企成长",1],
+    ["000940","财富大盘",1],
+    ["000941","新能源",1],
+    ["000942","内地消费",1],
+    ["000943","新基建50",1],
+    ["000944","内地资源",1],
+    ["000945","内地运输",1],
+    ["000947","内地银行",1],
+    ["000948","内地地产",1],
+    ["000949","中证农业",1],
+    ["000950","300基建",1],
+    ["000951","300银行",1],
+    ["000952","300地产",1],
+    ["000953","中证地企",1],
+    ["000954","地企100",1],
+    ["000955","中证国企",1],
+    ["000956","国企200",1],
+    ["000957","300运输",1],
+    ["000958","创业成长",1],
+    ["000959","银河99",1],
+    ["000961","中证上游",1],
+    ["000962","中证中游",1],
+    ["000963","中证下游",1],
+    ["000964","中证新兴",1],
+    ["000965","基本200",1],
+    ["000966","基本400",1],
+    ["000967","基本600",1],
+    ["000968","300周期",1],
+    ["000969","300非周",1],
+    ["000970","ESG40",1],
+    ["000971","等权90",1],
+    ["000972","300沪市",1],
+    ["000973","技术领先",1],
+    ["000974","800金融",1],
+    ["000975","钱江30",1],
+    ["000976","新华金牛",1],
+    ["000977","内地低碳",1],
+    ["000978","医药100",1],
+    ["000979","大宗商品",1],
+    ["000980","中证超大",1],
+    ["000981","300分层",1],
+    ["000982","500等权",1],
+    ["000983","智能资产",1],
+    ["000984","300等权",1],
+    ["000985","中证全指",1],
+    ["000986","全指能源",1],
+    ["000987","全指材料",1],
+    ["000988","全指工业",1],
+    ["000989","全指可选",1],
+    ["000990","全指消费",1],
+    ["000991","全指医药",1],
+    ["000992","金融地产",1],
+    ["000993","全指信息",1],
+    ["000994","全指通信",1],
+    ["000995","全指公用",1],
+    ["000996","领先行业",1],
+    ["000997","大消费",1],
+    ["000998","中证TMT",1],
+    ["000999","两岸三地",1],
+    ["399001","深证成指",0],
+    ["399002","深成指R",0],
+    ["399004","深证100R",0],
+    ["399005","中小100",0],
+    ["399006","创业板指",0],
+    ["399007","深证300",0],
+    ["399008","中小300",0],
+    ["399009","深证200",0],
+    ["399010","深证700",0],
+    ["399011","深证1000",0],
+    ["399012","创业300",0],
+    ["399013","深市精选",0],
+    ["399015","中小创新",0],
+    ["399016","深证创新",0],
+    ["399017","SME创新",0],
+    ["399018","创业创新",0],
+    ["399019","创业200",0],
+    ["399020","创业500",0],
+    ["399030","碳科技30",0],
+    ["399050","创新引擎",0],
+    ["399060","碳科技60",0],
+    ["399088","深创100",0],
+    ["399100","新指数",0],
+    ["399101","中小综指",0],
+    ["399102","创业板综",0],
+    ["399106","深证综指",0],
+    ["399107","深证A指",0],
+    ["399110","农林指数",0],
+    ["399120","采掘指数",0],
+    ["399130","制造指数",0],
+    ["399131","食品指数",0],
+    ["399132","纺织指数",0],
+    ["399133","木材指数",0],
+    ["399134","造纸指数",0],
+    ["399135","石化指数",0],
+    ["399136","电子指数",0],
+    ["399137","金属指数",0],
+    ["399138","机械指数",0],
+    ["399139","医药指数",0],
+    ["399140","水电指数",0],
+    ["399150","建筑指数",0],
+    ["399160","运输指数",0],
+    ["399170","信息指数",0],
+    ["399180","批零指数",0],
+    ["399190","金融指数",0],
+    ["399200","地产指数",0],
+    ["399210","服务指数",0],
+    ["399220","传播指数",0],
+    ["399230","综企指数",0],
+    ["399231","农林指数",0],
+    ["399232","采矿指数",0],
+    ["399233","制造指数",0],
+    ["399234","水电指数",0],
+    ["399235","建筑指数",0],
+    ["399236","批零指数",0],
+    ["399237","运输指数",0],
+    ["399238","餐饮指数",0],
+    ["399239","IT指数",0],
+    ["399240","金融指数",0],
+    ["399241","地产指数",0],
+    ["399242","商务指数",0],
+    ["399243","科研指数",0],
+    ["399244","公共指数",0],
+    ["399248","文化指数",0],
+    ["399249","综企指数",0],
+    ["399258","绿色低碳",0],
+    ["399259","创业低碳",0],
+    ["399260","先进制造",0],
+    ["399261","创业制造",0],
+    ["399262","数字经济",0],
+    ["399263","创业数字",0],
+    ["399264","创业软件",0],
+    ["399265","创新药械",0],
+    ["399266","创新能源",0],
+    ["399267","专精特新",0],
+    ["399268","深小巨人",0],
+    ["399269","创质量",0],
+    ["399274","深新基建",0],
+    ["399275","创医药",0],
+    ["399276","创科技",0],
+    ["399277","公共健康",0],
+    ["399278","长江100",0],
+    ["399279","云科技50",0],
+    ["399280","生物50",0],
+    ["399281","电子50",0],
+    ["399282","大数据50",0],
+    ["399283","机器人50",0],
+    ["399284","AI50",0],
+    ["399285","物联网50",0],
+    ["399286","区块链50",0],
+    ["399291","创精选88",0],
+    ["399292","民企发展",0],
+    ["399293","创业大盘",0],
+    ["399294","中小创Q",0],
+    ["399295","创价值",0],
+    ["399296","创成长",0],
+    ["399297","新浪100",0],
+    ["399300","沪深300",0],
+    ["399303","国证2000",0],
+    ["399310","国证A50",0],
+    ["399311","国证1000",0],
+    ["399312","国证300",0],
+    ["399313","巨潮100",0],
+    ["399314","巨潮大盘",0],
+    ["399315","巨潮中盘",0],
+    ["399316","巨潮小盘",0],
+    ["399317","国证A指",0],
+    ["399319","资源优势",0],
+    ["399320","国证服务",0],
+    ["399321","国证红利",0],
+    ["399322","国证治理",0],
+    ["399324","深证红利",0],
+    ["399326","成长40",0],
+    ["399328","深证治理",0],
+    ["399329","中小板指",0],
+    ["399330","深证100",0],
+    ["399332","深证创新",0],
+    ["399333","中小100R",0],
+    ["399335","深证央企",0],
+    ["399337","深证民营",0],
+    ["399339","深证科技",0],
+    ["399341","深证责任",0],
+    ["399344","深证300R",0],
+    ["399346","深证成长",0],
+    ["399348","深证价值",0],
+    ["399350","皖江30",0],
+    ["399351","创新示范",0],
+    ["399352","深企综指",0],
+    ["399353","国证物流",0],
+    ["399354","分析师指数",0],
+    ["399355","长三角",0],
+    ["399356","珠三角",0],
+    ["399357","环渤海",0],
+    ["399358","国证环保",0],
+    ["399359","国证基建",0],
+    ["399360","新硬件",0],
+    ["399361","在线消费",0],
+    ["399362","民企100",0],
+    ["399363","国证算力",0],
+    ["399364","消费100",0],
+    ["399365","国证粮食",0],
+    ["399366","能源金属",0],
+    ["399367","1000地产",0],
+    ["399368","国证军工",0],
+    ["399369","国证责任",0],
+    ["399370","国证成长",0],
+    ["399371","国证价值",0],
+    ["399372","大盘成长",0],
+    ["399373","大盘价值",0],
+    ["399374","中盘成长",0],
+    ["399375","中盘价值",0],
+    ["399376","小盘成长",0],
+    ["399377","小盘价值",0],
+    ["399378","ESG300",0],
+    ["399381","1000能源",0],
+    ["399382","1000材料",0],
+    ["399383","1000工业",0],
+    ["399384","1000可选",0],
+    ["399385","1000消费",0],
+    ["399386","1000医药",0],
+    ["399387","1000金融",0],
+    ["399388","1000信息",0],
+    ["399389","国证通信",0],
+    ["399390","1000公用",0],
+    ["399391","投资时钟",0],
+    ["399392","国证新兴",0],
+    ["399393","国证地产",0],
+    ["399394","国证医药",0],
+    ["399395","国证有色",0],
+    ["399396","国证食品",0],
+    ["399397","国证文化",0],
+    ["399398","绩效指数",0],
+    ["399399","中经GDP",0],
+    ["399400","大中盘",0],
+    ["399401","中小盘",0],
+    ["399402","周期100",0],
+    ["399403","防御100",0],
+    ["399405","大盘高贝",0],
+    ["399406","中盘低波",0],
+    ["399407","中盘高贝",0],
+    ["399408","小盘低波",0],
+    ["399409","小盘高贝",0],
+    ["399410","苏州率先",0],
+    ["399411","红利100",0],
+    ["399412","国证新能",0],
+    ["399415","I100",0],
+    ["399416","I300",0],
+    ["399417","新能源车",0],
+    ["399418","数据要素",0],
+    ["399419","国证高铁",0],
+    ["399420","国证保证",0],
+    ["399422","中关村A指",0],
+    ["399423","中关村50",0],
+    ["399428","国证定增",0],
+    ["399429","新丝路",0],
+    ["399431","国证银行",0],
+    ["399432","智能汽车",0],
+    ["399433","国证交运",0],
+    ["399434","数字传媒",0],
+    ["399435","国证农牧",0],
+    ["399436","绿色煤炭",0],
+    ["399437","证券龙头",0],
+    ["399438","绿色电力",0],
+    ["399439","国证油气",0],
+    ["399440","国证钢铁",0],
+    ["399441","生物医药",0],
+    ["399550","央视50",0],
+    ["399551","央视创新",0],
+    ["399552","央视成长",0],
+    ["399553","央视回报",0],
+    ["399554","央视治理",0],
+    ["399555","央视责任",0],
+    ["399556","央视生态",0],
+    ["399557","央视文化",0],
+    ["399602","中小成长",0],
+    ["399604","中小价值",0],
+    ["399606","创业板R",0],
+    ["399608","科技100",0],
+    ["399610","TMT50",0],
+    ["399611","中创100R",0],
+    ["399612","中创100",0],
+    ["399613","深证能源",0],
+    ["399614","深证材料",0],
+    ["399615","深证工业",0],
+    ["399616","深证可选",0],
+    ["399617","深证消费",0],
+    ["399618","深证医药",0],
+    ["399619","深证金融",0],
+    ["399620","深证信息",0],
+    ["399621","深证电信",0],
+    ["399622","深证公用",0],
+    ["399623","中小基础",0],
+    ["399624","中创400",0],
+    ["399625","中创500",0],
+    ["399626","中创成长",0],
+    ["399627","中创价值",0],
+    ["399628","700成长",0],
+    ["399629","700价值",0],
+    ["399630","1000成长",0],
+    ["399631","1000价值",0],
+    ["399632","深100EW",0],
+    ["399633","深300EW",0],
+    ["399634","中小等权",0],
+    ["399635","创业板EW",0],
+    ["399636","深证装备",0],
+    ["399637","深证地产",0],
+    ["399638","深证环保",0],
+    ["399639","深证大宗",0],
+    ["399640","创业基础",0],
+    ["399641","深证新兴",0],
+    ["399642","中小新兴",0],
+    ["399643","创业新兴",0],
+    ["399644","深证时钟",0],
+    ["399645","100低波",0],
+    ["399646","深消费50",0],
+    ["399647","深医药50",0],
+    ["399648","深证GDP",0],
+    ["399649","中小红利",0],
+    ["399650","中小治理",0],
+    ["399651","中小责任",0],
+    ["399652","中创高新",0],
+    ["399653","深证龙头",0],
+    ["399654","深证文化",0],
+    ["399655","深证绩效",0],
+    ["399656","100绩效",0],
+    ["399657","300绩效",0],
+    ["399658","中小绩效",0],
+    ["399659","深成指EW",0],
+    ["399660","中创EW",0],
+    ["399661","深证低波",0],
+    ["399662","深证高贝",0],
+    ["399663","中小低波",0],
+    ["399664","中小高贝",0],
+    ["399665","中创低波",0],
+    ["399666","中创高贝",0],
+    ["399667","创业成长",0],
+    ["399668","创业板V",0],
+    ["399669","深证农业",0],
+    ["399670","深周期50",0],
+    ["399671","深防御50",0],
+    ["399672","深红利50",0],
+    ["399673","创业板50",0],
+    ["399674","深A医药",0],
+    ["399675","深互联网",0],
+    ["399676","深医药EW",0],
+    ["399677","深互联EW",0],
+    ["399678","深次新股",0],
+    ["399679","深证200R",0],
+    ["399680","深成能源",0],
+    ["399681","深成材料",0],
+    ["399682","深成工业",0],
+    ["399683","深成可选",0],
+    ["399684","深成消费",0],
+    ["399685","深成医药",0],
+    ["399686","深成金融",0],
+    ["399687","深成信息",0],
+    ["399688","深成电信",0],
+    ["399689","深成公用",0],
+    ["399692","创业低波",0],
+    ["399693","安防产业",0],
+    ["399694","创业高贝",0],
+    ["399695","深证节能",0],
+    ["399696","深证创投",0],
+    ["399697","中关村60",0],
+    ["399698","优势成长",0],
+    ["399699","金融科技",0],
+    ["399701","深证F60",0],
+    ["399702","深证F120",0],
+    ["399703","深证F200",0],
+    ["399704","深证上游",0],
+    ["399705","深证中游",0],
+    ["399706","深证下游",0],
+    ["399707","CSSW证券",0],
+    ["399750","深主板50",0],
+    ["399802","500深市",0],
+    ["399803","工业4.0",0],
+    ["399804","中证体育",0],
+    ["399805","互联金融",0],
+    ["399806","环境治理",0],
+    ["399807","高铁产业",0],
+    ["399808","中证新能",0],
+    ["399809","保险主题",0],
+    ["399810","CSSW传媒",0],
+    ["399811","CSSW电子",0],
+    ["399812","养老产业",0],
+    ["399813","中证国安",0],
+    ["399814","大农业",0],
+    ["399850","深证50",0],
+    ["399852","中证1000",0],
+    ["399901","小康指数",0],
+    ["399902","中证流通",0],
+    ["399903","中证A100",0],
+    ["399904","中证200",0],
+    ["399905","中证500",0],
+    ["399906","中证800",0],
+    ["399907","中证700",0],
+    ["399908","300能源",0],
+    ["399909","300材料",0],
+    ["399910","300工业",0],
+    ["399911","300可选",0],
+    ["399912","300消费",0],
+    ["399913","300医药",0],
+    ["399914","300金融",0],
+    ["399915","300信息",0],
+    ["399916","300电信",0],
+    ["399917","300公用",0],
+    ["399918","300成长",0],
+    ["399919","300价值",0],
+    ["399920","300R成长",0],
+    ["399921","300R价值",0],
+    ["399922","中证红利",0],
+    ["399925","基本面50",0],
+    ["399926","中证央企",0],
+    ["399927","央企100",0],
+    ["399928","800能源",0],
+    ["399929","中证材料",0],
+    ["399930","中证工业",0],
+    ["399931","中证可选",0],
+    ["399932","800消费",0],
+    ["399933","800医卫",0],
+    ["399934","800金地",0],
+    ["399935","中证信息",0],
+    ["399936","中证电信",0],
+    ["399937","中证公用",0],
+    ["399938","中证民企",0],
+    ["399939","民企成长",0],
+    ["399940","财富大盘300",0],
+    ["399941","新能源",0],
+    ["399942","内地消费",0],
+    ["399943","内地基建",0],
+    ["399944","内地资源",0],
+    ["399945","内地运输",0],
+    ["399946","内地金融",0],
+    ["399947","内地银行",0],
+    ["399948","内地地产",0],
+    ["399949","内地农业",0],
+    ["399950","300基建",0],
+    ["399951","300银行",0],
+    ["399952","300地产",0],
+    ["399953","中证地企",0],
+    ["399954","地企100",0],
+    ["399955","中证国企",0],
+    ["399956","国企200",0],
+    ["399957","300运输",0],
+    ["399958","创业成长",0],
+    ["399959","军工指数",0],
+    ["399960","中证龙头",0],
+    ["399961","中证上游",0],
+    ["399962","中证中游",0],
+    ["399963","中证下游",0],
+    ["399964","中证新兴",0],
+    ["399965","800地产",0],
+    ["399966","800证保",0],
+    ["399967","中证军工",0],
+    ["399968","300周期",0],
+    ["399969","300非周",0],
+    ["399970","移动互联",0],
+    ["399971","中证传媒",0],
+    ["399972","300深市",0],
+    ["399973","中证国防",0],
+    ["399974","国企改革",0],
+    ["399975","证券公司",0],
+    ["399976","CS新能车",0],
+    ["399977","内地低碳",0],
+    ["399978","医药100",0],
+    ["399979","大宗商品",0],
+    ["399980","中证超大",0],
+    ["399981","300分层",0],
+    ["399982","500等权",0],
+    ["399983","地产等权",0],
+    ["399984","300等权",0],
+    ["399985","中证全指",0],
+    ["399986","中证银行",0],
+    ["399987","中证酒",0],
+    ["399989","中证医疗",0],
+    ["399990","煤炭等权",0],
+    ["399991","一带一路",0],
+    ["399992","CSWD并购",0],
+    ["399993","CSWD生科",0],
+    ["399994","信息安全",0],
+    ["399995","基建工程",0],
+    ["399996","智能家居",0],
+    ["399997","中证白酒",0],
+    ["399998","中证煤炭",0],
+    ["970070","创业板人工智能",0],
+    ["980001","湾创100",0],
+    ["980015","疫苗生科",0],
+    ["980016","医疗健康",0],
+    ["980017","国证芯片",0],
+    ["980018","卫星通信",0],
+    ["980022","机器人产业",0],
+    ["980023","南山50",0],
+    ["980027","国证储能电池",0],
+    ["980028","龙头家电",0],
+    ["980030","消费电子",0],
+    ["980032","新能电池",0],
+    ["980035","化肥农药",0],
+    ["980068","蓝色100",0],
+    ["980076","通用航空",0],
+    ["980092","自由现金流",0],
+    ["988006","CNTHKD",0],
+    ["988007","CNTUSD",0],
+    ["988106","CNTTRHKD",0],
+    ["988107","CNTTRUSD",0],
+    ["988201","湾创100R",0],
+    ["899050","北证50",2],
+    ["899601","北证专精特新",2]
+  ];
+  const WL_ETF_ALL = [
+    ["510010","180治理ETF交银",1],
+    ["510020","超大盘ETF博时",1],
+    ["510030","价值ETF华宝",1],
+    ["510040","上证180ETF鹏华",1],
+    ["510050","上证50ETF华夏",1],
+    ["510060","央企ETF工银",1],
+    ["510090","责任ETF建信",1],
+    ["510100","上证50ETF易方达",1],
+    ["510130","上证中盘ETF易方达",1],
+    ["510140","上证综指ETF华夏",1],
+    ["510150","消费ETF招商",1],
+    ["510160","产业升级ETF南方",1],
+    ["510170","大宗商品ETF国联安",1],
+    ["510180","上证180ETF华安",1],
+    ["510190","上证50ETF华安",1],
+    ["510200","上证券商ETF汇安",1],
+    ["510210","上证指数ETF富国",1],
+    ["510230","金融ETF国泰",1],
+    ["510270","国企ETF中银",1],
+    ["510290","上证380ETF南方",1],
+    ["510300","沪深300ETF华泰柏瑞",1],
+    ["510310","沪深300ETF易方达",1],
+    ["510320","沪深300ETF中金",1],
+    ["510330","沪深300ETF华夏",1],
+    ["510350","沪深300ETF工银",1],
+    ["510360","沪深300ETF广发",1],
+    ["510370","沪深300ETF兴业",1],
+    ["510380","沪深300ETF国寿",1],
+    ["510390","沪深300ETF平安",1],
+    ["510410","资源ETF博时",1],
+    ["510500","中证500ETF南方",1],
+    ["510510","中证500ETF广发",1],
+    ["510530","中证500ETF工银",1],
+    ["510550","中证500ETF方正富邦",1],
+    ["510560","中证500ETF国寿",1],
+    ["510570","中证500ETF兴业",1],
+    ["510580","中证500ETF易方达",1],
+    ["510590","中证500ETF平安",1],
+    ["510600","上证50ETF申万菱信",1],
+    ["510630","消费ETF华夏",1],
+    ["510650","金融地产ETF华夏",1],
+    ["510660","医药ETF华夏",1],
+    ["510670","上证180ETF华夏",1],
+    ["510680","上证50ETF万家",1],
+    ["510710","上证50ETF博时",1],
+    ["510720","红利国企ETF国泰",1],
+    ["510760","上证指数ETF国泰",1],
+    ["510770","G60创新ETF申万菱信",1],
+    ["510800","上证50ETF建信",1],
+    ["510810","上海国企ETF汇添富",1],
+    ["510850","上证50ETF工银",1],
+    ["510880","红利ETF华泰柏瑞",1],
+    ["510900","恒生中国企业ETF易方达",1],
+    ["510910","上证指数ETF南方",1],
+    ["510950","上证50ETF广发",1],
+    ["510980","上证指数ETF汇添富",1],
+    ["510990","180ESGETF工银",1],
+    ["511010","国债ETF国泰",1],
+    ["511020","国债ETF平安",1],
+    ["511030","公司债ETF平安",1],
+    ["511060","5年地方债ETF海富通",1],
+    ["511070","公司债ETF南方",1],
+    ["511090","30年国债ETF鹏扬",1],
+    ["511100","国债ETF华夏",1],
+    ["511110","公司债ETF易方达",1],
+    ["511120","科创债ETF广发",1],
+    ["511130","30年国债ETF博时",1],
+    ["511150","科创债ETF永赢",1],
+    ["511160","国债ETF东财",1],
+    ["511180","可转债ETF海富通",1],
+    ["511190","信用债ETF海富通",1],
+    ["511200","信用债ETF华夏",1],
+    ["511220","城投债ETF海富通",1],
+    ["511260","十年国债ETF国泰",1],
+    ["511270","10年地方债ETF海富通",1],
+    ["511360","短融ETF海富通",1],
+    ["511380","可转债ETF博时",1],
+    ["511520","政金债ETF富国",1],
+    ["511580","国债政金债ETF招商",1],
+    ["511600","华安日日鑫ETF",1],
+    ["511620","货币ETF国泰",1],
+    ["511650","货币ETF华夏",1],
+    ["511660","货币ETF建信",1],
+    ["511670","华泰天天金ETF",1],
+    ["511690","交易货币ETF大成",1],
+    ["511700","货币ETF平安",1],
+    ["511770","金鹰增益货币ETF",1],
+    ["511800","易方达货币ETF",1],
+    ["511810","货币ETF南方",1],
+    ["511820","鹏华添利ETF",1],
+    ["511830","货币ETF华泰柏瑞",1],
+    ["511850","招商财富宝ETF",1],
+    ["511860","货币ETF博时",1],
+    ["511880","银华日利ETF",1],
+    ["511900","富国货币ETF",1],
+    ["511910","融通货币ETF",1],
+    ["511920","货币ETF广发",1],
+    ["511930","货币ETF国联",1],
+    ["511950","添利货币ETF广发",1],
+    ["511960","货币ETF嘉实",1],
+    ["511970","国寿货币ETF",1],
+    ["511980","货币ETF汇添富",1],
+    ["511990","华宝添益ETF",1],
+    ["512000","券商ETF华宝",1],
+    ["512010","医药ETF易方达",1],
+    ["512020","A500ETF鹏华",1],
+    ["512030","中证A50增强ETF易方达",1],
+    ["512040","价值ETF富国",1],
+    ["512050","A500ETF华夏",1],
+    ["512060","A100ETF天弘",1],
+    ["512070","证券保险ETF易方达",1],
+    ["512080","A500ETF中金",1],
+    ["512090","MSCIA股ETF易方达",1],
+    ["512100","中证1000ETF南方",1],
+    ["512120","医药ETF华安",1],
+    ["512130","全指现金流ETF鹏华",1],
+    ["512140","电力ETF华安",1],
+    ["512150","富时A50ETF汇安",1],
+    ["512160","MSCI中国A股ETF南方",1],
+    ["512170","医疗ETF华宝",1],
+    ["512180","MSCIA股ETF建信",1],
+    ["512190","浙商之江凤凰ETF",1],
+    ["512200","房地产ETF南方",1],
+    ["512220","TMTETF景顺",1],
+    ["512240","A50ETF鹏华",1],
+    ["512250","A50ETF招商",1],
+    ["512260","中证500低波动ETF华安",1],
+    ["512290","生物医药ETF国泰",1],
+    ["512330","信息科技ETF南方",1],
+    ["512360","MSCIA股ETF平安",1],
+    ["512370","A500增强ETF华夏",1],
+    ["512380","MSCI中国ETF银华",1],
+    ["512400","有色金属ETF南方",1],
+    ["512410","银行ETF广发",1],
+    ["512420","工程机械ETF华安",1],
+    ["512430","家居家电ETF华泰柏瑞",1],
+    ["512450","畜牧养殖ETF广发",1],
+    ["512460","电池ETF华夏",1],
+    ["512470","工业有色ETF广发",1],
+    ["512480","半导体ETF国联安",1],
+    ["512500","中证500ETF华夏",1],
+    ["512510","中证500ETF华泰柏瑞",1],
+    ["512520","MSCI中国ETF华泰柏瑞",1],
+    ["512530","沪深300红利ETF建信",1],
+    ["512550","富时A50ETF嘉实",1],
+    ["512560","军工ETF易方达",1],
+    ["512570","证券ETF易方达",1],
+    ["512580","环保ETF广发",1],
+    ["512600","消费ETF嘉实",1],
+    ["512620","农业ETF天弘",1],
+    ["512630","卫星ETF广发",1],
+    ["512640","金融地产ETF嘉实",1],
+    ["512650","长三角ETF汇添富",1],
+    ["512660","军工ETF国泰",1],
+    ["512670","国防ETF鹏华",1],
+    ["512680","军工ETF广发",1],
+    ["512690","酒ETF鹏华",1],
+    ["512700","银行ETF南方",1],
+    ["512710","军工龙头ETF富国",1],
+    ["512720","计算机ETF国泰",1],
+    ["512730","银行ETF鹏华",1],
+    ["512740","汽车零部件ETF广发",1],
+    ["512750","基本面50ETF嘉实",1],
+    ["512760","芯片ETF国泰",1],
+    ["512770","战略新兴ETF华夏",1],
+    ["512800","银行ETF华宝",1],
+    ["512810","军工ETF华宝",1],
+    ["512820","银行ETF汇添富",1],
+    ["512870","杭州湾区ETF南华",1],
+    ["512880","证券ETF国泰",1],
+    ["512890","红利低波ETF华泰柏瑞",1],
+    ["512900","证券ETF南方",1],
+    ["512910","A100ETF广发",1],
+    ["512930","AI人工智能ETF平安",1],
+    ["512940","有色ETF华安",1],
+    ["512950","央企改革ETF华夏",1],
+    ["512960","央企结构调整ETF博时",1],
+    ["512970","大湾区ETF平安",1],
+    ["512980","传媒ETF广发",1],
+    ["512990","MSCIA股ETF华夏",1],
+    ["513000","日经225ETF易方达",1],
+    ["513010","恒生科技ETF易方达",1],
+    ["513020","港股科技ETF国泰",1],
+    ["513030","德国ETF华安",1],
+    ["513040","港股通互联网ETF易方达",1],
+    ["513050","中概互联网ETF易方达",1],
+    ["513060","恒生医疗ETF博时",1],
+    ["513070","港股通消费ETF易方达",1],
+    ["513080","法国ETF华安",1],
+    ["513090","香港证券ETF易方达",1],
+    ["513100","纳指ETF国泰",1],
+    ["513110","纳指ETF华泰柏瑞",1],
+    ["513120","港股创新药ETF广发",1],
+    ["513130","恒生科技ETF华泰柏瑞",1],
+    ["513140","港股通金融ETF华泰柏瑞",1],
+    ["513150","港股通科技ETF华泰柏瑞",1],
+    ["513160","港股科技ETF银华",1],
+    ["513170","恒生央企ETF鹏华",1],
+    ["513180","恒生科技ETF华夏",1],
+    ["513190","港股通金融ETF华夏",1],
+    ["513200","港股通医药ETF易方达",1],
+    ["513210","恒生ETF易方达",1],
+    ["513220","中概互联ETF招商",1],
+    ["513230","港股通消费ETF华夏",1],
+    ["513240","港股通信息技术ETF华安",1],
+    ["513260","恒生科技ETF汇添富",1],
+    ["513280","恒生生物科技ETF汇添富",1],
+    ["513290","纳指生物科技ETF汇添富",1],
+    ["513300","纳斯达克ETF华夏",1],
+    ["513310","中韩半导体ETF华泰柏瑞",1],
+    ["513320","港股通新经济ETF易方达",1],
+    ["513330","恒生互联网ETF华夏",1],
+    ["513350","标普油气ETF富国",1],
+    ["513360","教育ETF博时",1],
+    ["513380","恒生科技ETF广发",1],
+    ["513390","纳指100ETF博时",1],
+    ["513400","道琼斯ETF鹏华",1],
+    ["513500","标普500ETF博时",1],
+    ["513520","日经ETF华夏",1],
+    ["513530","港股通红利ETF华泰柏瑞",1],
+    ["513550","港股通50ETF华泰柏瑞",1],
+    ["513560","香港科技ETF兴银",1],
+    ["513580","恒生科技ETF华安",1],
+    ["513590","港股通消费ETF鹏华",1],
+    ["513600","恒生指数ETF南方",1],
+    ["513620","港股医疗ETF银华",1],
+    ["513630","港股低波红利ETF摩根",1],
+    ["513650","标普500ETF南方",1],
+    ["513660","恒生ETF华夏",1],
+    ["513690","港股红利ETF博时",1],
+    ["513700","港股通医药ETF鹏华",1],
+    ["513720","港股互联网ETF国泰",1],
+    ["513730","东南亚科技ETF华泰柏瑞",1],
+    ["513750","港股通非银ETF广发",1],
+    ["513770","港股互联网ETF华宝",1],
+    ["513780","港股创新药ETF景顺",1],
+    ["513800","日本东证指数ETF南方",1],
+    ["513810","港股国企ETF华夏",1],
+    ["513820","港股通红利ETF汇添富",1],
+    ["513830","港股通高股息ETF嘉实",1],
+    ["513850","美国50ETF易方达",1],
+    ["513860","港股通科技ETF海富通",1],
+    ["513870","纳指ETF富国",1],
+    ["513880","日经225ETF华安",1],
+    ["513890","恒生科技ETF摩根",1],
+    ["513900","港股通100ETF华安",1],
+    ["513910","港股通央企红利ETF华夏",1],
+    ["513920","港股通央企红利ETF华安",1],
+    ["513930","恒生生物科技ETF华泰柏瑞",1],
+    ["513950","恒生红利ETF富国",1],
+    ["513970","恒生消费ETF景顺",1],
+    ["513980","港股科技ETF景顺",1],
+    ["513990","港股通ETF招商",1],
+    ["515000","科技ETF华宝",1],
+    ["515010","证券ETF华夏",1],
+    ["515020","银行ETF华夏",1],
+    ["515030","新能源车ETF华夏",1],
+    ["515040","工业有色ETF华夏",1],
+    ["515050","通信ETF华夏",1],
+    ["515060","房地产ETF华夏",1],
+    ["515070","人工智能ETF华夏",1],
+    ["515080","中证红利ETF招商",1],
+    ["515090","可持续发展ETF博时",1],
+    ["515100","红利低波100ETF景顺",1],
+    ["515110","一带一路ETF易方达",1],
+    ["515120","创新药ETF广发",1],
+    ["515130","沪深300ETF博时",1],
+    ["515150","一带一路ETF富国",1],
+    ["515160","MSCI中国ETF招商",1],
+    ["515170","食品饮料ETF华夏",1],
+    ["515180","红利ETF易方达",1],
+    ["515190","中证500ETF中银证券",1],
+    ["515200","创新100ETF申万菱信",1],
+    ["515210","钢铁ETF国泰",1],
+    ["515220","煤炭ETF国泰",1],
+    ["515230","软件ETF国泰",1],
+    ["515250","智能汽车ETF富国",1],
+    ["515260","电子ETF华宝",1],
+    ["515290","银行ETF天弘",1],
+    ["515300","300红利低波ETF嘉实",1],
+    ["515310","沪深300ETF汇添富",1],
+    ["515320","电子50ETF华安",1],
+    ["515330","沪深300ETF天弘",1],
+    ["515350","沪深300ETF民生加银",1],
+    ["515360","沪深300ETF方正富邦",1],
+    ["515370","光伏ETF华夏",1],
+    ["515380","沪深300ETF泰康",1],
+    ["515390","沪深300ETF华安",1],
+    ["515400","大数据ETF富国",1],
+    ["515440","A股ETF南方",1],
+    ["515450","红利低波50ETF南方",1],
+    ["515460","红利质量ETF南方",1],
+    ["515470","人工智能ETF南方",1],
+    ["515480","红利低波100ETF南方",1],
+    ["515530","中证500ETF泰康",1],
+    ["515540","工业有色ETF浦银",1],
+    ["515550","中证500ETF国联",1],
+    ["515560","证券ETF建信",1],
+    ["515580","科技100ETF华泰柏瑞",1],
+    ["515590","500等权ETF前海开源",1],
+    ["515600","央企创新ETF广发",1],
+    ["515630","证券保险ETF鹏华",1],
+    ["515640","家电ETF华夏",1],
+    ["515650","消费50ETF富国",1],
+    ["515660","沪深300ETF国联安",1],
+    ["515680","央企创新ETF嘉实",1],
+    ["515700","新能源车ETF平安",1],
+    ["515710","食品饮料ETF华宝",1],
+    ["515720","金融科技ETF富国",1],
+    ["515730","家居家电ETF永赢",1],
+    ["515750","科技50ETF富国",1],
+    ["515760","浙江国资ETF华夏",1],
+    ["515770","MSCI中国A股ETF摩根",1],
+    ["515790","光伏ETF华泰柏瑞",1],
+    ["515800","中证800ETF汇添富",1],
+    ["515810","中证800ETF易方达",1],
+    ["515840","食品ETF南方",1],
+    ["515850","证券ETF富国",1],
+    ["515860","科技ETF嘉实",1],
+    ["515880","通信ETF国泰",1],
+    ["515890","红利ETF博时",1],
+    ["515900","央企创新ETF博时",1],
+    ["515910","质量ETF中金",1],
+    ["515920","智能消费ETF博时",1],
+    ["515940","电网设备ETF南方",1],
+    ["515950","医药50ETF富国",1],
+    ["515960","医药ETF嘉实",1],
+    ["515970","工程机械ETF华夏",1],
+    ["515980","人工智能ETF华富",1],
+    ["515990","一带一路ETF汇添富",1],
+    ["516000","大数据ETF华夏",1],
+    ["516010","游戏ETF国泰",1],
+    ["516020","化工ETF华宝",1],
+    ["516040","300现金流ETF华夏",1],
+    ["516050","科技龙头ETF工银",1],
+    ["516060","创新药ETF工银",1],
+    ["516070","低碳ETF易方达",1],
+    ["516080","创新药ETF易方达",1],
+    ["516090","新能源ETF易方达",1],
+    ["516100","金融科技ETF华夏",1],
+    ["516110","汽车ETF国泰",1],
+    ["516120","化工ETF富国",1],
+    ["516130","消费龙头ETF华宝",1],
+    ["516150","稀土ETF嘉实",1],
+    ["516160","新能源ETF南方",1],
+    ["516180","光伏ETF平安",1],
+    ["516190","传媒ETF华夏",1],
+    ["516200","证券ETF华安",1],
+    ["516210","银行ETF华安",1],
+    ["516220","化工ETF国泰",1],
+    ["516230","光伏ETF招商",1],
+    ["516250","工程机械ETF富国",1],
+    ["516260","物联网ETF华夏",1],
+    ["516270","新能源ETF华安",1],
+    ["516290","光伏ETF汇添富",1],
+    ["516300","中证1000ETF华泰柏瑞",1],
+    ["516310","银行ETF易方达",1],
+    ["516320","高端装备ETF华夏",1],
+    ["516330","物联网ETF华泰柏瑞",1],
+    ["516350","芯片ETF易方达",1],
+    ["516360","新材料ETF华宝",1],
+    ["516370","电力ETF汇添富",1],
+    ["516380","智能电动车ETF华宝",1],
+    ["516390","新能源车ETF汇添富",1],
+    ["516440","工程机械ETF南方",1],
+    ["516460","现金流ETF800鹏华",1],
+    ["516500","生物科技ETF华夏",1],
+    ["516510","云计算ETF易方达",1],
+    ["516520","智能驾驶ETF华泰柏瑞",1],
+    ["516530","物流ETF银华",1],
+    ["516550","农业ETF嘉实",1],
+    ["516560","养老ETF华宝",1],
+    ["516570","石化ETF易方达",1],
+    ["516580","新能源ETF博时",1],
+    ["516590","智能汽车ETF易方达",1],
+    ["516600","消费服务ETF工银",1],
+    ["516610","医疗设备ETF大成",1],
+    ["516620","影视ETF国泰",1],
+    ["516630","云计算ETF华夏",1],
+    ["516640","芯片ETF富国",1],
+    ["516650","有色金属ETF华夏",1],
+    ["516660","新能源车ETF华安",1],
+    ["516670","畜牧养殖ETF招商",1],
+    ["516700","大数据ETF华宝",1],
+    ["516710","新材料ETF华夏",1],
+    ["516720","ESGETF浦银",1],
+    ["516730","证券ETF浦银",1],
+    ["516750","建材ETF富国",1],
+    ["516760","养殖ETF平安",1],
+    ["516770","游戏ETF华泰柏瑞",1],
+    ["516780","稀土ETF华泰柏瑞",1],
+    ["516790","医疗ETF华泰柏瑞",1],
+    ["516800","智能制造ETF华宝",1],
+    ["516810","农业ETF华夏",1],
+    ["516820","医疗创新ETF平安",1],
+    ["516830","沪深300ESGETF富国",1],
+    ["516840","汽车ETF南方",1],
+    ["516850","新能源ETF华夏",1],
+    ["516860","金融科技ETF博时",1],
+    ["516880","光伏ETF银华",1],
+    ["516890","新材料ETF平安",1],
+    ["516900","食品饮料ETF华安",1],
+    ["516910","物流ETF富国",1],
+    ["516920","芯片ETF汇添富",1],
+    ["516930","生物科技ETF民生加银",1],
+    ["516950","基建ETF银华",1],
+    ["516960","机械ETF国泰",1],
+    ["516970","基建ETF广发",1],
+    ["516980","证券先锋ETF华富",1],
+    ["517000","沪港深500ETF银华",1],
+    ["517010","沪港深500ETF易方达",1],
+    ["517030","沪港深300ETF易方达",1],
+    ["517050","互联网ETF华泰柏瑞",1],
+    ["517080","沪港深500ETF汇添富",1],
+    ["517090","央企共赢ETF国泰",1],
+    ["517100","沪港深500ETF富国",1],
+    ["517110","创新药ETF国泰",1],
+    ["517120","创新药ETF华泰柏瑞",1],
+    ["517130","云计算ETF嘉实",1],
+    ["517160","长江保护ETF南方",1],
+    ["517170","沪港深500ETF华夏",1],
+    ["517180","中国国企ETF南方",1],
+    ["517200","互联网ETF嘉实",1],
+    ["517230","云计算ETF永赢",1],
+    ["517300","沪港深300ETF国寿",1],
+    ["517330","长江保护ETF易方达",1],
+    ["517350","沪港深科技ETF广发",1],
+    ["517360","沪港深科技ETF华安",1],
+    ["517380","创新药ETF天弘",1],
+    ["517390","云计算ETF天弘",1],
+    ["517400","黄金股ETF国泰",1],
+    ["517520","黄金股ETF永赢",1],
+    ["517550","沪港深消费龙头ETF招商",1],
+    ["517660","物联网ETF天弘",1],
+    ["517770","游戏传媒ETF浦银",1],
+    ["517800","人工智能50ETF方正富邦",1],
+    ["517850","张江ETF汇添富",1],
+    ["517880","品牌消费ETF华泰柏瑞",1],
+    ["517900","银行AH优选ETF招商",1],
+    ["517950","沪深港科技50ETF交银",1],
+    ["517990","沪港深医药ETF招商",1],
+    ["518600","金ETF广发",1],
+    ["518660","黄金ETF工银",1],
+    ["518680","金ETF富国",1],
+    ["518800","黄金ETF国泰",1],
+    ["518850","黄金ETF华夏",1],
+    ["518860","上海金ETF建信",1],
+    ["518880","黄金ETF华安",1],
+    ["518890","上海金ETF中银",1],
+    ["520500","恒生创新药ETF华泰柏瑞",1],
+    ["520510","港股通医疗ETF华夏",1],
+    ["520520","恒生消费ETF华泰柏瑞",1],
+    ["520530","港股通科技ETF东财",1],
+    ["520550","港股红利低波ETF招商",1],
+    ["520560","香港大盘30ETF华宝",1],
+    ["520570","恒生科技ETF南方",1],
+    ["520580","新兴亚洲ETF招商",1],
+    ["520590","恒生科技ETF鹏华",1],
+    ["520600","港股通汽车ETF广发",1],
+    ["520610","港股红利低波ETF银华",1],
+    ["520620","恒生消费ETF嘉实",1],
+    ["520630","港股通互联网ETF广发",1],
+    ["520650","港股通互联网ETF南方",1],
+    ["520660","港股通央企红利ETF南方",1],
+    ["520670","港股通科技ETF嘉实",1],
+    ["520680","港股通汽车ETF南方",1],
+    ["520690","港股创新药ETF博时",1],
+    ["520700","港股通创新药ETF万家",1],
+    ["520710","港股通信息技术ETF广发",1],
+    ["520720","港股汽车ETF国泰",1],
+    ["520730","港股通汽车ETF万家",1],
+    ["520740","港股通互联网ETF华安",1],
+    ["520750","港股通信息ETF华富",1],
+    ["520760","恒生生物科技ETF摩根",1],
+    ["520770","恒指港股通ETF建信",1],
+    ["520780","港股通汽车ETF华宝",1],
+    ["520790","港股通互联网ETF兴业",1],
+    ["520810","港股通红利ETF易方达",1],
+    ["520820","恒指港股通ETF汇添富",1],
+    ["520830","沙特ETF华泰柏瑞",1],
+    ["520840","港股通恒生科技ETF华安",1],
+    ["520850","港股通医疗ETF易方达",1],
+    ["520860","港股通科技ETF富国",1],
+    ["520870","巴西ETF易方达",1],
+    ["520880","港股通创新药ETF华宝",1],
+    ["520890","港股通红利低波ETF华泰柏瑞",1],
+    ["520900","港股通红利ETF广发",1],
+    ["520910","港股通互联网ETF华夏",1],
+    ["520920","恒生科技ETF天弘",1],
+    ["520930","恒生生物科技ETF国泰",1],
+    ["520940","港股通恒生ETF华安",1],
+    ["520950","港股通50ETF摩根",1],
+    ["520960","恒指港股通ETF嘉实",1],
+    ["520970","港股通创新药ETF嘉实",1],
+    ["520980","港股通科技ETF汇添富",1],
+    ["520990","港股央企红利ETF景顺",1],
+    ["526000","港股通信息技术ETF华夏",1],
+    ["526010","港股通医疗ETF汇添富",1],
+    ["526030","港股通信息技术ETF汇添富",1],
+    ["526050","港股通信息技术ETF招商",1],
+    ["526060","港股通信息技术ETF华泰柏瑞",1],
+    ["526070","恒指港股通ETF博时",1],
+    ["526090","港股通金融ETF富国",1],
+    ["530000","上证50ETF天弘",1],
+    ["530050","上证50ETF东财",1],
+    ["530060","上证指数ETF易方达",1],
+    ["530080","上证180ETF天弘",1],
+    ["530100","上证580ETF易方达",1],
+    ["530180","上证180ETF易方达",1],
+    ["530280","上证180ETF平安",1],
+    ["530300","上证180ETF华泰柏瑞",1],
+    ["530380","上证380ETF易方达",1],
+    ["530530","上证580ETF华夏",1],
+    ["530580","上证180ETF南方",1],
+    ["530680","上证180ETF兴业",1],
+    ["530800","上证180ETF银华",1],
+    ["530880","红利国企ETF银河",1],
+    ["551000","科创债ETF博时",1],
+    ["551030","科创债ETF鹏华",1],
+    ["551060","科创债ETF中银",1],
+    ["551300","科创债ETF摩根",1],
+    ["551500","科创债ETF易方达",1],
+    ["551510","科创债ETF华泰柏瑞",1],
+    ["551520","科创债ETF汇添富",1],
+    ["551550","科创债ETF华夏",1],
+    ["551560","科创债ETF兴业",1],
+    ["551580","科创债ETF泰康",1],
+    ["551800","科创债ETF国泰",1],
+    ["551900","科创债ETF招商",1],
+    ["560010","中证1000ETF广发",1],
+    ["560020","红利ETF汇添富",1],
+    ["560030","800价值ETF汇添富",1],
+    ["560050","中国A50ETF汇添富",1],
+    ["560060","碳中和ETF汇添富",1],
+    ["560070","央企红利ETF汇添富",1],
+    ["560080","中药ETF汇添富",1],
+    ["560090","证券ETF汇添富",1],
+    ["560100","中证500增强ETF南方",1],
+    ["560110","中证1000ETF汇添富",1],
+    ["560120","中证500现金流ETF华夏",1],
+    ["560130","食品ETF鹏华",1],
+    ["560150","红利低波ETF泰康",1],
+    ["560160","食品ETF易方达",1],
+    ["560170","央企科技ETF南方",1],
+    ["560180","沪深300ESGETF南方",1],
+    ["560190","公用事业ETF鹏华",1],
+    ["560210","农牧渔ETF景顺",1],
+    ["560220","中证2000ETF广发",1],
+    ["560230","光伏ETF富国",1],
+    ["560250","红利质量ETF富国",1],
+    ["560260","医疗ETF广发",1],
+    ["560270","电力ETF工银",1],
+    ["560280","工程机械ETF广发",1],
+    ["560290","有色ETF景顺",1],
+    ["560300","电信ETF汇添富",1],
+    ["560310","光伏ETF博时",1],
+    ["560320","食品ETF富国",1],
+    ["560330","沪深300价值ETF申万菱信",1],
+    ["560350","中证A50ETF摩根",1],
+    ["560360","软件ETF万家",1],
+    ["560370","红利质量ETF易方达",1],
+    ["560380","A100ETF南方",1],
+    ["560390","电网设备ETF易方达",1],
+    ["560400","证券ETF华泰柏瑞",1],
+    ["560410","电池ETF鹏华",1],
+    ["560420","食品ETF前海开源",1],
+    ["560450","电力ETF天弘",1],
+    ["560460","电力ETF平安",1],
+    ["560470","有色ETF易方达",1],
+    ["560480","电力ETF招商",1],
+    ["560490","工业有色ETF华泰柏瑞",1],
+    ["560500","500质量成长ETF鹏扬",1],
+    ["560510","中证A500ETF泰康",1],
+    ["560520","红利低波100ETF大成",1],
+    ["560530","中证A500ETF摩根",1],
+    ["560550","碳中和ETF广发",1],
+    ["560560","碳中和ETF泰康",1],
+    ["560570","A500红利ETF国联安",1],
+    ["560580","电力ETF南方",1],
+    ["560590","中证1000增强ETF鹏华",1],
+    ["560610","A500ETF招商",1],
+    ["560620","公用事业ETF万家",1],
+    ["560630","机器人ETF万家",1],
+    ["560660","云计算50ETF新华",1],
+    ["560670","银行ETF华泰柏瑞",1],
+    ["560680","消费ETF广发",1],
+    ["560690","电信ETF鹏华",1],
+    ["560700","央企红利ETF广发",1],
+    ["560710","船舶ETF富国",1],
+    ["560720","红利低波100ETF工银",1],
+    ["560730","红利低波ETF国泰海通",1],
+    ["560750","A500ETF申万菱信",1],
+    ["560770","机器人ETF招商",1],
+    ["560780","半导体设备ETF广发",1],
+    ["560790","软件ETF鹏华",1],
+    ["560800","数字经济ETF鹏扬",1],
+    ["560810","央企ESGETF融通",1],
+    ["560820","中证A50ETF新华",1],
+    ["560830","电力ETF华夏",1],
+    ["560850","信创ETF汇添富",1],
+    ["560860","工业有色ETF万家",1],
+    ["560870","工业有色ETF中银",1],
+    ["560880","家电ETF广发",1],
+    ["560900","创新药ETF摩根",1],
+    ["560910","电池ETF华泰柏瑞",1],
+    ["560920","工程机械ETF招商",1],
+    ["560930","电力ETF易方达",1],
+    ["560950","中证500增强ETF汇添富",1],
+    ["560970","工业有色ETF平安",1],
+    ["560980","光伏龙头ETF广发",1],
+    ["560990","科技先锋ETF中金",1],
+    ["561000","沪深300增强ETF华安",1],
+    ["561010","软件ETF华安",1],
+    ["561020","食品ETF招商",1],
+    ["561030","工程机械ETF华泰柏瑞",1],
+    ["561050","稀有金属ETF易方达",1],
+    ["561060","国企红利ETF华安",1],
+    ["561070","工程机械ETF工银",1],
+    ["561080","全指现金流ETF华安",1],
+    ["561090","A500增强ETF华安",1],
+    ["561100","消费电子ETF富国",1],
+    ["561120","家电ETF富国",1],
+    ["561130","国货ETF富国",1],
+    ["561160","电池ETF富国",1],
+    ["561170","绿色电力ETF富国",1],
+    ["561180","A100ETF富国",1],
+    ["561190","碳中和ETF富国",1],
+    ["561200","中证A100ETF工银",1],
+    ["561220","数字经济ETF工银",1],
+    ["561230","中证A50ETF工银",1],
+    ["561250","稀有金属ETF鹏华",1],
+    ["561260","能源ETF工银",1],
+    ["561280","中证1000增强ETF工银",1],
+    ["561300","沪深300增强ETF国泰",1],
+    ["561310","消电ETF国泰",1],
+    ["561320","交运ETF国泰",1],
+    ["561330","矿业ETF国泰",1],
+    ["561350","中证500ETF国泰",1],
+    ["561360","石油ETF国泰",1],
+    ["561370","中证2000ETF国泰",1],
+    ["561380","电网设备ETF国泰",1],
+    ["561390","稀有金属ETF平安",1],
+    ["561400","畜牧养殖ETF鑫元",1],
+    ["561410","光伏ETF工银",1],
+    ["561420","300现金流ETF汇添富",1],
+    ["561430","红利质量ETF博时",1],
+    ["561450","红利低波50ETF华泰柏瑞",1],
+    ["561460","人工智能ETF天弘",1],
+    ["561470","畜牧养殖ETF天弘",1],
+    ["561490","红利质量ETF财通",1],
+    ["561500","漂亮50ETF华泰柏瑞",1],
+    ["561510","中药ETF华泰柏瑞",1],
+    ["561530","银行ETF银华",1],
+    ["561550","中证500增强ETF华泰柏瑞",1],
+    ["561560","电力ETF华泰柏瑞",1],
+    ["561570","油气ETF华泰柏瑞",1],
+    ["561580","央企红利ETF华泰柏瑞",1],
+    ["561590","中证1000增强ETF华泰柏瑞",1],
+    ["561600","消费电子ETF平安",1],
+    ["561610","绿色电力ETF鑫元",1],
+    ["561620","化工ETF华泰柏瑞",1],
+    ["561630","红利质量ETF华泰柏瑞",1],
+    ["561650","红利质量ETF汇添富",1],
+    ["561660","通用航空ETF平安",1],
+    ["561680","A500红利低波ETF平安",1],
+    ["561690","300质量ETF农银",1],
+    ["561700","电力ETF博时",1],
+    ["561730","A股ETF华夏",1],
+    ["561750","A50ETF博时",1],
+    ["561760","油气ETF博时",1],
+    ["561770","A100ETF博时",1],
+    ["561780","1000增强ETF博时",1],
+    ["561790","央企能源ETF博时",1],
+    ["561800","稀有金属ETF华富",1],
+    ["561810","医疗器械ETF华泰柏瑞",1],
+    ["561830","有色ETF国泰海通",1],
+    ["561870","现金流全指ETF华富",1],
+    ["561880","A100ETF华富",1],
+    ["561890","A股ETF易方达",1],
+    ["561900","沪深300ESGETF招商",1],
+    ["561910","电池ETF招商",1],
+    ["561920","疫苗ETF招商",1],
+    ["561930","沪深300ETF招商",1],
+    ["561950","中证500增强ETF招商",1],
+    ["561960","央企回报ETF招商",1],
+    ["561980","半导体设备ETF招商",1],
+    ["561990","沪深300增强ETF招商",1],
+    ["562000","A100ETF华宝",1],
+    ["562010","绿色能源ETF华宝",1],
+    ["562030","信创ETF华宝",1],
+    ["562050","药ETF华宝",1],
+    ["562060","标普A股红利ETF华宝",1],
+    ["562070","沪深300指增ETF华宝",1],
+    ["562080","300现金流ETF华宝",1],
+    ["562110","云计算50ETF东方红",1],
+    ["562150","红利质量ETF鹏华",1],
+    ["562170","沪深300现金流ETF易方达",1],
+    ["562180","A500红利低波ETF招商",1],
+    ["562200","红利质量ETF嘉实",1],
+    ["562300","碳中和ETF银华",1],
+    ["562310","沪深300成长ETF银华",1],
+    ["562320","沪深300价值ETF银华",1],
+    ["562330","中证500价值ETF银华",1],
+    ["562340","中证500成长ETF银华",1],
+    ["562350","电力ETF银华",1],
+    ["562360","机器人ETF银华",1],
+    ["562380","央企科技ETF银华",1],
+    ["562390","中药ETF银华",1],
+    ["562400","金融科技ETF万家",1],
+    ["562420","卫星ETF平安",1],
+    ["562450","有色矿业ETF博时",1],
+    ["562500","机器人ETF华夏",1],
+    ["562510","旅游ETF华夏",1],
+    ["562520","中证1000成长ETF华夏",1],
+    ["562530","中证1000价值ETF华夏",1],
+    ["562550","绿电ETF华夏",1],
+    ["562560","信息技术ETF华夏",1],
+    ["562570","信创ETF华夏",1],
+    ["562580","可选消费ETF华夏",1],
+    ["562590","半导体设备ETF华夏",1],
+    ["562600","医疗器械ETF华夏",1],
+    ["562660","中证2000ETF华夏",1],
+    ["562700","汽车零部件ETF华夏",1],
+    ["562800","稀有金属ETF嘉实",1],
+    ["562810","上证指数增强ETF嘉实",1],
+    ["562820","集成电路ETF嘉实",1],
+    ["562850","央企能源ETF嘉实",1],
+    ["562860","疫苗ETF嘉实",1],
+    ["562870","证券ETF嘉实",1],
+    ["562880","电池ETF嘉实",1],
+    ["562890","A50ETF嘉实",1],
+    ["562900","农业ETF易方达",1],
+    ["562910","高端制造ETF易方达",1],
+    ["562920","信息安全ETF易方达",1],
+    ["562930","软件ETF易方达",1],
+    ["562950","消费电子ETF易方达",1],
+    ["562960","绿色电力ETF易方达",1],
+    ["562970","光伏ETF易方达",1],
+    ["562990","碳中和ETF易方达",1],
+    ["563000","中国A50ETF易方达",1],
+    ["563010","电信ETF易方达",1],
+    ["563020","红利低波ETF易方达",1],
+    ["563030","中证500增强ETF易方达",1],
+    ["563050","央企科技ETF易方达",1],
+    ["563060","央企50ETF易方达",1],
+    ["563080","中证A50ETF易方达",1],
+    ["563090","上证50增强ETF易方达",1],
+    ["563150","油气ETF银华",1],
+    ["563180","高股息ETF银华",1],
+    ["563200","中证2000ETF富国",1],
+    ["563210","专精特新ETF富国",1],
+    ["563220","A500ETF富国",1],
+    ["563230","卫星ETF富国",1],
+    ["563280","A50增强ETF富国",1],
+    ["563300","中证2000ETF华泰柏瑞",1],
+    ["563320","通用航空ETF华泰柏瑞",1],
+    ["563330","A股ETF华泰柏瑞",1],
+    ["563350","A50ETF华泰柏瑞",1],
+    ["563360","A500ETF华泰柏瑞",1],
+    ["563380","航空航天ETF华泰柏瑞",1],
+    ["563390","现金流ETF华泰柏瑞",1],
+    ["563500","A500ETF华宝",1],
+    ["563510","A500红利低波ETF易方达",1],
+    ["563520","沪深300ETF永赢",1],
+    ["563530","卫星ETF易方达",1],
+    ["563550","A500增强ETF摩根",1],
+    ["563560","科技成长ETF兴业",1],
+    ["563570","金融科技ETF兴业",1],
+    ["563580","自由现金流800ETF万家",1],
+    ["563590","A500红利低波动ETF国寿",1],
+    ["563600","A500增强ETF易方达",1],
+    ["563620","全指现金流ETF兴业",1],
+    ["563630","A500增强ETF国联安",1],
+    ["563650","中证A500ETF兴业",1],
+    ["563660","A500ETF银河",1],
+    ["563670","金融科技ETF鹏华",1],
+    ["563680","800现金流ETF汇添富",1],
+    ["563690","红利低波ETF永赢",1],
+    ["563700","红利价值ETF易方达",1],
+    ["563750","中证500ETF汇添富",1],
+    ["563760","现金流ETF中银",1],
+    ["563770","全指现金流ETF招商",1],
+    ["563780","现金流全指ETF方正富邦",1],
+    ["563790","卫星ETF鹏华",1],
+    ["563800","A500ETF广发",1],
+    ["563830","全指现金流ETF博时",1],
+    ["563850","食品ETF广发",1],
+    ["563860","中证A500ETF海富通",1],
+    ["563870","通用航空ETF鹏华",1],
+    ["563880","A500ETF汇添富",1],
+    ["563890","国企红利ETF创金合信",1],
+    ["563900","300自由现金流ETF摩根",1],
+    ["563930","上证增强ETF招商",1],
+    ["563960","300质量ETF兴全",1],
+    ["563980","800红利低波ETF鑫元",1],
+    ["563990","800现金流ETF富国",1],
+    ["588000","科创50ETF华夏",1],
+    ["588010","科创新材料ETF博时",1],
+    ["588020","科创成长ETF易方达",1],
+    ["588030","科创100ETF博时",1],
+    ["588040","科创50ETF鹏华",1],
+    ["588050","科创50ETF工银",1],
+    ["588060","科创50ETF广发",1],
+    ["588070","科创成长ETF万家",1],
+    ["588080","科创50ETF易方达",1],
+    ["588090","科创50ETF华泰柏瑞",1],
+    ["588100","科创信息ETF嘉实",1],
+    ["588110","科创成长ETF广发",1],
+    ["588120","科创100ETF国泰",1],
+    ["588130","科创医药ETF华夏",1],
+    ["588140","科创200ETF广发",1],
+    ["588150","科创50ETF南方",1],
+    ["588160","科创新材料ETF南方",1],
+    ["588170","科创半导体ETF华夏",1],
+    ["588180","科创50ETF国联安",1],
+    ["588190","科创100ETF银华",1],
+    ["588200","科创芯片ETF嘉实",1],
+    ["588210","科创100ETF易方达",1],
+    ["588220","科创100ETF鹏华",1],
+    ["588230","科创200ETF华泰柏瑞",1],
+    ["588240","科创200ETF鹏华",1],
+    ["588250","科创医药ETF鹏华",1],
+    ["588260","科创信息ETF华安",1],
+    ["588270","科创200ETF易方达",1],
+    ["588280","科创50ETF华安",1],
+    ["588290","科创芯片ETF华安",1],
+    ["588300","科创创业50ETF招商",1],
+    ["588310","科创创业ETF方正富邦",1],
+    ["588320","双创50增强ETF广发",1],
+    ["588330","双创50ETF华宝",1],
+    ["588350","科创创业50ETF鹏扬",1],
+    ["588360","科创创业ETF国泰",1],
+    ["588370","科创50增强ETF南方",1],
+    ["588380","科创创业ETF富国",1],
+    ["588390","科创创业ETF博时",1],
+    ["588400","科创创业ETF嘉实",1],
+    ["588410","科创创业人工智能ETF鹏华",1],
+    ["588420","科创创业人工智能ETF摩根",1],
+    ["588430","科创创业人工智能ETF工银",1],
+    ["588450","科创50增强ETF招商",1],
+    ["588460","科创50增强ETF鹏华",1],
+    ["588470","科创创业人工智能ETF华安",1],
+    ["588480","科创创业人工智能ETF中金",1],
+    ["588500","科创100增强ETF易方达",1],
+    ["588510","科创创业人工智能ETF华夏",1],
+    ["588520","科创增强ETF永赢",1],
+    ["588530","科创创业人工智能ETF中银证券",1],
+    ["588550","科创综指增强ETF易方达",1],
+    ["588660","科创创业50ETF兴银",1],
+    ["588670","科创综指增强ETF嘉实",1],
+    ["588680","科创100增强ETF广发",1],
+    ["588690","科创增强ETF银华",1],
+    ["588700","科创医药ETF嘉实",1],
+    ["588710","科创半导体设备ETF华泰柏瑞",1],
+    ["588720","科创50ETF中银",1],
+    ["588730","科创人工智能ETF易方达",1],
+    ["588750","科创芯片ETF汇添富",1],
+    ["588760","科创人工智能ETF广发",1],
+    ["588770","科创信息ETF摩根",1],
+    ["588780","科创芯片设计ETF国联安",1],
+    ["588790","科创AIETF博时",1],
+    ["588800","科创100ETF华夏",1],
+    ["588810","科创芯片ETF富国",1],
+    ["588820","科创200ETF华夏",1],
+    ["588830","科创新能源ETF鹏华",1],
+    ["588840","科创50ETF万家",1],
+    ["588850","科创机械ETF嘉实",1],
+    ["588860","科创医药ETF工银",1],
+    ["588870","科创50ETF汇添富",1],
+    ["588880","科创100ETF华泰柏瑞",1],
+    ["588890","科创芯片ETF南方",1],
+    ["588900","科创100ETF南方",1],
+    ["588910","科创价值ETF建信",1],
+    ["588920","科创芯片ETF鹏华",1],
+    ["588930","科创人工智能ETF银华",1],
+    ["588940","科创50ETF富国",1],
+    ["588950","科创50ETF景顺",1],
+    ["588960","科创新能源ETF富国",1],
+    ["588980","科创100ETF广发",1],
+    ["588990","科创芯片ETF博时",1],
+    ["589000","科创综指ETF华夏",1],
+    ["589010","科创人工智能ETF华夏",1],
+    ["589020","科创半导体设备ETF鹏华",1],
+    ["589030","科创芯片设计ETF易方达",1],
+    ["589050","科创综指ETF兴业",1],
+    ["589060","科创综指ETF东财",1],
+    ["589070","科创芯片设计ETF天弘",1],
+    ["589080","科创综指ETF汇添富",1],
+    ["589090","科创AIETF鹏华",1],
+    ["589100","科创芯片ETF国泰",1],
+    ["589110","科创人工智能ETF国泰",1],
+    ["589120","科创创新药ETF汇添富",1],
+    ["589130","科创芯片ETF易方达",1],
+    ["589150","科创50ETF平安",1],
+    ["589160","科创芯片ETF广发",1],
+    ["589170","科创芯片设计ETF鹏华",1],
+    ["589180","科创新材料ETF汇添富",1],
+    ["589190","科创芯片ETF华宝",1],
+    ["589200","科创200ETF工银",1],
+    ["589210","科创芯片设计ETF广发",1],
+    ["589220","科创200ETF国泰",1],
+    ["589230","科创人工智能ETF南方",1],
+    ["589250","科创芯片设计ETF浦银",1],
+    ["589260","科创芯片设计ETF国泰",1],
+    ["589270","科创100ETF前海开源",1],
+    ["589280","科创增强ETF华宝",1],
+    ["589290","科创芯片设计ETF汇添富",1],
+    ["589300","科创综指ETF嘉实",1],
+    ["589310","科创人工智能ETF鑫元",1],
+    ["589320","科创200ETF嘉实",1],
+    ["589330","科创200ETF东财",1],
+    ["589350","科创芯片设计ETF银华",1],
+    ["589360","科创50ETF国泰",1],
+    ["589380","科创人工智能ETF富国",1],
+    ["589390","科创芯片设计ETF招商",1],
+    ["589400","科创芯片设计ETF富国",1],
+    ["589410","科创人工智能ETF嘉实",1],
+    ["589420","科创芯片设计ETF永赢",1],
+    ["589430","科创芯片设计ETF华宝",1],
+    ["589460","科创200ETF华宝",1],
+    ["589480","科创芯片设计ETF嘉实",1],
+    ["589490","科创成长ETF华夏",1],
+    ["589500","科创综指ETF工银",1],
+    ["589510","科创新材料ETF易方达",1],
+    ["589520","科创人工智能ETF华宝",1],
+    ["589550","科创价值ETF华夏",1],
+    ["589560","科创人工智能ETF汇添富",1],
+    ["589580","科创综指ETF兴银",1],
+    ["589600","科创综指ETF富国",1],
+    ["589630","科创综指ETF国泰",1],
+    ["589660","科创综指ETF南方",1],
+    ["589680","科创综指ETF鹏华",1],
+    ["589700","科创成长ETF南方",1],
+    ["589720","科创创新药ETF国泰",1],
+    ["589770","科创综指ETF招商",1],
+    ["589780","科创200ETF富国",1],
+    ["589800","科创综指ETF易方达",1],
+    ["589820","科创200ETF建信",1],
+    ["589850","科创50ETF东财",1],
+    ["589860","科创综指ETF天弘",1],
+    ["589880","科创综指ETF建信",1],
+    ["589890","科创综指ETF景顺",1],
+    ["589900","科创综指ETF博时",1],
+    ["589950","科创100ETF富国",1],
+    ["589960","科创新能源ETF易方达",1],
+    ["589980","科创100ETF汇添富",1],
+    ["589990","科创综指ETF华泰柏瑞",1],
+    ["158000","港股金融",0],
+    ["158001","价值嘉实",0],
+    ["158003","港医嘉实",0],
+    ["158005","机械博时",0],
+    ["158006","化工博时",0],
+    ["158008","能源电池",0],
+    ["158009","航天南方",0],
+    ["158010","医疗嘉实",0],
+    ["158011","国泰创软",0],
+    ["158012","云计算CS",0],
+    ["158013","航天E",0],
+    ["158017","化工E",0],
+    ["158019","电池MW",0],
+    ["158022","创综ETF",0],
+    ["158023","红利WJ",0],
+    ["158025","创成长PH",0],
+    ["158026","国证成长",0],
+    ["158027","工互联网",0],
+    ["158028","稀金招商",0],
+    ["158030","航天基金",0],
+    ["158031","创智能易",0],
+    ["158032","景顺化工",0],
+    ["158036","卫星指基",0],
+    ["158037","机器人BS",0],
+    ["158038","粮食富国",0],
+    ["158039","港低波GF",0],
+    ["158040","GLAAI",0],
+    ["158041","算力基金",0],
+    ["158042","恒科富国",0],
+    ["158043","价值南方",0],
+    ["158046","卫星南方",0],
+    ["158047","粮食MW",0],
+    ["158049","算力GF",0],
+    ["158050","创算力易",0],
+    ["158051","GLA金科",0],
+    ["158052","景顺金科",0],
+    ["158053","创算力DC",0],
+    ["158055","创算力",0],
+    ["158056","算力嘉实",0],
+    ["158057","算力ETF",0],
+    ["158058","创业金科",0],
+    ["158059","创业算力",0],
+    ["158061","创算力TH",0],
+    ["158062","创金科E",0],
+    ["158063","创算力CS",0],
+    ["158065","粮食招商",0],
+    ["158066","大数据Q",0],
+    ["158067","创金科WJ",0],
+    ["158072","创软件CS",0],
+    ["158078","创电池",0],
+    ["158079","创业电池",0],
+    ["158082","创电池指",0],
+    ["159001","保证金",0],
+    ["159003","招商快线",0],
+    ["159005","添富快钱",0],
+    ["159007","华泰养殖",0],
+    ["159008","景顺证券",0],
+    ["159009","创新能E",0],
+    ["159010","科技博时",0],
+    ["159011","畜牧养殖",0],
+    ["159012","双创鹏华",0],
+    ["159013","工互联DC",0],
+    ["159015","恒港科E",0],
+    ["159016","证券广发",0],
+    ["159017","石油工银",0],
+    ["159018","石油广发",0],
+    ["159019","石油",0],
+    ["159020","养殖易",0],
+    ["159021","国证大盘",0],
+    ["159022","AI双创",0],
+    ["159023","养殖WJ",0],
+    ["159025","家电华安",0],
+    ["159026","油气CS",0],
+    ["159027","畜牧DC",0],
+    ["159028","港车TH",0],
+    ["159029","有色广发",0],
+    ["159030","国证粮食",0],
+    ["159031","粮食博时",0],
+    ["159032","有色易",0],
+    ["159033","粮食基金",0],
+    ["159035","软件TH",0],
+    ["159036","软件开发",0],
+    ["159037","价值100",0],
+    ["159038","粮食易",0],
+    ["159039","ROBOTETF",0],
+    ["159040","互联网HK",0],
+    ["159041","农业",0],
+    ["159042","价值添富",0],
+    ["159043","食品指数",0],
+    ["159045","稀金属DC",0],
+    ["159046","绿电TH",0],
+    ["159047","港信息",0],
+    ["159048","机器人DC",0],
+    ["159049","矿ETF",0],
+    ["159050","机器人GF",0],
+    ["159051","医器械E",0],
+    ["159052","电池嘉实",0],
+    ["159053","稀有金",0],
+    ["159055","稀金属FG",0],
+    ["159056","全指器械",0],
+    ["159057","医用器械",0],
+    ["159058","证券DC",0],
+    ["159059","电力DC",0],
+    ["159060","粮食PY",0],
+    ["159061","绿电南方",0],
+    ["159062","稀金属CS",0],
+    ["159063","粮食南方",0],
+    ["159065","景顺机械",0],
+    ["159066","A股ETF",0],
+    ["159067","绿电",0],
+    ["159068","中证软件",0],
+    ["159069","华泰能源",0],
+    ["159070","机械嘉实",0],
+    ["159071","储能华宝",0],
+    ["159072","景顺粮食",0],
+    ["159073","粮食",0],
+    ["159075","互联工业",0],
+    ["159076","创新能HB",0],
+    ["159077","鑫元电池",0],
+    ["159078","A股富国",0],
+    ["159079","价值兴全",0],
+    ["159082","细分化工",0],
+    ["159083","红利嘉实",0],
+    ["159085","价值MW",0],
+    ["159086","金科技GF",0],
+    ["159087","化工WJ",0],
+    ["159089","互联网E",0],
+    ["159091","港金融E",0],
+    ["159093","化工产业",0],
+    ["159095","云计算指",0],
+    ["159096","国证价值",0],
+    ["159098","价值招商",0],
+    ["159099","云计算HB",0],
+    ["159100","巴西",0],
+    ["159101","港科ETF",0],
+    ["159102","港生物",0],
+    ["159103","金科TF",0],
+    ["159105","恒生生科",0],
+    ["159106","民企300",0],
+    ["159107","创软件",0],
+    ["159108","工业软件",0],
+    ["159109","恒生50",0],
+    ["159110","科创债WJ",0],
+    ["159111","科创债TH",0],
+    ["159112","科创债YH",0],
+    ["159113","科创债DC",0],
+    ["159115","科创债",0],
+    ["159116","科创债工",0],
+    ["159117","标普红利",0],
+    ["159118","港低波",0],
+    ["159119","800现金",0],
+    ["159120","港科30",0],
+    ["159121","港汽车",0],
+    ["159122","创新能FG",0],
+    ["159123","光伏基金",0],
+    ["159125","港科技E",0],
+    ["159126","港股50NF",0],
+    ["159127","红利HK",0],
+    ["159128","港科技TH",0],
+    ["159129","化工基金",0],
+    ["159130","HS生物",0],
+    ["159131","港股信息",0],
+    ["159132","HS生科",0],
+    ["159133","化工TH",0],
+    ["159135","港科技QH",0],
+    ["159136","A50广发",0],
+    ["159137","港医疗",0],
+    ["159138","机械E",0],
+    ["159139","华泰AI",0],
+    ["159140","创智能E",0],
+    ["159141","创人工智",0],
+    ["159142","双创AI",0],
+    ["159143","港股央企",0],
+    ["159145","工软ETF",0],
+    ["159146","电力",0],
+    ["159147","电池50",0],
+    ["159148","油气富国",0],
+    ["159149","新能源创",0],
+    ["159150","深证50E",0],
+    ["159151","食品",0],
+    ["159152","H科技PA",0],
+    ["159153","电子消费",0],
+    ["159155","电池DC",0],
+    ["159156","电池WJ",0],
+    ["159157","有色TH",0],
+    ["159158","景顺电力",0],
+    ["159159","公用国投",0],
+    ["159160","电池东财",0],
+    ["159161","机械东财",0],
+    ["159162","工业金属",0],
+    ["159163","有色TK",0],
+    ["159165","养殖产业",0],
+    ["159166","现金流指",0],
+    ["159167","香港医疗",0],
+    ["159168","工业有色",0],
+    ["159169","HK生科",0],
+    ["159170","港互联网",0],
+    ["159171","有色博时",0],
+    ["159172","养殖基金",0],
+    ["159173","农牧CS",0],
+    ["159175","电池E",0],
+    ["159176","家用电器",0],
+    ["159177","机械主题",0],
+    ["159178","消电ETF",0],
+    ["159179","互联港股",0],
+    ["159180","软件",0],
+    ["159181","油气E",0],
+    ["159182","家电CS",0],
+    ["159183","新能车招",0],
+    ["159185","HK信息",0],
+    ["159186","HK汽车",0],
+    ["159187","景顺新能",0],
+    ["159188","景顺红利",0],
+    ["159189","石油然气",0],
+    ["159190","创新能TH",0],
+    ["159191","港科技易",0],
+    ["159192","家电指数",0],
+    ["159193","电池银华",0],
+    ["159195","油气",0],
+    ["159196","港信息E",0],
+    ["159197","石油ETF",0],
+    ["159198","HK信息FG",0],
+    ["159199","石油PA",0],
+    ["159200","科创债FG",0],
+    ["159201","自由现金",0],
+    ["159202","恒指互联",0],
+    ["159203","大盘成长",0],
+    ["159205","创业东财",0],
+    ["159206","卫星ETF",0],
+    ["159207","高股息",0],
+    ["159208","航天航空",0],
+    ["159209","红利质量",0],
+    ["159210","香港汽车",0],
+    ["159211","深富国",0],
+    ["159212","深100NF",0],
+    ["159213","机器人TF",0],
+    ["159215","A500平安",0],
+    ["159216","深100DC",0],
+    ["159217","港创新药",0],
+    ["159218","卫星产业",0],
+    ["159219","深100RT",0],
+    ["159220","港红利",0],
+    ["159221","现金流基",0],
+    ["159222","现金流E",0],
+    ["159223","现金流MW",0],
+    ["159225","现金流YH",0],
+    ["159226","A500增强",0],
+    ["159227","航空航天",0],
+    ["159228","红利长城",0],
+    ["159229","现金流GF",0],
+    ["159230","通航",0],
+    ["159231","航空",0],
+    ["159232","现金流NF",0],
+    ["159233","现金流PA",0],
+    ["159235","现金流DC",0],
+    ["159236","现金流GY",0],
+    ["159237","汽车HK",0],
+    ["159238","景顺300",0],
+    ["159239","恒生汽车",0],
+    ["159240","A500指增",0],
+    ["159241","航空TH",0],
+    ["159242","创业AIDC",0],
+    ["159243","创业智能",0],
+    ["159245","FG消费",0],
+    ["159246","创AI富国",0],
+    ["159247","创业板TF",0],
+    ["159248","AI万家",0],
+    ["159249","增强A500",0],
+    ["159251","港科技WJ",0],
+    ["159253","中证银行",0],
+    ["159255","航空E",0],
+    ["159256","创业软件",0],
+    ["159257","航空基金",0],
+    ["159258","机器人NF",0],
+    ["159259","成长ETF",0],
+    ["159260","全指证券",0],
+    ["159261","创新能",0],
+    ["159262","科技HK",0],
+    ["159263","价值ETF",0],
+    ["159265","香港消费",0],
+    ["159266","HK红利",0],
+    ["159267","航天ETF",0],
+    ["159268","HK消费",0],
+    ["159269","港科技NF",0],
+    ["159270","创200NF",0],
+    ["159271","恒生指数",0],
+    ["159272","机器人FG",0],
+    ["159273","云计算TF",0],
+    ["159275","农牧渔",0],
+    ["159276","现金流TF",0],
+    ["159277","港股高息",0],
+    ["159278","机器人PH",0],
+    ["159279","AI创业",0],
+    ["159280","HK互联网",0],
+    ["159281","港红利TH",0],
+    ["159283","航空NF",0],
+    ["159285","港消费",0],
+    ["159286","港股新药",0],
+    ["159287","创业综指",0],
+    ["159288","创业综YH",0],
+    ["159289","创综指",0],
+    ["159290","创增ETF",0],
+    ["159291","创业综增",0],
+    ["159292","创综增强",0],
+    ["159293","创增强",0],
+    ["159295","创业西部",0],
+    ["159296","A500红利",0],
+    ["159297","创新药港",0],
+    ["159298","创50DC",0],
+    ["159299","科技金融",0],
+    ["159300","300ETF",0],
+    ["159301","公用事业",0],
+    ["159302","HK高股息",0],
+    ["159303","HS医疗",0],
+    ["159305","电池储能",0],
+    ["159306","汽车零件",0],
+    ["159307","100红利",0],
+    ["159309","油气资源",0],
+    ["159310","芯片产业",0],
+    ["159311","数字E",0],
+    ["159312","恒指基金",0],
+    ["159315","黄金股票",0],
+    ["159316","创新药E",0],
+    ["159318","港股通基",0],
+    ["159320","电网ETF",0],
+    ["159321","黄金产业",0],
+    ["159322","黄金股PA",0],
+    ["159323","港股汽车",0],
+    ["159325","半导体NF",0],
+    ["159326","电网设备",0],
+    ["159327","半导材料",0],
+    ["159328","家电E",0],
+    ["159329","沙特ETF",0],
+    ["159330","300基金",0],
+    ["159331","红利港股",0],
+    ["159332","央企红利",0],
+    ["159333","红利央企",0],
+    ["159335","央企科创",0],
+    ["159336","诚通红利",0],
+    ["159337","500基金",0],
+    ["159338","中证A500",0],
+    ["159339","A500",0],
+    ["159350","深证50",0],
+    ["159351","A500中证",0],
+    ["159352","A500基金",0],
+    ["159353","景顺A500",0],
+    ["159355","800红利",0],
+    ["159356","A500万家",0],
+    ["159357","A500博时",0],
+    ["159358","A500DC",0],
+    ["159359","ZZA500",0],
+    ["159360","A500天弘",0],
+    ["159361","A500E",0],
+    ["159362","A500指数",0],
+    ["159363","创业板AI",0],
+    ["159365","恒指ETF",0],
+    ["159366","医疗港股",0],
+    ["159367","创50华夏",0],
+    ["159368","创新能源",0],
+    ["159369","创50E",0],
+    ["159370","创50基金",0],
+    ["159371","创50指数",0],
+    ["159372","创50万家",0],
+    ["159373","创50",0],
+    ["159375","创50国泰",0],
+    ["159376","A500浦银",0],
+    ["159377","创医药",0],
+    ["159378","通用航空",0],
+    ["159379","A500融通",0],
+    ["159380","A500东财",0],
+    ["159381","创AI",0],
+    ["159382","AI创业板",0],
+    ["159383","创50华柏",0],
+    ["159385","数字国企",0],
+    ["159386","A500永赢",0],
+    ["159387","创业新能",0],
+    ["159388","创业AI",0],
+    ["159389","国企数字",0],
+    ["159390","A50国联",0],
+    ["159391","大盘价值",0],
+    ["159392","航空ETF",0],
+    ["159393","300万家",0],
+    ["159395","信用债DC",0],
+    ["159396","信用博时",0],
+    ["159397","信用债",0],
+    ["159398","信用天弘",0],
+    ["159399","现金流",0],
+    ["159400","景顺债券",0],
+    ["159500","500ETFFG",0],
+    ["159501","纳指基金",0],
+    ["159502","标普生科",0],
+    ["159505","GZ2000",0],
+    ["159506","恒生医疗",0],
+    ["159507","电信ETF",0],
+    ["159508","生物药基",0],
+    ["159509","纳指科技",0],
+    ["159510","300价值",0],
+    ["159511","通信指数",0],
+    ["159512","汽车ETF",0],
+    ["159513","纳指大成",0],
+    ["159515","国企红利",0],
+    ["159516","半导设备",0],
+    ["159517","800增强",0],
+    ["159518","标普油气",0],
+    ["159519","港股国企",0],
+    ["159520","消费龙头",0],
+    ["159521","2000基金",0],
+    ["159523","300成长E",0],
+    ["159525","红利低波",0],
+    ["159526","机器人",0],
+    ["159527","云50",0],
+    ["159528","国企基金",0],
+    ["159529","标普消费",0],
+    ["159530","机器人E",0],
+    ["159531","中证2000",0],
+    ["159532","2000E",0],
+    ["159533","ZZ2000",0],
+    ["159535","2000指数",0],
+    ["159536","CSI2000",0],
+    ["159537","信创ETF",0],
+    ["159538","信创指数",0],
+    ["159539","信创50",0],
+    ["159540","信创E",0],
+    ["159541","创业板综",0],
+    ["159542","工程机械",0],
+    ["159543","2000指基",0],
+    ["159545","港股红利",0],
+    ["159546","集成电路",0],
+    ["159547","低波红利",0],
+    ["159549","红利100",0],
+    ["159550","互联网AH",0],
+    ["159551","机器人业",0],
+    ["159552","2000增强",0],
+    ["159553","2000指增",0],
+    ["159555","增强2000",0],
+    ["159556","指增2000",0],
+    ["159557","港股医疗",0],
+    ["159558","半导体E",0],
+    ["159559","机器人基",0],
+    ["159560","芯片50",0],
+    ["159561","德国ETF",0],
+    ["159562","黄金股",0],
+    ["159563","创业综合",0],
+    ["159565","汽零ETF",0],
+    ["159566","储能电池",0],
+    ["159567","HK创新药",0],
+    ["159568","港股互联",0],
+    ["159569","香港红利",0],
+    ["159570","创新药HK",0],
+    ["159571","创200",0],
+    ["159572","创200易",0],
+    ["159573","创业200",0],
+    ["159575","创200YH",0],
+    ["159576","深100指",0],
+    ["159577","美国50",0],
+    ["159578","深主板50",0],
+    ["159581","红利基金",0],
+    ["159582","半导体",0],
+    ["159583","通信设备",0],
+    ["159586","计算机NF",0],
+    ["159587","粮食50",0],
+    ["159588","油气基金",0],
+    ["159589","红利广发",0],
+    ["159590","软件50",0],
+    ["159591","中证A50",0],
+    ["159592","中证50",0],
+    ["159593","A50指数",0],
+    ["159595","A50基金",0],
+    ["159596","A50华宝",0],
+    ["159597","创成长E",0],
+    ["159599","芯片指数",0],
+    ["159600","科创债基",0],
+    ["159601","A50",0],
+    ["159602","中国A50",0],
+    ["159603","双创天弘",0],
+    ["159605","互联中概",0],
+    ["159606","500成长",0],
+    ["159607","中概互联",0],
+    ["159608","稀有金属",0],
+    ["159609","光伏龙头",0],
+    ["159610","500增强",0],
+    ["159611","电力ETF",0],
+    ["159612","国泰标普",0],
+    ["159613","嘉实信安",0],
+    ["159615","生科ETF",0],
+    ["159616","农牧ETF",0],
+    ["159617","500价值",0],
+    ["159618","光伏华安",0],
+    ["159619","基建ETF",0],
+    ["159620","500创新",0],
+    ["159621","MSESGETF",0],
+    ["159622","创新药AH",0],
+    ["159623","成渝ETF",0],
+    ["159625","绿色电力",0],
+    ["159627","中证100",0],
+    ["159628","国证2000",0],
+    ["159629","1000ETF",0],
+    ["159630","A100",0],
+    ["159631","中证A100",0],
+    ["159632","纳斯达克",0],
+    ["159633","ZZ1000",0],
+    ["159635","基建50",0],
+    ["159636","港科技30",0],
+    ["159637","新能龙头",0],
+    ["159638","空天科技",0],
+    ["159639","碳中和NF",0],
+    ["159640","碳中和ET",0],
+    ["159641","双碳ETF",0],
+    ["159642","DC碳中和",0],
+    ["159643","疫苗ETF",0],
+    ["159645","疫苗龙头",0],
+    ["159647","中药ETF",0],
+    ["159649","国开债",0],
+    ["159650","国开ETF",0],
+    ["159651","国开0-3",0],
+    ["159652","有色基金",0],
+    ["159653","ESG300",0],
+    ["159655","标普ETF",0],
+    ["159656","300成长",0],
+    ["159657","生物疫苗",0],
+    ["159658","数字经济",0],
+    ["159659","纳指",0],
+    ["159660","纳指100",0],
+    ["159661","嘉实A100",0],
+    ["159662","交运ETF",0],
+    ["159663","机床",0],
+    ["159665","芯片龙头",0],
+    ["159666","交通运输",0],
+    ["159667","工业母机",0],
+    ["159669","绿电ETF",0],
+    ["159670","消费基金",0],
+    ["159671","稀金属",0],
+    ["159672","主要消费",0],
+    ["159673","PH300ETF",0],
+    ["159675","创业增强",0],
+    ["159676","创业板增",0],
+    ["159677","1000增强",0],
+    ["159678","500指增",0],
+    ["159679","1000增",0],
+    ["159680","1000指增",0],
+    ["159681","创50ETF",0],
+    ["159682","创业五零",0],
+    ["159685","1000策略",0],
+    ["159686","ZZ100",0],
+    ["159687","亚太精选",0],
+    ["159688","恒生互联",0],
+    ["159689","消费NF",0],
+    ["159690","矿业ETF",0],
+    ["159691","高股息HK",0],
+    ["159692","证券30",0],
+    ["159695","通信ETF",0],
+    ["159696","纳100ETF",0],
+    ["159697","油气ETF",0],
+    ["159698","粮食ETF",0],
+    ["159699","恒生消费",0],
+    ["159700","科创债NF",0],
+    ["159701","物联50",0],
+    ["159703","新材料",0],
+    ["159706","深100E",0],
+    ["159707","地产ETF",0],
+    ["159708","红利ETF",0],
+    ["159709","物联基金",0],
+    ["159711","港股50",0],
+    ["159712","港股通50",0],
+    ["159713","稀土ETF",0],
+    ["159715","稀土",0],
+    ["159716","深证100E",0],
+    ["159717","ESG",0],
+    ["159718","港股医药",0],
+    ["159719","开放共赢",0],
+    ["159720","智能车TK",0],
+    ["159721","深100MW",0],
+    ["159723","科技龙头",0],
+    ["159725","线上消费",0],
+    ["159726","恒生红利",0],
+    ["159728","在线消费",0],
+    ["159729","互联ETF",0],
+    ["159730","家电龙头",0],
+    ["159731","石化ETF",0],
+    ["159732","消费电子",0],
+    ["159735","港股消费",0],
+    ["159736","饮食ETF",0],
+    ["159738","云50ETF",0],
+    ["159739","大数据",0],
+    ["159740","恒生科技",0],
+    ["159741","港股科技",0],
+    ["159742","恒指科技",0],
+    ["159743","湖北ETF",0],
+    ["159745","建材ETF",0],
+    ["159747","香港科技",0],
+    ["159748","AH创新药",0],
+    ["159750","科技HK50",0],
+    ["159751","港科技",0],
+    ["159752","新能源50",0],
+    ["159755","电池ETF",0],
+    ["159757","电池30",0],
+    ["159758","红利50",0],
+    ["159760","医疗健康",0],
+    ["159761","新材ETF",0],
+    ["159763","新材料50",0],
+    ["159766","旅游ETF",0],
+    ["159767","电池龙头",0],
+    ["159768","地产龙头",0],
+    ["159770","机器人AI",0],
+    ["159773","创科技",0],
+    ["159775","电池新能",0],
+    ["159776","医药港股",0],
+    ["159777","创科技E",0],
+    ["159778","工业互联",0],
+    ["159779","消电50",0],
+    ["159780","双创ETF",0],
+    ["159781","科创创业",0],
+    ["159782","双创50",0],
+    ["159783","双创基金",0],
+    ["159786","VRETF",0],
+    ["159787","建筑材料",0],
+    ["159788","港股中国",0],
+    ["159790","碳中和",0],
+    ["159791","300ESG",0],
+    ["159792","互联网",0],
+    ["159793","线上ETF",0],
+    ["159795","智能车辆",0],
+    ["159796","电池",0],
+    ["159797","医疗器材",0],
+    ["159798","消费50",0],
+    ["159800","中证800",0],
+    ["159801","芯片基金",0],
+    ["159804","创精选88",0],
+    ["159805","传媒ETF",0],
+    ["159806","新能车",0],
+    ["159807","科技50",0],
+    ["159808","创100RT",0],
+    ["159810","浦银创业",0],
+    ["159811","5G50ETF",0],
+    ["159812","黄金基金",0],
+    ["159813","芯片",0],
+    ["159814","创业大盘",0],
+    ["159816","0-4地债",0],
+    ["159819","AI智能",0],
+    ["159820","500ETF基",0],
+    ["159821","BOCI创业",0],
+    ["159822","新经济",0],
+    ["159824","新能汽车",0],
+    ["159825","农业ETF",0],
+    ["159827","农业50",0],
+    ["159828","医疗ETF",0],
+    ["159830","上海金",0],
+    ["159831","黄金",0],
+    ["159834","金ETF",0],
+    ["159835","创新药业",0],
+    ["159836","创300ETF",0],
+    ["159837","生物科技",0],
+    ["159838","医药50",0],
+    ["159839","生物药",0],
+    ["159840","锂电池50",0],
+    ["159841","证券ETF",0],
+    ["159842","券商ETF",0],
+    ["159843","食品饮料",0],
+    ["159845","中证1000",0],
+    ["159847","中证医疗",0],
+    ["159848","证券公司",0],
+    ["159849","生物ETF",0],
+    ["159850","H股50",0],
+    ["159851","金科ETF",0],
+    ["159852","软件ETF",0],
+    ["159855","影视ETF",0],
+    ["159856","互联网50",0],
+    ["159857","光伏ETF",0],
+    ["159858","创新药指",0],
+    ["159859","生物药30",0],
+    ["159861","环保ETF",0],
+    ["159862","食品ETF",0],
+    ["159863","光伏产业",0],
+    ["159864","光伏50",0],
+    ["159865","养殖ETF",0],
+    ["159866","日经ETF",0],
+    ["159867","畜牧ETF",0],
+    ["159869","游戏ETF",0],
+    ["159870","化工ETF",0],
+    ["159871","有色金属",0],
+    ["159872","车联网",0],
+    ["159873","医疗设备",0],
+    ["159875","新能源",0],
+    ["159876","有色",0],
+    ["159877","医保ETF",0],
+    ["159880","有色50",0],
+    ["159881","有色60",0],
+    ["159883","医疗器械",0],
+    ["159885","低碳ETF",0],
+    ["159886","机械ETF",0],
+    ["159887","银行ETF",0],
+    ["159888","智能车",0],
+    ["159889","智车ETF",0],
+    ["159890","云ETF",0],
+    ["159891","医疗",0],
+    ["159892","恒生生物",0],
+    ["159895","物联网50",0],
+    ["159896","物联龙头",0],
+    ["159898","器械ETF",0],
+    ["159899","软件龙头",0],
+    ["159901","深100ETF",0],
+    ["159902","中小100",0],
+    ["159903","深成ETF",0],
+    ["159905","深红利",0],
+    ["159906","深成长",0],
+    ["159907","2000ETF",0],
+    ["159908","创业板BS",0],
+    ["159909","深TMT",0],
+    ["159910","深F120",0],
+    ["159912","深300ETF",0],
+    ["159913","深价值",0],
+    ["159915","创业板",0],
+    ["159916","深F60",0],
+    ["159918","中创400",0],
+    ["159919","沪深300",0],
+    ["159920","恒生ETF",0],
+    ["159922","500ETF",0],
+    ["159923","D100ETF",0],
+    ["159925","南方300",0],
+    ["159928","消费ETF",0],
+    ["159929","医药ETF",0],
+    ["159930","能源ETF",0],
+    ["159931","金融ETF",0],
+    ["159933","金地ETF",0],
+    ["159934","黄金ETF",0],
+    ["159935","景顺500",0],
+    ["159936","可选消费",0],
+    ["159937","黄金9999",0],
+    ["159938","医药",0],
+    ["159939","信息技术",0],
+    ["159940","金融",0],
+    ["159941","纳指ETF",0],
+    ["159943","深证ETF",0],
+    ["159944","材料ETF",0],
+    ["159945","能源",0],
+    ["159948","创业板EF",0],
+    ["159949","创业板50",0],
+    ["159952","创业ETF",0],
+    ["159954","H股ETF",0],
+    ["159956","创业板F",0],
+    ["159957","创业板HX",0],
+    ["159958","创业板ET",0],
+    ["159959","央企ETF",0],
+    ["159960","恒生国企",0],
+    ["159961","深100",0],
+    ["159964","创业板PA",0],
+    ["159965","央视50",0],
+    ["159966","创价值",0],
+    ["159967","创成长",0],
+    ["159968","ZZ500ETF",0],
+    ["159970","深100GY",0],
+    ["159971","创业100",0],
+    ["159972","5年地债",0],
+    ["159973","民企100",0],
+    ["159974","央企创新",0],
+    ["159975","深100SZ",0],
+    ["159976","湾创ETF",0],
+    ["159977","创业板TH",0],
+    ["159980","有色ETF",0],
+    ["159981","能源化工",0],
+    ["159982","中证500",0],
+    ["159985","豆粕ETF",0],
+    ["159991","创大盘",0],
+    ["159992","创新药",0],
+    ["159993","龙头券商",0],
+    ["159994","5GETF",0],
+    ["159995","芯片ETF",0],
+    ["159996","家电ETF",0],
+    ["159997","电子ETF",0],
+    ["159998","计算机",0]
+  ];
+  // 全市场 A 股个股名录（内置，含沪深主板/创业板/科创板/北交所，共 5578 只）。
+  // 早先个股列表依赖 /api/stocks，但线上资料库是纯静态页、本地后端也没有这个路由，
+  // 请求必然失败，于是永远回退到 30 只样本股，连全市场搜索候选都缺了。
+  // 与 WL_INDEX_ALL / WL_ETF_ALL 一样内置后，离线与静态托管都能查全市场。
+  // 第三项是市场：1 沪市 / 0 深市 / 2 北交所（点选时写进 marketOverride 避免同码串号）。
+  const WL_STOCK_ALL = [
+    ["000001","平安银行",0],
+    ["000002","万 科Ａ",0],
+    ["000006","深振业Ａ",0],
+    ["000007","全新好",0],
+    ["000008","神州高铁",0],
+    ["000009","中国宝安",0],
+    ["000010","*ST美丽",0],
+    ["000011","深物业A",0],
+    ["000012","南 玻Ａ",0],
+    ["000014","沙河股份",0],
+    ["000017","深中华A",0],
+    ["000019","深粮控股",0],
+    ["000020","深华发Ａ",0],
+    ["000021","深科技",0],
+    ["000025","特 力Ａ",0],
+    ["000026","飞亚达",0],
+    ["000027","深圳能源",0],
+    ["000028","国药一致",0],
+    ["000029","深深房Ａ",0],
+    ["000030","富奥股份",0],
+    ["000031","大悦城",0],
+    ["000032","深桑达Ａ",0],
+    ["000034","神州数码",0],
+    ["000035","中国天楹",0],
+    ["000036","华联控股",0],
+    ["000037","深南电A",0],
+    ["000039","中集集团",0],
+    ["000042","中洲控股",0],
+    ["000045","深纺织Ａ",0],
+    ["000048","京基智农",0],
+    ["000049","德赛电池",0],
+    ["000050","深天马Ａ",0],
+    ["000055","方大集团",0],
+    ["000056","*ST皇庭",0],
+    ["000058","深 赛 格",0],
+    ["000059","华锦股份",0],
+    ["000060","中金岭南",0],
+    ["000061","农 产 品",0],
+    ["000062","深圳华强",0],
+    ["000063","中兴通讯",0],
+    ["000065","北方国际",0],
+    ["000066","中国长城",0],
+    ["000068","华控赛格",0],
+    ["000069","华侨城Ａ",0],
+    ["000070","特发信息",0],
+    ["000078","ST海王",0],
+    ["000088","盐 田 港",0],
+    ["000089","深圳机场",0],
+    ["000090","天健集团",0],
+    ["000096","广聚能源",0],
+    ["000099","中信海直",0],
+    ["000100","TCL科技",0],
+    ["000151","中成股份",0],
+    ["000153","丰原药业",0],
+    ["000155","川能动力",0],
+    ["000156","华数传媒",0],
+    ["000157","中联重科",0],
+    ["000158","常山北明",0],
+    ["000159","国际实业",0],
+    ["000166","申万宏源",0],
+    ["000301","东方盛虹",0],
+    ["000333","美的集团",0],
+    ["000338","潍柴动力",0],
+    ["000400","许继电气",0],
+    ["000401","金隅冀东",0],
+    ["000402","金 融 街",0],
+    ["000403","派林生物",0],
+    ["000404","长虹华意",0],
+    ["000407","胜利股份",0],
+    ["000408","藏格矿业",0],
+    ["000409","云鼎科技",0],
+    ["000410","沈阳机床",0],
+    ["000411","英特集团",0],
+    ["000415","渤海租赁",0],
+    ["000417","合百集团",0],
+    ["000419","通程控股",0],
+    ["000420","吉林化纤",0],
+    ["000421","南京公用",0],
+    ["000422","湖北宜化",0],
+    ["000423","东阿阿胶",0],
+    ["000425","徐工机械",0],
+    ["000426","兴业银锡",0],
+    ["000428","华天酒店",0],
+    ["000429","粤高速Ａ",0],
+    ["000430","张家界",0],
+    ["000488","ST晨鸣",0],
+    ["000498","山东路桥",0],
+    ["000501","武商集团",0],
+    ["000503","国新健康",0],
+    ["000504","南华生物",0],
+    ["000505","京粮控股",0],
+    ["000506","招金黄金",0],
+    ["000507","珠海港",0],
+    ["000509","华塑控股",0],
+    ["000510","新金路",0],
+    ["000513","丽珠集团",0],
+    ["000514","渝 开 发",0],
+    ["000516","国际医学",0],
+    ["000517","荣安地产",0],
+    ["000518","四环生物",0],
+    ["000519","中兵红箭",0],
+    ["000520","凤凰航运",0],
+    ["000521","长虹美菱",0],
+    ["000523","红棉股份",0],
+    ["000524","岭南控股",0],
+    ["000525","红太阳",0],
+    ["000526","学大教育",0],
+    ["000528","柳 工",0],
+    ["000529","广弘控股",0],
+    ["000530","冰山冷热",0],
+    ["000531","穗恒运Ａ",0],
+    ["000532","华金资本",0],
+    ["000533","顺钠股份",0],
+    ["000534","万泽股份",0],
+    ["000536","华映科技",0],
+    ["000537","绿发电力",0],
+    ["000538","云南白药",0],
+    ["000539","粤电力Ａ",0],
+    ["000541","佛山照明",0],
+    ["000543","皖能电力",0],
+    ["000544","中原环保",0],
+    ["000545","金浦钛业",0],
+    ["000546","金圆股份",0],
+    ["000547","航天发展",0],
+    ["000548","湖南投资",0],
+    ["000550","江铃汽车",0],
+    ["000551","创元科技",0],
+    ["000552","甘肃能化",0],
+    ["000553","安道麦A",0],
+    ["000554","泰山石油",0],
+    ["000555","神州信息",0],
+    ["000557","西部创业",0],
+    ["000558","天府文旅",0],
+    ["000559","万向钱潮",0],
+    ["000560","我爱我家",0],
+    ["000561","烽火电子",0],
+    ["000563","陕国投Ａ",0],
+    ["000564","供销大集",0],
+    ["000565","渝三峡Ａ",0],
+    ["000566","海南海药",0],
+    ["000567","海德股份",0],
+    ["000568","泸州老窖",0],
+    ["000570","苏常柴Ａ",0],
+    ["000571","新大洲A",0],
+    ["000572","海马汽车",0],
+    ["000573","粤宏远Ａ",0],
+    ["000576","甘化科工",0],
+    ["000581","威孚高科",0],
+    ["000582","北部湾港",0],
+    ["000586","汇源通信",0],
+    ["000589","贵州轮胎",0],
+    ["000590","古汉医药",0],
+    ["000591","太阳能",0],
+    ["000592","平潭发展",0],
+    ["000593","德龙汇能",0],
+    ["000595","新能股份",0],
+    ["000596","古井贡酒",0],
+    ["000597","东北制药",0],
+    ["000598","兴蓉环境",0],
+    ["000599","青岛双星",0],
+    ["000600","建投能源",0],
+    ["000601","韶能股份",0],
+    ["000603","盛达资源",0],
+    ["000605","渤海股份",0],
+    ["000607","华媒控股",0],
+    ["000608","阳光股份",0],
+    ["000609","*ST中迪",0],
+    ["000610","*ST西旅",0],
+    ["000612","焦作万方",0],
+    ["000615","*ST美谷",0],
+    ["000617","中油资本",0],
+    ["000619","海螺新材",0],
+    ["000620","盈新发展",0],
+    ["000623","吉林敖东",0],
+    ["000625","长安汽车",0],
+    ["000626","远大控股",0],
+    ["000628","高新发展",0],
+    ["000629","钒钛股份",0],
+    ["000630","铜陵有色",0],
+    ["000631","顺发恒能",0],
+    ["000632","ST三木",0],
+    ["000633","合金投资",0],
+    ["000635","英 力 特",0],
+    ["000636","风华高科",0],
+    ["000637","茂化实华",0],
+    ["000639","ST西王",0],
+    ["000650","仁和药业",0],
+    ["000651","格力电器",0],
+    ["000652","泰达股份",0],
+    ["000655","金岭矿业",0],
+    ["000656","金科股份",0],
+    ["000657","中钨高新",0],
+    ["000659","珠海中富",0],
+    ["000661","长春高新",0],
+    ["000663","永安林业",0],
+    ["000665","湖北广电",0],
+    ["000668","荣丰控股",0],
+    ["000669","ST金鸿",0],
+    ["000670","盈方微",0],
+    ["000672","上峰材料",0],
+    ["000676","智度股份",0],
+    ["000677","ST海龙",0],
+    ["000678","襄阳轴承",0],
+    ["000679","大连友谊",0],
+    ["000680","山推股份",0],
+    ["000681","视觉中国",0],
+    ["000682","东方电子",0],
+    ["000683","博源化工",0],
+    ["000685","中山公用",0],
+    ["000686","东北证券",0],
+    ["000688","国城矿业",0],
+    ["000690","宝新能源",0],
+    ["000691","亚太实业",0],
+    ["000692","惠天热电",0],
+    ["000695","滨海能源",0],
+    ["000697","炼石航空",0],
+    ["000698","ST沈化",0],
+    ["000700","模塑科技",0],
+    ["000701","厦门信达",0],
+    ["000702","正虹科技",0],
+    ["000703","恒逸石化",0],
+    ["000705","浙江震元",0],
+    ["000707","双环科技",0],
+    ["000708","中信特钢",0],
+    ["000709","河钢股份",0],
+    ["000710","贝瑞基因",0],
+    ["000711","京蓝科技",0],
+    ["000712","锦龙股份",0],
+    ["000713","国投丰乐",0],
+    ["000715","中兴商业",0],
+    ["000716","黑芝麻",0],
+    ["000717","中南股份",0],
+    ["000718","苏宁环球",0],
+    ["000719","中原传媒",0],
+    ["000720","新能泰山",0],
+    ["000721","西安饮食",0],
+    ["000722","湖南发展",0],
+    ["000723","美锦能源",0],
+    ["000725","京东方Ａ",0],
+    ["000726","鲁 泰Ａ",0],
+    ["000727","冠捷科技",0],
+    ["000728","国元证券",0],
+    ["000729","燕京啤酒",0],
+    ["000731","四川美丰",0],
+    ["000733","振华科技",0],
+    ["000735","罗 牛 山",0],
+    ["000736","中交发展",0],
+    ["000737","北方铜业",0],
+    ["000738","航发控制",0],
+    ["000739","普洛药业",0],
+    ["000750","国海证券",0],
+    ["000751","锌业股份",0],
+    ["000752","*ST西发",0],
+    ["000753","漳州发展",0],
+    ["000755","山西高速",0],
+    ["000756","新华制药",0],
+    ["000757","浩物股份",0],
+    ["000758","中色股份",0],
+    ["000759","中百集团",0],
+    ["000761","本钢板材",0],
+    ["000762","西藏矿业",0],
+    ["000766","通化金马",0],
+    ["000767","晋控电力",0],
+    ["000768","中航西飞",0],
+    ["000776","广发证券",0],
+    ["000777","中核科技",0],
+    ["000778","新兴铸管",0],
+    ["000779","甘咨询",0],
+    ["000782","恒申新材",0],
+    ["000783","长江证券",0],
+    ["000785","居然智家",0],
+    ["000786","北新建材",0],
+    ["000788","北大医药",0],
+    ["000789","万年青",0],
+    ["000790","华神科技",0],
+    ["000791","甘肃能源",0],
+    ["000792","盐湖股份",0],
+    ["000793","ST华闻",0],
+    ["000795","英洛华",0],
+    ["000796","凯撒旅业",0],
+    ["000797","中国武夷",0],
+    ["000798","中水渔业",0],
+    ["000799","酒鬼酒",0],
+    ["000800","一汽解放",0],
+    ["000801","四川九洲",0],
+    ["000802","北京文化",0],
+    ["000803","山高环能",0],
+    ["000807","云铝股份",0],
+    ["000809","和展能源",0],
+    ["000810","创维数字",0],
+    ["000811","冰轮环境",0],
+    ["000812","陕西金叶",0],
+    ["000813","德展健康",0],
+    ["000815","美利云",0],
+    ["000816","智慧农业",0],
+    ["000818","航锦科技",0],
+    ["000819","岳阳兴长",0],
+    ["000820","神雾节能",0],
+    ["000821","ST京机",0],
+    ["000822","山东海化",0],
+    ["000823","超声电子",0],
+    ["000825","太钢不锈",0],
+    ["000826","*ST启环",0],
+    ["000828","东莞控股",0],
+    ["000829","天音控股",0],
+    ["000830","鲁西化工",0],
+    ["000831","中国稀土",0],
+    ["000833","粤桂股份",0],
+    ["000837","秦川机床",0],
+    ["000838","*ST发展",0],
+    ["000839","国安股份",0],
+    ["000848","承德露露",0],
+    ["000850","华茂股份",0],
+    ["000852","石化机械",0],
+    ["000856","冀东装备",0],
+    ["000858","五 粮 液",0],
+    ["000859","国风新材",0],
+    ["000860","顺鑫农业",0],
+    ["000862","银星能源",0],
+    ["000863","三湘印象",0],
+    ["000868","安凯客车",0],
+    ["000869","张 裕Ａ",0],
+    ["000875","电投绿能",0],
+    ["000876","新 希 望",0],
+    ["000877","天山股份",0],
+    ["000878","云南铜业",0],
+    ["000880","潍柴重机",0],
+    ["000881","中广核技",0],
+    ["000882","华联股份",0],
+    ["000883","湖北能源",0],
+    ["000885","城发环境",0],
+    ["000886","海南高速",0],
+    ["000887","中鼎股份",0],
+    ["000888","峨眉山Ａ",0],
+    ["000889","中嘉博创",0],
+    ["000890","法尔胜",0],
+    ["000892","欢瑞世纪",0],
+    ["000893","亚钾国际",0],
+    ["000895","双汇发展",0],
+    ["000897","津滨发展",0],
+    ["000898","鞍钢股份",0],
+    ["000899","赣能股份",0],
+    ["000900","现代投资",0],
+    ["000901","航天科技",0],
+    ["000902","新洋丰",0],
+    ["000903","ST云动",0],
+    ["000905","厦门港务",0],
+    ["000906","浙商中拓",0],
+    ["000908","石药景峰",0],
+    ["000909","*ST数源",0],
+    ["000910","大亚圣象",0],
+    ["000911","*ST广糖",0],
+    ["000912","泸天化",0],
+    ["000913","钱江摩托",0],
+    ["000915","华特达因",0],
+    ["000917","电广传媒",0],
+    ["000919","金陵药业",0],
+    ["000920","沃顿科技",0],
+    ["000921","海信家电",0],
+    ["000922","佳电股份",0],
+    ["000923","河钢资源",0],
+    ["000925","众合科技",0],
+    ["000926","福星股份",0],
+    ["000927","中国铁物",0],
+    ["000928","中钢国际",0],
+    ["000929","兰州黄河",0],
+    ["000930","中粮科技",0],
+    ["000931","中 关 村",0],
+    ["000932","华菱钢铁",0],
+    ["000933","神火股份",0],
+    ["000935","四川双马",0],
+    ["000936","华西股份",0],
+    ["000937","冀中能源",0],
+    ["000938","紫光股份",0],
+    ["000948","南天信息",0],
+    ["000949","新乡化纤",0],
+    ["000950","重药控股",0],
+    ["000951","中国重汽",0],
+    ["000952","广济药业",0],
+    ["000953","中哲精化",0],
+    ["000955","欣龙控股",0],
+    ["000957","中通客车",0],
+    ["000958","电投产融",0],
+    ["000959","首钢股份",0],
+    ["000960","锡业股份",0],
+    ["000962","东方钽业",0],
+    ["000963","华东医药",0],
+    ["000965","天保基建",0],
+    ["000966","长源电力",0],
+    ["000967","盈峰环境",0],
+    ["000968","蓝焰控股",0],
+    ["000969","安泰科技",0],
+    ["000970","中科三环",0],
+    ["000972","*ST中基",0],
+    ["000973","佛塑科技",0],
+    ["000975","山金国际",0],
+    ["000977","浪潮信息",0],
+    ["000978","桂林旅游",0],
+    ["000980","众泰汽车",0],
+    ["000981","山子高科",0],
+    ["000983","山西焦煤",0],
+    ["000985","大庆华科",0],
+    ["000987","越秀资本",0],
+    ["000988","华工科技",0],
+    ["000989","九芝堂",0],
+    ["000990","诚志股份",0],
+    ["000993","闽东电力",0],
+    ["000995","皇台酒业",0],
+    ["000997","新 大 陆",0],
+    ["000998","隆平高科",0],
+    ["000999","华润三九",0],
+    ["001201","东瑞股份",0],
+    ["001202","炬申股份",0],
+    ["001203","大中矿业",0],
+    ["001205","盛航股份",0],
+    ["001206","依依股份",0],
+    ["001207","联科科技",0],
+    ["001208","华菱线缆",0],
+    ["001209","洪兴股份",0],
+    ["001210","金房能源",0],
+    ["001211","双枪科技",0],
+    ["001212","中旗新材",0],
+    ["001213","中铁特货",0],
+    ["001215","千味央厨",0],
+    ["001216","华瓷股份",0],
+    ["001217","华尔泰",0],
+    ["001218","丽臣实业",0],
+    ["001219","青岛食品",0],
+    ["001220","世盟股份",0],
+    ["001221","悍高集团",0],
+    ["001222","源飞宠物",0],
+    ["001223","欧克科技",0],
+    ["001225","和泰机电",0],
+    ["001226","拓山重工",0],
+    ["001227","兰州银行",0],
+    ["001228","永泰运",0],
+    ["001229","魅视科技",0],
+    ["001230","劲旅环境",0],
+    ["001231","农心科技",0],
+    ["001232","嘉立创",0],
+    ["001233","海安集团",0],
+    ["001234","泰慕士",0],
+    ["001236","弘业期货",0],
+    ["001237","惠康科技",0],
+    ["001238","浙江正特",0],
+    ["001239","永达股份",0],
+    ["001246","力勤资源",0],
+    ["001248","华润新能",0],
+    ["001255","博菲电气",0],
+    ["001256","炜冈科技",0],
+    ["001257","盛龙股份",0],
+    ["001258","立新能源",0],
+    ["001259","利仁科技",0],
+    ["001260","坤泰股份",0],
+    ["001266","宏英智能",0],
+    ["001267","汇绿生态",0],
+    ["001268","联合精密",0],
+    ["001269","欧晶科技",0],
+    ["001270","铖昌科技",0],
+    ["001277","速达股份",0],
+    ["001278","一彬科技",0],
+    ["001279","强邦新材",0],
+    ["001280","中国铀业",0],
+    ["001282","三联锻造",0],
+    ["001283","豪鹏科技",0],
+    ["001285","瑞立科密",0],
+    ["001286","陕西能源",0],
+    ["001287","中电港",0],
+    ["001288","运机集团",0],
+    ["001289","龙源电力",0],
+    ["001296","长江材料",0],
+    ["001298","好上好",0],
+    ["001299","美能能源",0],
+    ["001300","三柏硕",0],
+    ["001301","尚太科技",0],
+    ["001306","夏厦精密",0],
+    ["001308","康冠科技",0],
+    ["001309","德明利",0],
+    ["001311","多利科技",0],
+    ["001312","福恩股份",0],
+    ["001313","粤海饲料",0],
+    ["001314","亿道信息",0],
+    ["001316","润贝航科",0],
+    ["001317","三羊马",0],
+    ["001318","阳光乳业",0],
+    ["001319","铭科精技",0],
+    ["001322","箭牌家居",0],
+    ["001323","慕思股份",0],
+    ["001324","长青科技",0],
+    ["001325","元创股份",0],
+    ["001326","联域股份",0],
+    ["001328","登康口腔",0],
+    ["001330","博纳影业",0],
+    ["001331","胜通能源",0],
+    ["001332","锡装股份",0],
+    ["001333","光华股份",0],
+    ["001335","信凯科技",0],
+    ["001336","楚环科技",0],
+    ["001337","四川黄金",0],
+    ["001338","永顺泰",0],
+    ["001339","智微智能",0],
+    ["001356","富岭股份",0],
+    ["001358","兴欣新材",0],
+    ["001359","平安电工",0],
+    ["001360","南矿集团",0],
+    ["001365","天海电子",0],
+    ["001366","播恩集团",0],
+    ["001367","海森药业",0],
+    ["001368","通达创智",0],
+    ["001369","双欣材料",0],
+    ["001373","翔腾新材",0],
+    ["001376","百通能源",0],
+    ["001378","德冠新材",0],
+    ["001379","腾达科技",0],
+    ["001380","华纬科技",0],
+    ["001381","皇冠新材",0],
+    ["001382","新亚电缆",0],
+    ["001386","马可波罗",0],
+    ["001387","雪祺电气",0],
+    ["001388","信通电子",0],
+    ["001389","广合科技",0],
+    ["001390","古麒绒材",0],
+    ["001391","国货航",0],
+    ["001393","维通利",0],
+    ["001395","亚联机械",0],
+    ["001396","誉帆科技",0],
+    ["001399","惠科股份",0],
+    ["001400","江顺科技",0],
+    ["001696","宗申动力",0],
+    ["001872","招商港口",0],
+    ["001896","豫能控股",0],
+    ["001914","招商积余",0],
+    ["001965","招商公路",0],
+    ["001979","招商蛇口",0],
+    ["002001","新 和 成",0],
+    ["002003","伟星股份",0],
+    ["002004","华邦健康",0],
+    ["002005","德豪润达",0],
+    ["002006","精工科技",0],
+    ["002007","华兰生物",0],
+    ["002008","大族激光",0],
+    ["002009","天奇股份",0],
+    ["002010","传化智联",0],
+    ["002011","盾安环境",0],
+    ["002012","凯恩股份",0],
+    ["002014","永新股份",0],
+    ["002015","协鑫能科",0],
+    ["002016","世荣兆业",0],
+    ["002017","东信和平",0],
+    ["002019","亿帆医药",0],
+    ["002020","京新药业",0],
+    ["002021","中捷资源",0],
+    ["002022","科华生物",0],
+    ["002023","海特高新",0],
+    ["002024","ST易购",0],
+    ["002025","航天电器",0],
+    ["002026","山东威达",0],
+    ["002027","分众传媒",0],
+    ["002028","思源电气",0],
+    ["002029","七 匹 狼",0],
+    ["002030","达安基因",0],
+    ["002031","巨轮智能",0],
+    ["002032","苏 泊 尔",0],
+    ["002033","丽江股份",0],
+    ["002034","旺能环境",0],
+    ["002035","华帝股份",0],
+    ["002036","联创电子",0],
+    ["002037","保利联合",0],
+    ["002038","双鹭药业",0],
+    ["002039","黔源电力",0],
+    ["002040","南 京 港",0],
+    ["002041","登海种业",0],
+    ["002042","华孚时尚",0],
+    ["002043","兔 宝 宝",0],
+    ["002044","美年健康",0],
+    ["002045","国光电器",0],
+    ["002046","国机精工",0],
+    ["002047","宝鹰股份",0],
+    ["002048","宁波华翔",0],
+    ["002049","紫光国微",0],
+    ["002050","三花智控",0],
+    ["002051","中工国际",0],
+    ["002052","同洲电子",0],
+    ["002053","云南能投",0],
+    ["002054","德美化工",0],
+    ["002055","ST得润",0],
+    ["002056","横店东磁",0],
+    ["002057","中钢天源",0],
+    ["002058","紫竹高科",0],
+    ["002059","云南旅游",0],
+    ["002060","广东建工",0],
+    ["002061","浙江交科",0],
+    ["002062","宏润建设",0],
+    ["002063","远光软件",0],
+    ["002064","华峰化学",0],
+    ["002065","东华软件",0],
+    ["002066","瑞泰科技",0],
+    ["002067","景兴纸业",0],
+    ["002068","黑猫股份",0],
+    ["002069","獐子岛",0],
+    ["002072","凯瑞德",0],
+    ["002073","软控股份",0],
+    ["002074","国轩高科",0],
+    ["002075","沙钢股份",0],
+    ["002076","星光股份",0],
+    ["002077","大港股份",0],
+    ["002078","太阳纸业",0],
+    ["002079","苏州固锝",0],
+    ["002080","中材科技",0],
+    ["002081","金 螳 螂",0],
+    ["002082","ST万邦",0],
+    ["002083","孚日股份",0],
+    ["002084","海鸥住工",0],
+    ["002085","万丰奥威",0],
+    ["002086","东方海洋",0],
+    ["002088","鲁阳节能",0],
+    ["002090","金智科技",0],
+    ["002091","江苏国泰",0],
+    ["002092","中泰化学",0],
+    ["002093","国脉科技",0],
+    ["002094","青岛金王",0],
+    ["002095","生 意 宝",0],
+    ["002096","易普力",0],
+    ["002097","山河智能",0],
+    ["002098","浔兴股份",0],
+    ["002099","海翔药业",0],
+    ["002100","天康生物",0],
+    ["002101","广东鸿图",0],
+    ["002102","ST能特",0],
+    ["002103","广博股份",0],
+    ["002104","恒宝股份",0],
+    ["002105","信隆健康",0],
+    ["002106","莱宝高科",0],
+    ["002107","沃华医药",0],
+    ["002108","沧州明珠",0],
+    ["002109","ST兴化",0],
+    ["002110","三钢闽光",0],
+    ["002111","威海广泰",0],
+    ["002112","三变科技",0],
+    ["002114","罗平锌电",0],
+    ["002115","三维通信",0],
+    ["002116","中国海诚",0],
+    ["002117","东港股份",0],
+    ["002119","康强电子",0],
+    ["002120","韵达股份",0],
+    ["002121","科陆电子",0],
+    ["002122","ST汇洲",0],
+    ["002123","梦网科技",0],
+    ["002124","天邦食品",0],
+    ["002125","湘潭电化",0],
+    ["002126","银轮股份",0],
+    ["002127","南极电商",0],
+    ["002128","电投能源",0],
+    ["002129","TCL中环",0],
+    ["002130","沃尔核材",0],
+    ["002131","利欧股份",0],
+    ["002132","恒星科技",0],
+    ["002133","广宇集团",0],
+    ["002134","天津普林",0],
+    ["002135","东南网架",0],
+    ["002136","安 纳 达",0],
+    ["002137","实益达",0],
+    ["002138","顺络电子",0],
+    ["002139","拓邦股份",0],
+    ["002140","东华科技",0],
+    ["002141","贤丰控股",0],
+    ["002142","宁波银行",0],
+    ["002144","宏达高科",0],
+    ["002145","钛能化学",0],
+    ["002146","荣盛发展",0],
+    ["002148","北纬科技",0],
+    ["002149","西部材料",0],
+    ["002150","正泰电源",0],
+    ["002151","北斗星通",0],
+    ["002152","广电运通",0],
+    ["002153","石基信息",0],
+    ["002154","报 喜 鸟",0],
+    ["002155","湖南黄金",0],
+    ["002156","通富微电",0],
+    ["002157","正邦科技",0],
+    ["002158","汉钟精机",0],
+    ["002159","三特索道",0],
+    ["002160","常铝股份",0],
+    ["002161","远 望 谷",0],
+    ["002162","悦心健康",0],
+    ["002163","海南发展",0],
+    ["002164","宁波东力",0],
+    ["002165","红 宝 丽",0],
+    ["002166","莱茵生物",0],
+    ["002167","东方锆业",0],
+    ["002168","ST惠程",0],
+    ["002169","智光电气",0],
+    ["002170","芭田股份",0],
+    ["002171","楚江新材",0],
+    ["002172","澳洋健康",0],
+    ["002173","创新医疗",0],
+    ["002174","游族网络",0],
+    ["002175","*ST东智",0],
+    ["002176","江特电机",0],
+    ["002177","御银股份",0],
+    ["002178","延华智能",0],
+    ["002179","中航光电",0],
+    ["002180","奔图科技",0],
+    ["002181","粤 传 媒",0],
+    ["002182","宝武镁业",0],
+    ["002183","怡 亚 通",0],
+    ["002184","海得控制",0],
+    ["002185","华天科技",0],
+    ["002186","全 聚 德",0],
+    ["002187","广百股份",0],
+    ["002188","中天服务",0],
+    ["002189","中光学",0],
+    ["002190","成飞集成",0],
+    ["002191","劲嘉股份",0],
+    ["002192","融捷股份",0],
+    ["002193","ST如意",0],
+    ["002194","武汉凡谷",0],
+    ["002195","岩山科技",0],
+    ["002196","方正电机",0],
+    ["002197","证通电子",0],
+    ["002198","ST嘉应",0],
+    ["002199","东晶电子",0],
+    ["002200","交投生态",0],
+    ["002201","九鼎新材",0],
+    ["002202","金风科技",0],
+    ["002203","海亮股份",0],
+    ["002204","大连重工",0],
+    ["002205","国统股份",0],
+    ["002206","海 利 得",0],
+    ["002207","*ST准油",0],
+    ["002208","合肥城建",0],
+    ["002209","达 意 隆",0],
+    ["002210","飞马国际",0],
+    ["002211","ST宏达",0],
+    ["002212","天融信",0],
+    ["002213","大为股份",0],
+    ["002214","大立科技",0],
+    ["002215","诺 普 信",0],
+    ["002216","三全食品",0],
+    ["002217","ST合力泰",0],
+    ["002218","拓日新能",0],
+    ["002219","新里程",0],
+    ["002221","东华能源",0],
+    ["002222","福晶科技",0],
+    ["002223","鱼跃医疗",0],
+    ["002224","三 力 士",0],
+    ["002225","濮耐股份",0],
+    ["002226","江南化工",0],
+    ["002227","*ST特迅",0],
+    ["002228","合兴包装",0],
+    ["002229","鸿博股份",0],
+    ["002230","科大讯飞",0],
+    ["002232","启明信息",0],
+    ["002233","塔牌集团",0],
+    ["002234","民和股份",0],
+    ["002235","安妮股份",0],
+    ["002236","大华股份",0],
+    ["002237","恒邦股份",0],
+    ["002238","天威视讯",0],
+    ["002239","奥特佳",0],
+    ["002240","盛新锂能",0],
+    ["002241","歌尔股份",0],
+    ["002242","九阳股份",0],
+    ["002243","力合科创",0],
+    ["002244","滨江集团",0],
+    ["002245","蔚蓝锂芯",0],
+    ["002246","北化股份",0],
+    ["002247","聚力文化",0],
+    ["002248","华东数控",0],
+    ["002249","大洋电机",0],
+    ["002250","联化科技",0],
+    ["002251","步步高",0],
+    ["002252","上海莱士",0],
+    ["002253","川大智胜",0],
+    ["002254","泰和新材",0],
+    ["002255","海陆重工",0],
+    ["002256","兆新股份",0],
+    ["002258","利尔化学",0],
+    ["002259","升达林业",0],
+    ["002261","拓维信息",0],
+    ["002262","恩华药业",0],
+    ["002263","大东南",0],
+    ["002264","新 华 都",0],
+    ["002265","建设工业",0],
+    ["002266","浙富控股",0],
+    ["002267","陕天然气",0],
+    ["002268","电科网安",0],
+    ["002269","美邦服饰",0],
+    ["002270","华明装备",0],
+    ["002271","东方雨虹",0],
+    ["002272","川润股份",0],
+    ["002273","水晶光电",0],
+    ["002274","华昌化工",0],
+    ["002275","桂林三金",0],
+    ["002276","万马股份",0],
+    ["002277","友阿股份",0],
+    ["002278","神开股份",0],
+    ["002279","久其软件",0],
+    ["002281","光迅科技",0],
+    ["002282","博深股份",0],
+    ["002283","天润工业",0],
+    ["002284","亚太股份",0],
+    ["002285","世联行",0],
+    ["002286","保龄宝",0],
+    ["002287","奇正藏药",0],
+    ["002289","宇顺电子",0],
+    ["002290","禾盛新材",0],
+    ["002291","遥望科技",0],
+    ["002292","奥飞娱乐",0],
+    ["002293","罗莱生活",0],
+    ["002294","信立泰",0],
+    ["002295","精艺股份",0],
+    ["002296","辉煌科技",0],
+    ["002297","博云新材",0],
+    ["002298","中电鑫龙",0],
+    ["002299","圣农发展",0],
+    ["002300","太阳电缆",0],
+    ["002301","齐心集团",0],
+    ["002302","西部建设",0],
+    ["002303","美盈森",0],
+    ["002304","洋河股份",0],
+    ["002305","*ST南置",0],
+    ["002306","ST云网",0],
+    ["002307","北新路桥",0],
+    ["002309","中利集团",0],
+    ["002310","东方新能",0],
+    ["002311","海大集团",0],
+    ["002312","川发龙蟒",0],
+    ["002313","日海智能",0],
+    ["002314","南山控股",0],
+    ["002315","焦点科技",0],
+    ["002316","亚联发展",0],
+    ["002317","众生药业",0],
+    ["002318","久立特材",0],
+    ["002319","乐通股份",0],
+    ["002320","海峡股份",0],
+    ["002321","华英农业",0],
+    ["002322","理工能科",0],
+    ["002323","*ST雅博",0],
+    ["002324","普利特",0],
+    ["002326","永太科技",0],
+    ["002327","富安娜",0],
+    ["002328","新朋股份",0],
+    ["002329","皇氏集团",0],
+    ["002330","得利斯",0],
+    ["002331","皖通科技",0],
+    ["002332","仙琚制药",0],
+    ["002333","罗普斯金",0],
+    ["002334","英威腾",0],
+    ["002335","科华数据",0],
+    ["002337","赛象科技",0],
+    ["002338","奥普光电",0],
+    ["002339","积成电子",0],
+    ["002340","格林美",0],
+    ["002342","巨力索具",0],
+    ["002343","慈文传媒",0],
+    ["002344","海宁皮城",0],
+    ["002345","潮宏基",0],
+    ["002346","柘中股份",0],
+    ["002347","泰尔股份",0],
+    ["002348","高乐股份",0],
+    ["002349","精华制药",0],
+    ["002350","北京科锐",0],
+    ["002351","漫步者",0],
+    ["002352","顺丰控股",0],
+    ["002353","杰瑞股份",0],
+    ["002354","天娱数科",0],
+    ["002355","兴民智通",0],
+    ["002356","鹏飞绿能",0],
+    ["002357","富临运业",0],
+    ["002358","森源电气",0],
+    ["002360","ST同德",0],
+    ["002361","神剑股份",0],
+    ["002362","汉王科技",0],
+    ["002363","隆基机械",0],
+    ["002364","中恒电气",0],
+    ["002365","永安药业",0],
+    ["002366","融发核电",0],
+    ["002367","康力电梯",0],
+    ["002368","太极股份",0],
+    ["002369","卓翼科技",0],
+    ["002370","亚太药业",0],
+    ["002371","北方华创",0],
+    ["002372","伟星新材",0],
+    ["002373","千方科技",0],
+    ["002374","中锐股份",0],
+    ["002375","亚厦股份",0],
+    ["002376","新北洋",0],
+    ["002377","国创高新",0],
+    ["002378","章源钨业",0],
+    ["002379","宏桥控股",0],
+    ["002380","科远智慧",0],
+    ["002381","双箭股份",0],
+    ["002382","蓝帆医疗",0],
+    ["002383","合众思壮",0],
+    ["002384","东山精密",0],
+    ["002385","大北农",0],
+    ["002386","天原股份",0],
+    ["002387","维信诺",0],
+    ["002388","新亚制程",0],
+    ["002389","航天彩虹",0],
+    ["002390","信邦制药",0],
+    ["002391","长青股份",0],
+    ["002392","北京利尔",0],
+    ["002393","力生制药",0],
+    ["002394","联发股份",0],
+    ["002395","双象股份",0],
+    ["002396","星网锐捷",0],
+    ["002397","梦洁股份",0],
+    ["002398","垒知集团",0],
+    ["002399","海普瑞",0],
+    ["002400","省广集团",0],
+    ["002401","中远海科",0],
+    ["002402","和而泰",0],
+    ["002403","爱仕达",0],
+    ["002404","嘉欣丝绸",0],
+    ["002405","四维图新",0],
+    ["002406","远东传动",0],
+    ["002407","多氟多",0],
+    ["002408","齐翔腾达",0],
+    ["002409","雅克科技",0],
+    ["002410","广联达",0],
+    ["002412","汉森制药",0],
+    ["002413","雷科防务",0],
+    ["002414","高德红外",0],
+    ["002415","海康威视",0],
+    ["002416","爱施德",0],
+    ["002418","康盛股份",0],
+    ["002419","天虹股份",0],
+    ["002420","毅昌科技",0],
+    ["002421","达实智能",0],
+    ["002422","科伦药业",0],
+    ["002423","中粮资本",0],
+    ["002424","ST百灵",0],
+    ["002425","凯撒文化",0],
+    ["002426","胜利精密",0],
+    ["002427","尤夫股份",0],
+    ["002428","云南锗业",0],
+    ["002429","兆驰股份",0],
+    ["002430","杭氧股份",0],
+    ["002431","ST棕榈",0],
+    ["002432","九安医疗",0],
+    ["002434","万里扬",0],
+    ["002436","兴森科技",0],
+    ["002437","誉衡药业",0],
+    ["002438","江苏神通",0],
+    ["002439","启明星辰",0],
+    ["002440","闰土股份",0],
+    ["002441","众业达",0],
+    ["002442","龙星科技",0],
+    ["002443","金洲管道",0],
+    ["002444","巨星科技",0],
+    ["002445","中南文化",0],
+    ["002446","盛路通信",0],
+    ["002448","中原内配",0],
+    ["002449","国星光电",0],
+    ["002451","摩恩电气",0],
+    ["002452","长高电气",0],
+    ["002453","华软科技",0],
+    ["002454","松芝股份",0],
+    ["002455","百川股份",0],
+    ["002456","欧菲光",0],
+    ["002457","青龙管业",0],
+    ["002458","益生股份",0],
+    ["002459","晶澳科技",0],
+    ["002460","赣锋锂业",0],
+    ["002461","珠江啤酒",0],
+    ["002462","嘉事堂",0],
+    ["002463","沪电股份",0],
+    ["002465","海格通信",0],
+    ["002466","天齐锂业",0],
+    ["002467","二六三",0],
+    ["002468","申通快递",0],
+    ["002469","三维化学",0],
+    ["002470","金正大",0],
+    ["002471","中超控股",0],
+    ["002472","双环传动",0],
+    ["002474","榕基软件",0],
+    ["002475","立讯精密",0],
+    ["002476","新叶股份",0],
+    ["002478","常宝股份",0],
+    ["002479","富春环保",0],
+    ["002480","新筑股份",0],
+    ["002481","双塔食品",0],
+    ["002482","广田集团",0],
+    ["002483","润邦股份",0],
+    ["002484","江海股份",0],
+    ["002485","ST雪发",0],
+    ["002486","嘉麟杰",0],
+    ["002487","大金重工",0],
+    ["002488","金固股份",0],
+    ["002489","浙江永强",0],
+    ["002490","山东墨龙",0],
+    ["002491","通鼎互联",0],
+    ["002492","恒基达鑫",0],
+    ["002493","荣盛石化",0],
+    ["002494","华斯股份",0],
+    ["002495","佳隆股份",0],
+    ["002496","辉丰股份",0],
+    ["002497","雅化集团",0],
+    ["002498","汉缆股份",0],
+    ["002500","山西证券",0],
+    ["002501","*ST利源",0],
+    ["002506","协鑫集成",0],
+    ["002507","涪陵榨菜",0],
+    ["002508","老板电器",0],
+    ["002510","天汽模",0],
+    ["002511","中顺洁柔",0],
+    ["002512","ST达华",0],
+    ["002513","蓝丰生化",0],
+    ["002514","*ST宝馨",0],
+    ["002515","金字火腿",0],
+    ["002516","旷达科技",0],
+    ["002517","恺英网络",0],
+    ["002518","科士达",0],
+    ["002519","银河电子",0],
+    ["002520","日发精机",0],
+    ["002521","齐峰新材",0],
+    ["002522","浙江众成",0],
+    ["002523","天桥起重",0],
+    ["002524","光正眼科",0],
+    ["002526","山东矿机",0],
+    ["002527","新时达",0],
+    ["002528","*ST英飞",0],
+    ["002529","海源复材",0],
+    ["002530","金财互联",0],
+    ["002531","天顺风能",0],
+    ["002532","天山铝业",0],
+    ["002533","金杯电工",0],
+    ["002534","西子洁能",0],
+    ["002535","林州重机",0],
+    ["002536","飞龙股份",0],
+    ["002537","海联金汇",0],
+    ["002538","ST司特",0],
+    ["002539","云图控股",0],
+    ["002540","亚太科技",0],
+    ["002541","鸿路钢构",0],
+    ["002542","*ST中岩",0],
+    ["002543","万和电气",0],
+    ["002544","普天科技",0],
+    ["002545","东方铁塔",0],
+    ["002546","新联电子",0],
+    ["002547","*ST春兴",0],
+    ["002548","金新农",0],
+    ["002549","凯美特气",0],
+    ["002550","千红制药",0],
+    ["002551","尚荣医疗",0],
+    ["002552","宝鼎科技",0],
+    ["002553","南方精工",0],
+    ["002554","惠博普",0],
+    ["002555","三七互娱",0],
+    ["002556","辉隆股份",0],
+    ["002557","洽洽食品",0],
+    ["002558","巨人网络",0],
+    ["002559","亚威股份",0],
+    ["002560","通达股份",0],
+    ["002561","徐家汇",0],
+    ["002562","兄弟科技",0],
+    ["002563","森马服饰",0],
+    ["002564","天沃科技",0],
+    ["002565","顺灏股份",0],
+    ["002566","益盛药业",0],
+    ["002567","唐人神",0],
+    ["002568","百润股份",0],
+    ["002569","*ST步森",0],
+    ["002570","贝因美",0],
+    ["002571","德力股份",0],
+    ["002572","索菲亚",0],
+    ["002573","清新环境",0],
+    ["002574","明牌珠宝",0],
+    ["002575","群兴玩具",0],
+    ["002576","通达动力",0],
+    ["002577","雷柏科技",0],
+    ["002578","闽发铝业",0],
+    ["002579","中京电子",0],
+    ["002580","圣阳股份",0],
+    ["002581","*ST未名",0],
+    ["002582","好想你",0],
+    ["002583","海能达",0],
+    ["002584","西陇科学",0],
+    ["002585","双星新材",0],
+    ["002586","围海股份",0],
+    ["002587","奥拓电子",0],
+    ["002588","史丹利",0],
+    ["002589","瑞康医药",0],
+    ["002590","万安科技",0],
+    ["002591","恒大高新",0],
+    ["002592","ST八菱",0],
+    ["002593","日上集团",0],
+    ["002594","比亚迪",0],
+    ["002595","豪迈科技",0],
+    ["002596","海南瑞泽",0],
+    ["002597","金禾实业",0],
+    ["002598","ST章鼓",0],
+    ["002599","盛通股份",0],
+    ["002600","领益智造",0],
+    ["002601","龙佰集团",0],
+    ["002602","世纪华通",0],
+    ["002603","以岭药业",0],
+    ["002605","姚记科技",0],
+    ["002606","大连电瓷",0],
+    ["002607","中公教育",0],
+    ["002608","江苏国信",0],
+    ["002609","捷顺科技",0],
+    ["002611","东方精工",0],
+    ["002612","朗姿股份",0],
+    ["002613","北玻股份",0],
+    ["002614","奥佳华",0],
+    ["002615","哈尔斯",0],
+    ["002616","长青集团",0],
+    ["002617","露笑科技",0],
+    ["002620","*ST瑞和",0],
+    ["002622","皓宸医疗",0],
+    ["002623","亚玛顿",0],
+    ["002624","完美世界",0],
+    ["002625","光启技术",0],
+    ["002626","金达威",0],
+    ["002627","三峡旅游",0],
+    ["002628","成都路桥",0],
+    ["002629","仁智股份",0],
+    ["002630","*ST华西",0],
+    ["002631","德尔未来",0],
+    ["002632","道明光学",0],
+    ["002633","申科股份",0],
+    ["002634","*ST棒杰",0],
+    ["002635","安洁科技",0],
+    ["002636","金安国纪",0],
+    ["002637","赞宇科技",0],
+    ["002638","勤上股份",0],
+    ["002639","雪人集团",0],
+    ["002640","跨境通",0],
+    ["002641","公元股份",0],
+    ["002642","荣联科技",0],
+    ["002643","万润股份",0],
+    ["002644","佛慈制药",0],
+    ["002645","华宏科技",0],
+    ["002646","天佑德酒",0],
+    ["002647","仁东控股",0],
+    ["002648","卫星化学",0],
+    ["002649","博彦科技",0],
+    ["002650","ST加加",0],
+    ["002651","利君股份",0],
+    ["002652","扬子新材",0],
+    ["002653","海思科",0],
+    ["002654","万润科技",0],
+    ["002655","共达电声",0],
+    ["002656","摩登大道",0],
+    ["002657","中科金财",0],
+    ["002658","雪迪龙",0],
+    ["002659","凯文教育",0],
+    ["002660","茂硕电源",0],
+    ["002661","克明食品",0],
+    ["002662","峰璟股份",0],
+    ["002663","普邦股份",0],
+    ["002664","信质集团",0],
+    ["002666","德联集团",0],
+    ["002667","*ST威领",0],
+    ["002668","TCL智家",0],
+    ["002669","康达新材",0],
+    ["002670","国盛证券",0],
+    ["002671","龙泉股份",0],
+    ["002672","东江环保",0],
+    ["002673","西部证券",0],
+    ["002674","兴业科技",0],
+    ["002675","东诚药业",0],
+    ["002676","顺威股份",0],
+    ["002677","浙江美大",0],
+    ["002678","珠江钢琴",0],
+    ["002679","福建金森",0],
+    ["002681","奋达科技",0],
+    ["002682","龙洲股份",0],
+    ["002683","广东宏大",0],
+    ["002685","华东重机",0],
+    ["002686","亿利达",0],
+    ["002687","乔治白",0],
+    ["002688","金河生物",0],
+    ["002689","ST远智",0],
+    ["002690","美亚光电",0],
+    ["002691","*ST冀凯",0],
+    ["002692","远程股份",0],
+    ["002693","双成药业",0],
+    ["002694","*ST顾地",0],
+    ["002695","煌上煌",0],
+    ["002696","百洋股份",0],
+    ["002697","红旗连锁",0],
+    ["002698","博实股份",0],
+    ["002700","万憬能源",0],
+    ["002701","奥瑞金",0],
+    ["002702","海欣食品",0],
+    ["002703","浙江世宝",0],
+    ["002705","新宝股份",0],
+    ["002706","良信股份",0],
+    ["002707","众信旅游",0],
+    ["002708","光洋股份",0],
+    ["002709","天赐材料",0],
+    ["002712","思美传媒",0],
+    ["002713","东易日盛",0],
+    ["002714","牧原股份",0],
+    ["002715","登云股份",0],
+    ["002716","湖南白银",0],
+    ["002717","*ST岭南",0],
+    ["002718","友邦吊顶",0],
+    ["002719","ST麦趣",0],
+    ["002721","金一文化",0],
+    ["002722","物产金轮",0],
+    ["002723","小崧股份",0],
+    ["002724","海洋王",0],
+    ["002725","跃岭股份",0],
+    ["002726","ST龙大",0],
+    ["002727","一心堂",0],
+    ["002728","特一药业",0],
+    ["002729","好利科技",0],
+    ["002730","电光科技",0],
+    ["002732","燕塘乳业",0],
+    ["002733","雄韬股份",0],
+    ["002734","利民股份",0],
+    ["002735","王子新材",0],
+    ["002736","国信证券",0],
+    ["002737","葵花药业",0],
+    ["002738","中矿资源",0],
+    ["002739","儒意电影",0],
+    ["002741","光华科技",0],
+    ["002742","冀衡医药",0],
+    ["002743","ST富煌",0],
+    ["002745","木林森",0],
+    ["002746","仙坛股份",0],
+    ["002747","埃斯顿",0],
+    ["002748","世龙实业",0],
+    ["002749","国光股份",0],
+    ["002752","昇兴股份",0],
+    ["002753","永东股份",0],
+    ["002755","奥赛康",0],
+    ["002756","永兴材料",0],
+    ["002757","南兴股份",0],
+    ["002758","浙农股份",0],
+    ["002759","ST天际",0],
+    ["002760","凤形股份",0],
+    ["002761","浙江建投",0],
+    ["002762","金发拉比",0],
+    ["002763","汇洁股份",0],
+    ["002765","蓝黛科技",0],
+    ["002766","索菱股份",0],
+    ["002767","先锋电子",0],
+    ["002768","国恩股份",0],
+    ["002769","普路通",0],
+    ["002771","真视通",0],
+    ["002772","众兴菌业",0],
+    ["002773","康弘药业",0],
+    ["002774","快意电梯",0],
+    ["002775","文科股份",0],
+    ["002777","久远银海",0],
+    ["002778","中晟高科",0],
+    ["002779","中坚科技",0],
+    ["002780","三夫户外",0],
+    ["002782","可立克",0],
+    ["002783","凯龙股份",0],
+    ["002785","万里石",0],
+    ["002786","银宝山新",0],
+    ["002787","华源控股",0],
+    ["002788","鹭燕医药",0],
+    ["002789","*ST建艺",0],
+    ["002790","瑞尔特",0],
+    ["002791","坚朗五金",0],
+    ["002792","通宇通讯",0],
+    ["002793","罗欣药业",0],
+    ["002795","永和智控",0],
+    ["002796","世嘉科技",0],
+    ["002797","第一创业",0],
+    ["002798","帝欧水华",0],
+    ["002799","环球印务",0],
+    ["002800","天顺股份",0],
+    ["002801","微光股份",0],
+    ["002802","洪汇新材",0],
+    ["002803","吉宏股份",0],
+    ["002805","丰元股份",0],
+    ["002806","华锋股份",0],
+    ["002807","江阴银行",0],
+    ["002809","红墙股份",0],
+    ["002810","山东赫达",0],
+    ["002811","郑中设计",0],
+    ["002812","恩捷股份",0],
+    ["002813","路畅科技",0],
+    ["002815","崇达技术",0],
+    ["002816","*ST和科",0],
+    ["002817","黄山胶囊",0],
+    ["002818","富森美",0],
+    ["002819","东方中科",0],
+    ["002820","桂发祥",0],
+    ["002821","凯莱英",0],
+    ["002822","ST中装",0],
+    ["002823","凯中精密",0],
+    ["002824","和胜股份",0],
+    ["002825","纳尔股份",0],
+    ["002826","易明医药",0],
+    ["002827","高争民爆",0],
+    ["002828","贝肯能源",0],
+    ["002829","星网宇达",0],
+    ["002830","名雕股份",0],
+    ["002831","裕同科技",0],
+    ["002832","比音勒芬",0],
+    ["002833","弘亚数控",0],
+    ["002835","同为股份",0],
+    ["002836","新宏泽",0],
+    ["002837","英维克",0],
+    ["002838","道恩股份",0],
+    ["002839","张家港行",0],
+    ["002840","华统股份",0],
+    ["002841","视源股份",0],
+    ["002842","翔鹭钨业",0],
+    ["002843","泰嘉股份",0],
+    ["002845","同兴达",0],
+    ["002846","英联股份",0],
+    ["002847","盐津铺子",0],
+    ["002848","高斯贝尔",0],
+    ["002849","威星智能",0],
+    ["002850","科达利",0],
+    ["002851","麦格米特",0],
+    ["002852","道道全",0],
+    ["002853","皮阿诺",0],
+    ["002855","捷荣技术",0],
+    ["002856","*ST美芝",0],
+    ["002857","三晖电气",0],
+    ["002858","力盛体育",0],
+    ["002859","洁美科技",0],
+    ["002860","星帅尔",0],
+    ["002861","瀛通通讯",0],
+    ["002862","实丰文化",0],
+    ["002863","今飞凯达",0],
+    ["002864","盘龙药业",0],
+    ["002865","钧达股份",0],
+    ["002866","传艺科技",0],
+    ["002867","周大生",0],
+    ["002868","绿康生化",0],
+    ["002869","金溢科技",0],
+    ["002870","香山股份",0],
+    ["002871","伟隆股份",0],
+    ["002872","ST天圣",0],
+    ["002873","新天药业",0],
+    ["002875","安奈儿",0],
+    ["002876","三利谱",0],
+    ["002877","智能自控",0],
+    ["002878","元隆雅图",0],
+    ["002879","长缆科技",0],
+    ["002880","卫光生物",0],
+    ["002881","美格智能",0],
+    ["002882","金龙羽",0],
+    ["002883","*ST中设",0],
+    ["002884","凌霄泵业",0],
+    ["002885","京泉华",0],
+    ["002886","沃特股份",0],
+    ["002887","绿茵生态",0],
+    ["002888","惠威科技",0],
+    ["002889","东方嘉盛",0],
+    ["002890","弘宇股份",0],
+    ["002891","中宠股份",0],
+    ["002892","科力尔",0],
+    ["002893","京能热力",0],
+    ["002895","川恒股份",0],
+    ["002896","中大力德",0],
+    ["002897","意华股份",0],
+    ["002899","英派斯",0],
+    ["002900","哈三联",0],
+    ["002901","大博医疗",0],
+    ["002902","铭普光磁",0],
+    ["002903","宇环数控",0],
+    ["002905","金逸影视",0],
+    ["002906","华阳集团",0],
+    ["002907","华森制药",0],
+    ["002908","德生科技",0],
+    ["002909","集泰股份",0],
+    ["002910","庄园牧场",0],
+    ["002911","佛燃能源",0],
+    ["002912","中新赛克",0],
+    ["002913","奥士康",0],
+    ["002915","中欣氟材",0],
+    ["002916","深南电路",0],
+    ["002917","金奥博",0],
+    ["002918","蒙娜丽莎",0],
+    ["002919","名臣健康",0],
+    ["002920","德赛西威",0],
+    ["002921","联诚精密",0],
+    ["002922","伊戈尔",0],
+    ["002923","润都股份",0],
+    ["002925","盈趣科技",0],
+    ["002926","华西证券",0],
+    ["002927","泰永长征",0],
+    ["002928","华夏航空",0],
+    ["002929","润建股份",0],
+    ["002930","宏川智慧",0],
+    ["002931","锋龙股份",0],
+    ["002932","*ST明德",0],
+    ["002933","新兴装备",0],
+    ["002935","天奥电子",0],
+    ["002936","郑州银行",0],
+    ["002937","兴瑞科技",0],
+    ["002938","鹏鼎控股",0],
+    ["002939","长城证券",0],
+    ["002940","昂利康",0],
+    ["002941","新疆交建",0],
+    ["002942","新农股份",0],
+    ["002943","宇晶股份",0],
+    ["002945","华林证券",0],
+    ["002946","新乳业",0],
+    ["002947","恒铭达",0],
+    ["002948","青岛银行",0],
+    ["002949","华阳国际",0],
+    ["002950","奥美医疗",0],
+    ["002951","金时科技",0],
+    ["002952","亚世光电",0],
+    ["002953","日丰股份",0],
+    ["002955","鸿合科技",0],
+    ["002956","西麦食品",0],
+    ["002957","科瑞技术",0],
+    ["002958","青农商行",0],
+    ["002959","小熊电器",0],
+    ["002960","青鸟智控",0],
+    ["002961","瑞达期货",0],
+    ["002962","五方光电",0],
+    ["002963","豪尔赛",0],
+    ["002965","祥鑫科技",0],
+    ["002966","苏州银行",0],
+    ["002967","广电计量",0],
+    ["002968","新大正",0],
+    ["002969","嘉美包装",0],
+    ["002970","锐明技术",0],
+    ["002971","和远气体",0],
+    ["002972","科安达",0],
+    ["002973","侨银股份",0],
+    ["002975","博杰股份",0],
+    ["002976","瑞玛精密",0],
+    ["002977","*ST天箭",0],
+    ["002978","安宁股份",0],
+    ["002979","雷赛智能",0],
+    ["002980","华盛昌",0],
+    ["002981","朝阳科技",0],
+    ["002982","湘佳股份",0],
+    ["002983","芯瑞达",0],
+    ["002984","森麒麟",0],
+    ["002985","北摩高科",0],
+    ["002986","宇新股份",0],
+    ["002987","京北方",0],
+    ["002988","豪美新材",0],
+    ["002989","中天精装",0],
+    ["002990","盛视科技",0],
+    ["002991","甘源食品",0],
+    ["002992","宝明科技",0],
+    ["002993","奥海科技",0],
+    ["002995","天地在线",0],
+    ["002996","顺博合金",0],
+    ["002997","瑞鹄模具",0],
+    ["002998","优彩资源",0],
+    ["002999","天禾股份",0],
+    ["003000","劲仔食品",0],
+    ["003001","中岩大地",0],
+    ["003002","壶化股份",0],
+    ["003003","天元股份",0],
+    ["003004","声迅股份",0],
+    ["003005","竞业达",0],
+    ["003006","百亚股份",0],
+    ["003007","直真科技",0],
+    ["003008","开普检测",0],
+    ["003009","中天火箭",0],
+    ["003010","若羽臣",0],
+    ["003011","海象新材",0],
+    ["003012","东鹏控股",0],
+    ["003013","地铁设计",0],
+    ["003015","日久光电",0],
+    ["003016","欣贺股份",0],
+    ["003017","大洋生物",0],
+    ["003018","金富科技",0],
+    ["003019","宸展光电",0],
+    ["003020","立方制药",0],
+    ["003021","兆威机电",0],
+    ["003022","联泓新科",0],
+    ["003023","彩虹集团",0],
+    ["003025","思进智能",0],
+    ["003026","中晶科技",0],
+    ["003027","同兴科技",0],
+    ["003028","振邦智能",0],
+    ["003029","吉大正元",0],
+    ["003030","祖名股份",0],
+    ["003031","中瓷电子",0],
+    ["003032","传智教育",0],
+    ["003033","征和工业",0],
+    ["003035","南网能源",0],
+    ["003036","泰坦股份",0],
+    ["003037","三和管桩",0],
+    ["003038","鑫铂股份",0],
+    ["003039","顺控发展",0],
+    ["003040","楚天龙",0],
+    ["003041","真爱美家",0],
+    ["003042","中农联合",0],
+    ["003043","华亚智能",0],
+    ["003816","中国广核",0],
+    ["300001","特锐德",0],
+    ["300002","神州泰岳",0],
+    ["300003","乐普医疗",0],
+    ["300004","南风股份",0],
+    ["300005","探路者",0],
+    ["300006","莱美药业",0],
+    ["300007","汉威科技",0],
+    ["300008","天海防务",0],
+    ["300009","安科生物",0],
+    ["300010","ST豆神",0],
+    ["300011","鼎汉技术",0],
+    ["300012","华测检测",0],
+    ["300013","新宁物流",0],
+    ["300014","亿纬锂能",0],
+    ["300015","爱尔眼科",0],
+    ["300016","北陆药业",0],
+    ["300017","网宿科技",0],
+    ["300018","中元股份",0],
+    ["300019","硅宝科技",0],
+    ["300020","ST银江",0],
+    ["300021","大禹节水",0],
+    ["300022","吉峰科技",0],
+    ["300024","机器人",0],
+    ["300025","华星创业",0],
+    ["300026","红日药业",0],
+    ["300027","ST华谊",0],
+    ["300030","阳普医疗",0],
+    ["300031","宝通科技",0],
+    ["300032","金龙机电",0],
+    ["300033","同花顺",0],
+    ["300034","钢研高纳",0],
+    ["300035","中科电气",0],
+    ["300036","超图软件",0],
+    ["300037","新宙邦",0],
+    ["300039","上海凯宝",0],
+    ["300040","九洲集团",0],
+    ["300041","回天新材",0],
+    ["300042","朗科科技",0],
+    ["300043","星辉娱乐",0],
+    ["300044","*ST赛为",0],
+    ["300045","华力创通",0],
+    ["300046","台基股份",0],
+    ["300047","天源迪科",0],
+    ["300048","合康新能",0],
+    ["300049","福瑞医科",0],
+    ["300050","世纪鼎利",0],
+    ["300051","琏升科技",0],
+    ["300052","中青宝",0],
+    ["300053","航宇微",0],
+    ["300054","鼎龙股份",0],
+    ["300055","万邦达",0],
+    ["300056","中创环保",0],
+    ["300057","万顺新材",0],
+    ["300058","蓝色光标",0],
+    ["300059","东方财富",0],
+    ["300061","旗天科技",0],
+    ["300062","中能电气",0],
+    ["300063","天龙集团",0],
+    ["300065","海兰信",0],
+    ["300066","三川智慧",0],
+    ["300067","安诺其",0],
+    ["300068","ST南都",0],
+    ["300069","金利华电",0],
+    ["300070","碧水源",0],
+    ["300071","福石控股",0],
+    ["300072","海新能科",0],
+    ["300073","当升科技",0],
+    ["300074","华平股份",0],
+    ["300075","数字政通",0],
+    ["300076","*ST宁视",0],
+    ["300077","国民技术",0],
+    ["300078","思创智联",0],
+    ["300079","数码视讯",0],
+    ["300080","易成新能",0],
+    ["300081","ST恒信",0],
+    ["300082","奥克股份",0],
+    ["300083","创世纪",0],
+    ["300084","海默科技",0],
+    ["300085","银之杰",0],
+    ["300086","康芝药业",0],
+    ["300087","ST荃银",0],
+    ["300088","长信科技",0],
+    ["300091","*ST金灵",0],
+    ["300092","科新机电",0],
+    ["300093","金刚光伏",0],
+    ["300094","国联水产",0],
+    ["300095","华伍股份",0],
+    ["300096","易联众",0],
+    ["300097","智云股份",0],
+    ["300098","高新兴",0],
+    ["300099","尤洛卡",0],
+    ["300100","双林股份",0],
+    ["300101","振芯科技",0],
+    ["300102","乾照光电",0],
+    ["300103","达刚控股",0],
+    ["300105","龙源技术",0],
+    ["300106","西部牧业",0],
+    ["300107","建新股份",0],
+    ["300109","新开源",0],
+    ["300110","华仁药业",0],
+    ["300111","向日葵",0],
+    ["300112","万讯自控",0],
+    ["300113","顺网科技",0],
+    ["300115","长盈精密",0],
+    ["300118","东方日升",0],
+    ["300119","瑞普生物",0],
+    ["300120","经纬辉开",0],
+    ["300121","阳谷华泰",0],
+    ["300122","智飞生物",0],
+    ["300123","ST亚光",0],
+    ["300124","汇川技术",0],
+    ["300125","聆达股份",0],
+    ["300126","锐奇股份",0],
+    ["300127","银河磁体",0],
+    ["300128","锦富技术",0],
+    ["300129","泰胜风能",0],
+    ["300130","新国都",0],
+    ["300131","英唐智控",0],
+    ["300132","诺斯贝尔",0],
+    ["300133","华策影视",0],
+    ["300134","大富科技",0],
+    ["300135","宝利国际",0],
+    ["300136","信维通信",0],
+    ["300137","先河环保",0],
+    ["300138","晨光生物",0],
+    ["300139","晓程科技",0],
+    ["300140","节能环境",0],
+    ["300141","和顺电气",0],
+    ["300142","沃森生物",0],
+    ["300143","盈康生命",0],
+    ["300144","宋城演艺",0],
+    ["300145","南方泵业",0],
+    ["300146","汤臣倍健",0],
+    ["300147","*ST香雪",0],
+    ["300148","天舟文化",0],
+    ["300149","睿智医药",0],
+    ["300150","世纪瑞尔",0],
+    ["300151","昌红科技",0],
+    ["300152","*ST动力",0],
+    ["300153","科泰电源",0],
+    ["300154","瑞凌股份",0],
+    ["300155","安居宝",0],
+    ["300157","新锦动力",0],
+    ["300158","振东制药",0],
+    ["300159","新研股份",0],
+    ["300160","秀强股份",0],
+    ["300161","华中数控",0],
+    ["300162","雷曼光电",0],
+    ["300163","先锋新材",0],
+    ["300164","通源石油",0],
+    ["300165","天瑞仪器",0],
+    ["300166","东方国信",0],
+    ["300167","ST迪威迅",0],
+    ["300168","万达信息",0],
+    ["300169","天晟新材",0],
+    ["300170","汉得信息",0],
+    ["300171","东富龙",0],
+    ["300172","中电环保",0],
+    ["300173","ST福能",0],
+    ["300174","元力股份",0],
+    ["300175","朗源股份",0],
+    ["300176","鸿特科技",0],
+    ["300177","中海达",0],
+    ["300179","四方达",0],
+    ["300180","华峰超纤",0],
+    ["300181","佐力药业",0],
+    ["300182","捷成股份",0],
+    ["300183","东软载波",0],
+    ["300184","力源信息",0],
+    ["300185","通裕重工",0],
+    ["300187","永清环保",0],
+    ["300188","国投智能",0],
+    ["300189","神农种业",0],
+    ["300190","维尔利",0],
+    ["300191","潜能恒信",0],
+    ["300192","科德教育",0],
+    ["300193","佳士科技",0],
+    ["300194","福安药业",0],
+    ["300195","长荣股份",0],
+    ["300196","长海股份",0],
+    ["300197","节能铁汉",0],
+    ["300198","*ST纳川",0],
+    ["300199","翰宇药业",0],
+    ["300200","高盟新材",0],
+    ["300201","海伦哲",0],
+    ["300203","聚光科技",0],
+    ["300204","舒泰神",0],
+    ["300205","*ST天喻",0],
+    ["300206","理邦仪器",0],
+    ["300207","欣旺达",0],
+    ["300209","行云科技",0],
+    ["300210","森远股份",0],
+    ["300211","亿通科技",0],
+    ["300212","*ST易录",0],
+    ["300213","佳讯飞鸿",0],
+    ["300214","日科化学",0],
+    ["300215","电科院",0],
+    ["300217","东方电热",0],
+    ["300218","安利股份",0],
+    ["300219","鸿利智汇",0],
+    ["300220","金运激光",0],
+    ["300221","银禧科技",0],
+    ["300222","科大智能",0],
+    ["300223","君正股份",0],
+    ["300224","正海磁材",0],
+    ["300225","金力泰",0],
+    ["300226","上海钢联",0],
+    ["300227","光韵达",0],
+    ["300228","富瑞特装",0],
+    ["300229","拓尔思",0],
+    ["300230","永利股份",0],
+    ["300231","银信科技",0],
+    ["300232","洲明科技",0],
+    ["300233","金城医药",0],
+    ["300234","开尔新材",0],
+    ["300235","方直科技",0],
+    ["300236","上海新阳",0],
+    ["300237","美晨科技",0],
+    ["300238","冠昊生物",0],
+    ["300239","东宝生物",0],
+    ["300240","飞力达",0],
+    ["300241","瑞丰光电",0],
+    ["300242","佳云科技",0],
+    ["300243","瑞丰高材",0],
+    ["300244","迪安诊断",0],
+    ["300245","ST天玑",0],
+    ["300246","宝莱特",0],
+    ["300247","融捷健康",0],
+    ["300248","新开普",0],
+    ["300249","依米康",0],
+    ["300250","初灵信息",0],
+    ["300251","光线传媒",0],
+    ["300252","金信诺",0],
+    ["300253","卫宁健康",0],
+    ["300254","仟源医药",0],
+    ["300255","常山药业",0],
+    ["300256","星星科技",0],
+    ["300257","开山股份",0],
+    ["300258","精锻科技",0],
+    ["300259","新天科技",0],
+    ["300260","新莱应材",0],
+    ["300261","雅本化学",0],
+    ["300263","隆华科技",0],
+    ["300264","佳创视讯",0],
+    ["300265","通光线缆",0],
+    ["300266","兴源环境",0],
+    ["300267","尔康制药",0],
+    ["300268","佳沃食品",0],
+    ["300269","联建光电",0],
+    ["300270","中威电子",0],
+    ["300271","华宇软件",0],
+    ["300272","开能健康",0],
+    ["300274","阳光电源",0],
+    ["300275","梅安森",0],
+    ["300276","三丰智能",0],
+    ["300277","汽轮科技",0],
+    ["300278","华昌达",0],
+    ["300279","和晶科技",0],
+    ["300281","金明精机",0],
+    ["300283","温州宏丰",0],
+    ["300284","苏交科",0],
+    ["300285","国瓷材料",0],
+    ["300286","安科瑞",0],
+    ["300287","飞利信",0],
+    ["300288","朗玛信息",0],
+    ["300289","利德曼",0],
+    ["300290","ST荣科",0],
+    ["300291","百纳千成",0],
+    ["300292","吴通控股",0],
+    ["300293","蓝英装备",0],
+    ["300294","博雅生物",0],
+    ["300295","*ST三六",0],
+    ["300296","利亚德",0],
+    ["300298","三诺生物",0],
+    ["300299","富春股份",0],
+    ["300300","海峡创新",0],
+    ["300301","ST长方",0],
+    ["300302","同有科技",0],
+    ["300303","聚飞光电",0],
+    ["300304","云意电气",0],
+    ["300305","裕兴股份",0],
+    ["300306","远方信息",0],
+    ["300307","慈星股份",0],
+    ["300308","中际旭创",0],
+    ["300310","宜通世纪",0],
+    ["300311","任子行",0],
+    ["300313","天山生物",0],
+    ["300314","戴维医疗",0],
+    ["300315","掌趣科技",0],
+    ["300316","晶盛机电",0],
+    ["300317","珈伟新能",0],
+    ["300318","博晖创新",0],
+    ["300319","麦捷科技",0],
+    ["300320","海达股份",0],
+    ["300321","同大股份",0],
+    ["300322","硕贝德",0],
+    ["300323","华灿光电",0],
+    ["300324","旋极信息",0],
+    ["300326","ST凯利",0],
+    ["300327","中颖电子",0],
+    ["300328","宜安科技",0],
+    ["300329","海伦钢琴",0],
+    ["300331","苏大维格",0],
+    ["300332","天壕能源",0],
+    ["300333","兆日科技",0],
+    ["300334","津膜科技",0],
+    ["300335","迪森股份",0],
+    ["300337","银邦股份",0],
+    ["300338","*ST开元",0],
+    ["300339","润和软件",0],
+    ["300340","科恒股份",0],
+    ["300341","麦克奥迪",0],
+    ["300342","天银机电",0],
+    ["300343","联创股份",0],
+    ["300345","华民股份",0],
+    ["300346","南大光电",0],
+    ["300347","泰格医药",0],
+    ["300348","长亮科技",0],
+    ["300349","金卡智能",0],
+    ["300350","华鹏飞",0],
+    ["300351","永贵电器",0],
+    ["300352","ST信源",0],
+    ["300353","东土科技",0],
+    ["300354","东华测试",0],
+    ["300355","蒙草生态",0],
+    ["300357","我武生物",0],
+    ["300358","楚天科技",0],
+    ["300359","全通教育",0],
+    ["300360","炬华科技",0],
+    ["300363","博腾股份",0],
+    ["300364","中文在线",0],
+    ["300365","恒华科技",0],
+    ["300366","ST创意",0],
+    ["300368","汇金股份",0],
+    ["300369","绿盟科技",0],
+    ["300370","安控科技",0],
+    ["300371","汇中股份",0],
+    ["300373","扬杰科技",0],
+    ["300374","中铁装配",0],
+    ["300375","鹏翎股份",0],
+    ["300376","易事特",0],
+    ["300377","赢时胜",0],
+    ["300378","鼎捷数智",0],
+    ["300380","安硕信息",0],
+    ["300381","溢多利",0],
+    ["300382","斯莱克",0],
+    ["300383","光环新网",0],
+    ["300384","三联虹普",0],
+    ["300385","ST雪浪",0],
+    ["300386","飞天诚信",0],
+    ["300387","富邦科技",0],
+    ["300388","节能国祯",0],
+    ["300389","艾比森",0],
+    ["300390","天华新能",0],
+    ["300393","中来股份",0],
+    ["300394","天孚通信",0],
+    ["300395","菲利华",0],
+    ["300396","ST迪瑞",0],
+    ["300397","天和防务",0],
+    ["300398","飞凯材料",0],
+    ["300399","天利科技",0],
+    ["300400","劲拓股份",0],
+    ["300401","花园生物",0],
+    ["300402","宝色股份",0],
+    ["300403","汉宇集团",0],
+    ["300404","博济医药",0],
+    ["300405","科隆股份",0],
+    ["300406","九强生物",0],
+    ["300407","凯发电气",0],
+    ["300408","三环集团",0],
+    ["300409","道氏技术",0],
+    ["300410","正业科技",0],
+    ["300411","金盾股份",0],
+    ["300412","迦南科技",0],
+    ["300413","芒果超媒",0],
+    ["300414","中光防雷",0],
+    ["300415","伊之密",0],
+    ["300416","苏试试验",0],
+    ["300417","南华仪器",0],
+    ["300418","昆仑万维",0],
+    ["300419","ST浩丰",0],
+    ["300420","五洋自控",0],
+    ["300421","力星股份",0],
+    ["300422","博世科",0],
+    ["300423","昇辉科技",0],
+    ["300424","航新科技",0],
+    ["300425","中建环能",0],
+    ["300426","华智数媒",0],
+    ["300427","红相股份",0],
+    ["300428","立中集团",0],
+    ["300429","强力新材",0],
+    ["300430","*ST益通",0],
+    ["300432","富临精工",0],
+    ["300433","蓝思科技",0],
+    ["300434","金石亚药",0],
+    ["300435","中泰股份",0],
+    ["300436","广生堂",0],
+    ["300437","清水源",0],
+    ["300438","鹏辉能源",0],
+    ["300439","美康生物",0],
+    ["300440","运达科技",0],
+    ["300441","鲍斯股份",0],
+    ["300442","润泽科技",0],
+    ["300443","金雷股份",0],
+    ["300444","双杰电气",0],
+    ["300445","康斯特",0],
+    ["300446","航天智造",0],
+    ["300447","全信股份",0],
+    ["300448","浩云科技",0],
+    ["300449","汉邦高科",0],
+    ["300450","先导智能",0],
+    ["300451","创业慧康",0],
+    ["300452","山河药辅",0],
+    ["300453","三鑫医疗",0],
+    ["300454","深信服",0],
+    ["300455","航天智装",0],
+    ["300456","赛微电子",0],
+    ["300457","赢合科技",0],
+    ["300458","全志科技",0],
+    ["300459","汤姆猫",0],
+    ["300460","ST惠伦",0],
+    ["300461","田中精机",0],
+    ["300462","ST华铭",0],
+    ["300463","迈克生物",0],
+    ["300464","星徽股份",0],
+    ["300465","高伟达",0],
+    ["300466","赛摩智能",0],
+    ["300467","迅游科技",0],
+    ["300468","四方精创",0],
+    ["300469","信息发展",0],
+    ["300470","中密控股",0],
+    ["300471","厚普股份",0],
+    ["300472","ST新元",0],
+    ["300473","德尔股份",0],
+    ["300474","景嘉微",0],
+    ["300475","香农芯创",0],
+    ["300476","胜宏科技",0],
+    ["300477","ST合纵",0],
+    ["300478","杭州高新",0],
+    ["300479","神思电子",0],
+    ["300480","光力科技",0],
+    ["300481","濮阳惠成",0],
+    ["300482","万孚生物",0],
+    ["300483","首华燃气",0],
+    ["300484","蓝海华腾",0],
+    ["300485","赛升药业",0],
+    ["300486","东杰智能",0],
+    ["300487","蓝晓科技",0],
+    ["300488","恒锋工具",0],
+    ["300489","光智科技",0],
+    ["300490","华自科技",0],
+    ["300491","通合科技",0],
+    ["300492","华图山鼎",0],
+    ["300493","润欣科技",0],
+    ["300494","盛天网络",0],
+    ["300496","中科创达",0],
+    ["300497","富祥股份",0],
+    ["300498","温氏股份",0],
+    ["300499","高澜股份",0],
+    ["300500","启迪设计",0],
+    ["300501","海顺新材",0],
+    ["300502","新易盛",0],
+    ["300503","昊志机电",0],
+    ["300504","天邑股份",0],
+    ["300505","川金诺",0],
+    ["300506","名家汇",0],
+    ["300507","苏奥传感",0],
+    ["300508","维宏股份",0],
+    ["300509","新美星",0],
+    ["300510","金冠股份",0],
+    ["300511","雪榕生物",0],
+    ["300512","中亚股份",0],
+    ["300513","恒实科技",0],
+    ["300514","友讯达",0],
+    ["300515","三德科技",0],
+    ["300516","久之洋",0],
+    ["300517","海波重科",0],
+    ["300518","新迅达",0],
+    ["300519","新光药业",0],
+    ["300520","科大国创",0],
+    ["300521","爱司凯",0],
+    ["300522","世名科技",0],
+    ["300523","辰安科技",0],
+    ["300525","博思软件",0],
+    ["300527","中船应急",0],
+    ["300528","幸福蓝海",0],
+    ["300529","健帆生物",0],
+    ["300530","领湃科技",0],
+    ["300531","优博讯",0],
+    ["300532","今天国际",0],
+    ["300533","冰川网络",0],
+    ["300534","陇神戎发",0],
+    ["300535","达威股份",0],
+    ["300536","农尚环境",0],
+    ["300537","广信材料",0],
+    ["300538","同益股份",0],
+    ["300539","横河精密",0],
+    ["300540","蜀道装备",0],
+    ["300541","先进数通",0],
+    ["300542","新晨科技",0],
+    ["300543","朗科智能",0],
+    ["300545","联得装备",0],
+    ["300546","雄帝科技",0],
+    ["300547","川环科技",0],
+    ["300548","长芯博创",0],
+    ["300549","优德精密",0],
+    ["300550","和仁科技",0],
+    ["300551","古鳌科技",0],
+    ["300552","万集科技",0],
+    ["300553","集智股份",0],
+    ["300554","三超新材",0],
+    ["300555","ST路通",0],
+    ["300556","丝路视觉",0],
+    ["300557","理工光科",0],
+    ["300558","贝达药业",0],
+    ["300559","佳发教育",0],
+    ["300560","中富通",0],
+    ["300561","汇金科技",0],
+    ["300562","乐心股份",0],
+    ["300563","神宇股份",0],
+    ["300564","筑博设计",0],
+    ["300565","科信技术",0],
+    ["300566","激智科技",0],
+    ["300567","精测电子",0],
+    ["300568","星源材质",0],
+    ["300569","天能重工",0],
+    ["300570","太辰光",0],
+    ["300571","平治信息",0],
+    ["300572","安车检测",0],
+    ["300573","兴齐眼药",0],
+    ["300575","中旗股份",0],
+    ["300576","容大感光",0],
+    ["300577","开润股份",0],
+    ["300578","会畅科技",0],
+    ["300579","数字认证",0],
+    ["300580","贝斯特",0],
+    ["300581","晨曦航空",0],
+    ["300582","英飞特",0],
+    ["300583","赛托生物",0],
+    ["300584","海辰药业",0],
+    ["300585","奥联电子",0],
+    ["300586","美联新材",0],
+    ["300587","天铁科技",0],
+    ["300588","熙菱信息",0],
+    ["300589","江龙船艇",0],
+    ["300590","移为通信",0],
+    ["300591","万里马",0],
+    ["300592","华凯易佰",0],
+    ["300593","新雷能",0],
+    ["300594","ST朗进",0],
+    ["300595","欧普康视",0],
+    ["300596","利安隆",0],
+    ["300597","吉大通信",0],
+    ["300598","诚迈科技",0],
+    ["300599","雄塑科技",0],
+    ["300600","国瑞科技",0],
+    ["300601","康泰生物",0],
+    ["300602","飞荣达",0],
+    ["300603","立昂技术",0],
+    ["300604","长川科技",0],
+    ["300605","恒锋信息",0],
+    ["300606","金太阳",0],
+    ["300607","拓斯达",0],
+    ["300608","思特奇",0],
+    ["300609","汇纳科技",0],
+    ["300610","晨化股份",0],
+    ["300611","美力科技",0],
+    ["300612","宣亚国际",0],
+    ["300613","富瀚微",0],
+    ["300614","百川畅银",0],
+    ["300615","欣天科技",0],
+    ["300616","尚品宅配",0],
+    ["300617","安靠智电",0],
+    ["300618","寒锐钴业",0],
+    ["300619","金银河",0],
+    ["300620","光库科技",0],
+    ["300621","维业股份",0],
+    ["300622","博士眼镜",0],
+    ["300623","捷捷微电",0],
+    ["300624","万兴科技",0],
+    ["300625","三雄极光",0],
+    ["300626","华瑞股份",0],
+    ["300627","华测导航",0],
+    ["300628","亿联网络",0],
+    ["300629","新劲刚",0],
+    ["300631","久吾高科",0],
+    ["300632","光莆股份",0],
+    ["300633","开立医疗",0],
+    ["300634","彩讯股份",0],
+    ["300635","中达安",0],
+    ["300636","同和药业",0],
+    ["300637","扬帆新材",0],
+    ["300638","广和通",0],
+    ["300639","凯普生物",0],
+    ["300640","德艺文创",0],
+    ["300641","正丹股份",0],
+    ["300642","透景生命",0],
+    ["300643","万通智控",0],
+    ["300644","南京聚隆",0],
+    ["300645","正元智慧",0],
+    ["300647","超频三",0],
+    ["300648","星云股份",0],
+    ["300649","杭州园林",0],
+    ["300650","太龙股份",0],
+    ["300651","金陵体育",0],
+    ["300652","雷迪克",0],
+    ["300653","正海生物",0],
+    ["300654","世纪天鸿",0],
+    ["300655","晶瑞电材",0],
+    ["300656","民德电子",0],
+    ["300657","弘信电子",0],
+    ["300658","延江股份",0],
+    ["300659","中孚信息",0],
+    ["300660","江苏雷利",0],
+    ["300661","圣邦股份",0],
+    ["300662","科锐国际",0],
+    ["300663","科蓝软件",0],
+    ["300664","鹏鹞环保",0],
+    ["300665","飞鹿股份",0],
+    ["300666","江丰电子",0],
+    ["300667","必创科技",0],
+    ["300668","杰恩股份",0],
+    ["300669","沪宁股份",0],
+    ["300670","大烨智能",0],
+    ["300671","富满微",0],
+    ["300672","国科微",0],
+    ["300673","佩蒂股份",0],
+    ["300674","宇信科技",0],
+    ["300675","建科院",0],
+    ["300676","华大基因",0],
+    ["300677","英科医疗",0],
+    ["300678","中科信息",0],
+    ["300679","电连技术",0],
+    ["300680","隆盛科技",0],
+    ["300681","英搏尔",0],
+    ["300682","朗新科技",0],
+    ["300683","海特生物",0],
+    ["300684","中石科技",0],
+    ["300685","艾德生物",0],
+    ["300686","智动力",0],
+    ["300687","赛意信息",0],
+    ["300688","创业黑马",0],
+    ["300689","澄天伟业",0],
+    ["300690","双一科技",0],
+    ["300691","联合光电",0],
+    ["300692","中赋科技",0],
+    ["300693","盛弘股份",0],
+    ["300694","蠡湖股份",0],
+    ["300695","兆丰股份",0],
+    ["300696","爱乐达",0],
+    ["300697","电工合金",0],
+    ["300698","万马科技",0],
+    ["300699","光威复材",0],
+    ["300700","岱勒新材",0],
+    ["300701","森霸传感",0],
+    ["300702","天宇股份",0],
+    ["300703","创源股份",0],
+    ["300705","九典制药",0],
+    ["300706","阿石创",0],
+    ["300707","威唐工业",0],
+    ["300708","聚灿光电",0],
+    ["300709","精研科技",0],
+    ["300710","万隆光电",0],
+    ["300711","广哈通信",0],
+    ["300712","永福股份",0],
+    ["300713","英可瑞",0],
+    ["300715","凯伦股份",0],
+    ["300716","*ST泉为",0],
+    ["300717","华信新材",0],
+    ["300718","长盛轴承",0],
+    ["300719","安达维尔",0],
+    ["300720","海川智能",0],
+    ["300721","怡达股份",0],
+    ["300722","新余国科",0],
+    ["300723","一品红",0],
+    ["300724","捷佳伟创",0],
+    ["300725","药石科技",0],
+    ["300726","宏达电子",0],
+    ["300727","润禾材料",0],
+    ["300729","乐歌股份",0],
+    ["300730","科创信息",0],
+    ["300731","科创新源",0],
+    ["300732","设研院",0],
+    ["300733","西菱动力",0],
+    ["300735","光弘科技",0],
+    ["300736","百邦科技",0],
+    ["300737","科顺股份",0],
+    ["300738","奥飞数据",0],
+    ["300739","明阳电路",0],
+    ["300740","水羊股份",0],
+    ["300741","华宝股份",0],
+    ["300743","天地数码",0],
+    ["300745","欣锐科技",0],
+    ["300746","汉嘉数智",0],
+    ["300747","锐科激光",0],
+    ["300748","金力永磁",0],
+    ["300749","顶固集创",0],
+    ["300750","宁德时代",0],
+    ["300751","迈为股份",0],
+    ["300752","隆利科技",0],
+    ["300753","爱朋医疗",0],
+    ["300755","华致酒行",0],
+    ["300756","金马游乐",0],
+    ["300757","罗博特科",0],
+    ["300758","七彩化学",0],
+    ["300759","康龙化成",0],
+    ["300760","迈瑞医疗",0],
+    ["300761","立华股份",0],
+    ["300762","上海瀚讯",0],
+    ["300763","锦浪科技",0],
+    ["300765","石药创新",0],
+    ["300766","每日互动",0],
+    ["300767","震安科技",0],
+    ["300768","迪普科技",0],
+    ["300769","德方纳米",0],
+    ["300770","新媒股份",0],
+    ["300771","智莱科技",0],
+    ["300772","运达股份",0],
+    ["300773","拉卡拉",0],
+    ["300774","倍杰特",0],
+    ["300775","三角防务",0],
+    ["300776","帝尔激光",0],
+    ["300777","中简科技",0],
+    ["300778","新城市",0],
+    ["300779","惠城环保",0],
+    ["300780","德恩精工",0],
+    ["300781","因赛集团",0],
+    ["300782","卓胜微",0],
+    ["300783","三只松鼠",0],
+    ["300784","利安科技",0],
+    ["300785","值得买",0],
+    ["300786","国林科技",0],
+    ["300787","海能实业",0],
+    ["300788","中信出版",0],
+    ["300789","唐源电气",0],
+    ["300790","宇瞳光学",0],
+    ["300791","仙乐健康",0],
+    ["300792","壹网壹创",0],
+    ["300793","佳禾智能",0],
+    ["300795","米奥会展",0],
+    ["300796","贝斯美",0],
+    ["300797","钢研纳克",0],
+    ["300798","锦鸡股份",0],
+    ["300800","力合科技",0],
+    ["300801","泰和科技",0],
+    ["300802","矩子科技",0],
+    ["300803","指南针",0],
+    ["300804","广康生化",0],
+    ["300805","电声股份",0],
+    ["300806","斯迪克",0],
+    ["300807","天迈科技",0],
+    ["300808","久量股份",0],
+    ["300809","华辰装备",0],
+    ["300810","中科海讯",0],
+    ["300811","铂科新材",0],
+    ["300812","易天股份",0],
+    ["300813","泰林生物",0],
+    ["300814","中富电路",0],
+    ["300815","玉禾田",0],
+    ["300816","艾可蓝",0],
+    ["300817","双飞集团",0],
+    ["300818","耐普矿机",0],
+    ["300819","聚杰微纤",0],
+    ["300820","英杰电气",0],
+    ["300821","东岳硅材",0],
+    ["300822","贝仕达克",0],
+    ["300823","建科智能",0],
+    ["300824","北鼎股份",0],
+    ["300825","阿尔特",0],
+    ["300826","测绘股份",0],
+    ["300827","上能电气",0],
+    ["300828","锐新科技",0],
+    ["300829","金丹科技",0],
+    ["300830","金现代",0],
+    ["300831","ST派瑞",0],
+    ["300832","新产业",0],
+    ["300833","浩洋股份",0],
+    ["300834","星辉环材",0],
+    ["300835","龙磁科技",0],
+    ["300836","佰奥智能",0],
+    ["300837","浙矿股份",0],
+    ["300838","浙江力诺",0],
+    ["300839","博汇股份",0],
+    ["300840","酷特智能",0],
+    ["300841","康华生物",0],
+    ["300842","帝科股份",0],
+    ["300843","胜蓝股份",0],
+    ["300844","山水比德",0],
+    ["300845","捷安高科",0],
+    ["300846","首都在线",0],
+    ["300847","中船汉光",0],
+    ["300848","美瑞新材",0],
+    ["300849","锦盛新材",0],
+    ["300850","新强联",0],
+    ["300851","交大思诺",0],
+    ["300852","四会富仕",0],
+    ["300853","申昊科技",0],
+    ["300854","中兰环保",0],
+    ["300855","图南股份",0],
+    ["300856","科思股份",0],
+    ["300857","协创数据",0],
+    ["300858","科拓生物",0],
+    ["300859","西域旅游",0],
+    ["300860","锋尚文化",0],
+    ["300861","美畅股份",0],
+    ["300862","蓝盾光电",0],
+    ["300863","卡倍亿",0],
+    ["300864","南大环境",0],
+    ["300865","大宏立",0],
+    ["300866","安克创新",0],
+    ["300867","圣元环保",0],
+    ["300868","杰美特",0],
+    ["300869","康泰医学",0],
+    ["300870","欧陆通",0],
+    ["300871","回盛生物",0],
+    ["300872","天阳科技",0],
+    ["300873","海晨股份",0],
+    ["300875","捷强装备",0],
+    ["300876","蒙泰高新",0],
+    ["300877","金春股份",0],
+    ["300878","维康药业",0],
+    ["300879","大叶股份",0],
+    ["300880","迦南智能",0],
+    ["300881","盛德鑫泰",0],
+    ["300882","万胜智能",0],
+    ["300883","龙利得",0],
+    ["300884","狄耐克",0],
+    ["300885","海昌新材",0],
+    ["300886","华业香料",0],
+    ["300887","谱尼测试",0],
+    ["300888","稳健医疗",0],
+    ["300889","爱克股份",0],
+    ["300890","翔丰华",0],
+    ["300891","惠云钛业",0],
+    ["300892","品渥食品",0],
+    ["300893","松原安全",0],
+    ["300894","火星人",0],
+    ["300895","铜牛信息",0],
+    ["300896","爱美客",0],
+    ["300897","山科智能",0],
+    ["300898","熊猫乳品",0],
+    ["300899","上海凯鑫",0],
+    ["300900","广联航空",0],
+    ["300901","中胤科技",0],
+    ["300902","国安达",0],
+    ["300903","科翔股份",0],
+    ["300904","威力传动",0],
+    ["300905","宝丽迪",0],
+    ["300906","日月明",0],
+    ["300907","康平科技",0],
+    ["300908","仲景食品",0],
+    ["300909","汇创达",0],
+    ["300910","瑞丰新材",0],
+    ["300911","亿田智能",0],
+    ["300912","凯龙高科",0],
+    ["300913","兆龙互连",0],
+    ["300915","海融科技",0],
+    ["300916","朗特智能",0],
+    ["300917","特发服务",0],
+    ["300918","南山智尚",0],
+    ["300919","中伟新材",0],
+    ["300920","润阳科技",0],
+    ["300921","南凌科技",0],
+    ["300922","天秦装备",0],
+    ["300923","研奥股份",0],
+    ["300925","法本信息",0],
+    ["300926","博俊科技",0],
+    ["300927","江天化学",0],
+    ["300928","华安鑫创",0],
+    ["300929","华骐环保",0],
+    ["300930","屹通新材",0],
+    ["300931","通用电梯",0],
+    ["300932","三友联众",0],
+    ["300933","中辰股份",0],
+    ["300935","盈建科",0],
+    ["300936","中英科技",0],
+    ["300937","药易购",0],
+    ["300938","信测标准",0],
+    ["300939","秋田微",0],
+    ["300940","南极光",0],
+    ["300941","创识科技",0],
+    ["300942","易瑞生物",0],
+    ["300943","春晖智控",0],
+    ["300945","曼卡龙",0],
+    ["300946","恒而达",0],
+    ["300947","德必集团",0],
+    ["300948","冠中生态",0],
+    ["300949","奥雅股份",0],
+    ["300950","德固特",0],
+    ["300951","博硕科技",0],
+    ["300952","恒辉安防",0],
+    ["300953","震裕科技",0],
+    ["300955","嘉亨家化",0],
+    ["300956","英力股份",0],
+    ["300957","贝泰妮",0],
+    ["300958","建工修复",0],
+    ["300959","线上线下",0],
+    ["300960","通业科技",0],
+    ["300961","深水海纳",0],
+    ["300962","中金辐照",0],
+    ["300963","中洲特材",0],
+    ["300964","本川智能",0],
+    ["300965","恒宇信通",0],
+    ["300966","共同药业",0],
+    ["300967","晓鸣股份",0],
+    ["300968","格林精密",0],
+    ["300969","恒帅股份",0],
+    ["300970","华绿生物",0],
+    ["300971","博亚精工",0],
+    ["300972","万辰集团",0],
+    ["300973","立高食品",0],
+    ["300975","商络电子",0],
+    ["300976","达瑞电子",0],
+    ["300977","深圳瑞捷",0],
+    ["300978","东箭科技",0],
+    ["300979","华利集团",0],
+    ["300980","祥源新材",0],
+    ["300981","中红医疗",0],
+    ["300982","苏文电能",0],
+    ["300983","尤安设计",0],
+    ["300984","金沃股份",0],
+    ["300985","致远新能",0],
+    ["300986","志特新材",0],
+    ["300987","川网传媒",0],
+    ["300988","津荣天宇",0],
+    ["300989","蕾奥规划",0],
+    ["300990","同飞股份",0],
+    ["300991","创益通",0],
+    ["300992","泰福泵业",0],
+    ["300993","玉马科技",0],
+    ["300994","久祺股份",0],
+    ["300995","奇德新材",0],
+    ["300996","普联软件",0],
+    ["300997","欢乐家",0],
+    ["300998","宁波方正",0],
+    ["300999","金龙鱼",0],
+    ["301000","肇民科技",0],
+    ["301001","凯淳股份",0],
+    ["301002","崧盛股份",0],
+    ["301003","江苏博云",0],
+    ["301004","嘉益股份",0],
+    ["301005","超捷股份",0],
+    ["301006","迈拓股份",0],
+    ["301007","德迈仕",0],
+    ["301008","宏昌科技",0],
+    ["301009","可靠股份",0],
+    ["301010","晶雪节能",0],
+    ["301011","华立科技",0],
+    ["301012","扬电科技",0],
+    ["301013","利和兴",0],
+    ["301015","百洋制药",0],
+    ["301016","雷尔伟",0],
+    ["301017","漱玉平民",0],
+    ["301018","申菱环境",0],
+    ["301019","宁波色母",0],
+    ["301020","密封科技",0],
+    ["301021","英诺激光",0],
+    ["301022","海泰科",0],
+    ["301023","奕帆传动",0],
+    ["301024","霍普股份",0],
+    ["301025","读客文化",0],
+    ["301026","浩通科技",0],
+    ["301027","华蓝集团",0],
+    ["301028","鼎熔岩",0],
+    ["301029","怡合达",0],
+    ["301030","*ST仕净",0],
+    ["301031","中熔电气",0],
+    ["301032","新柴股份",0],
+    ["301033","迈普医学",0],
+    ["301035","润丰股份",0],
+    ["301036","双乐股份",0],
+    ["301037","保立佳",0],
+    ["301038","深水规院",0],
+    ["301039","中集车辆",0],
+    ["301040","中环海陆",0],
+    ["301041","金百泽",0],
+    ["301042","安联锐视",0],
+    ["301043","绿岛风",0],
+    ["301045","天禄科技",0],
+    ["301046","能辉科技",0],
+    ["301047","义翘神州",0],
+    ["301048","金鹰重工",0],
+    ["301049","超越科技",0],
+    ["301050","雷电微力",0],
+    ["301051","信濠光电",0],
+    ["301052","果麦文化",0],
+    ["301053","远信工业",0],
+    ["301055","张小泉",0],
+    ["301056","森赫股份",0],
+    ["301057","汇隆新材",0],
+    ["301058","中粮科工",0],
+    ["301059","金三江",0],
+    ["301060","兰卫医学",0],
+    ["301061","匠心家居",0],
+    ["301062","上海艾录",0],
+    ["301063","海锅股份",0],
+    ["301065","本立科技",0],
+    ["301066","万事利",0],
+    ["301067","显盈科技",0],
+    ["301068","大地海洋",0],
+    ["301069","凯盛新材",0],
+    ["301070","开勒股份",0],
+    ["301071","力量钻石",0],
+    ["301072","中捷精工",0],
+    ["301073","君亭酒店",0],
+    ["301075","多瑞医药",0],
+    ["301076","新瀚新材",0],
+    ["301077","星华新材",0],
+    ["301078","孩子王",0],
+    ["301079","邵阳液压",0],
+    ["301080","百普赛斯",0],
+    ["301081","严牌股份",0],
+    ["301082","久盛电气",0],
+    ["301083","百胜智能",0],
+    ["301085","亚康股份",0],
+    ["301086","鸿富瀚",0],
+    ["301087","可孚医疗",0],
+    ["301088","戎美股份",0],
+    ["301089","拓新药业",0],
+    ["301090","华润材料",0],
+    ["301091","深城交",0],
+    ["301092","争光股份",0],
+    ["301093","华兰股份",0],
+    ["301095","广立微",0],
+    ["301096","百诚医药",0],
+    ["301097","天益医疗",0],
+    ["301098","金埔园林",0],
+    ["301099","雅创电子",0],
+    ["301100","风光股份",0],
+    ["301101","明月镜片",0],
+    ["301102","兆讯传媒",0],
+    ["301103","何氏眼科",0],
+    ["301105","鸿铭股份",0],
+    ["301106","骏成科技",0],
+    ["301107","瑜欣电子",0],
+    ["301108","洁雅股份",0],
+    ["301109","军信股份",0],
+    ["301110","青木科技",0],
+    ["301111","粤万年青",0],
+    ["301112","信邦智能",0],
+    ["301113","雅艺科技",0],
+    ["301115","联检科技",0],
+    ["301116","益客食品",0],
+    ["301117","ST佳缘",0],
+    ["301118","恒光股份",0],
+    ["301119","正强股份",0],
+    ["301120","新特电气",0],
+    ["301121","紫建电子",0],
+    ["301122","采纳股份",0],
+    ["301123","奕东电子",0],
+    ["301125","腾亚精工",0],
+    ["301126","达嘉维康",0],
+    ["301127","武汉天源",0],
+    ["301128","强瑞技术",0],
+    ["301129","瑞纳智能",0],
+    ["301130","西点药业",0],
+    ["301131","聚赛龙",0],
+    ["301132","满坤科技",0],
+    ["301133","金钟股份",0],
+    ["301135","瑞德智能",0],
+    ["301136","招标股份",0],
+    ["301137","哈焊华通",0],
+    ["301138","华研精机",0],
+    ["301141","中科磁业",0],
+    ["301148","嘉戎技术",0],
+    ["301149","隆华新材",0],
+    ["301150","中一科技",0],
+    ["301151","冠龙节能",0],
+    ["301152","天力锂能",0],
+    ["301153","中科江南",0],
+    ["301155","海力风电",0],
+    ["301156","美农生物",0],
+    ["301157","华塑科技",0],
+    ["301158","德石股份",0],
+    ["301159","三维天地",0],
+    ["301160","翔楼新材",0],
+    ["301161","唯万密封",0],
+    ["301162","国能日新",0],
+    ["301163","宏德股份",0],
+    ["301165","锐捷网络",0],
+    ["301166","优宁维",0],
+    ["301167","建研设计",0],
+    ["301168","通灵股份",0],
+    ["301169","零点有数",0],
+    ["301170","锡南科技",0],
+    ["301171","易点天下",0],
+    ["301172","君逸数码",0],
+    ["301173","毓恬冠佳",0],
+    ["301175","中科环保",0],
+    ["301176","逸豪新材",0],
+    ["301177","迪阿股份",0],
+    ["301178","天亿马",0],
+    ["301179","泽宇智能",0],
+    ["301180","万祥科技",0],
+    ["301181","标榜股份",0],
+    ["301182","凯旺科技",0],
+    ["301183","东田微",0],
+    ["301185","鸥玛软件",0],
+    ["301186","超达装备",0],
+    ["301187","欧圣电气",0],
+    ["301188","力诺药包",0],
+    ["301189","奥尼电子",0],
+    ["301190","善水科技",0],
+    ["301191","菲菱科思",0],
+    ["301192","泰祥股份",0],
+    ["301193","家联科技",0],
+    ["301195","北路智控",0],
+    ["301196","唯科科技",0],
+    ["301197","工大科雅",0],
+    ["301198","喜悦智行",0],
+    ["301199","迈赫股份",0],
+    ["301200","大族数控",0],
+    ["301201","诚达药业",0],
+    ["301202","朗威股份",0],
+    ["301203","国泰环保",0],
+    ["301205","联特科技",0],
+    ["301206","三元生物",0],
+    ["301207","华兰疫苗",0],
+    ["301208","中亦科技",0],
+    ["301209","联合化学",0],
+    ["301210","金杨精密",0],
+    ["301211","亨迪药业",0],
+    ["301212","联盛化学",0],
+    ["301213","观想科技",0],
+    ["301215","中汽股份",0],
+    ["301216","万凯新材",0],
+    ["301217","铜冠铜箔",0],
+    ["301218","华是科技",0],
+    ["301219","腾远钴业",0],
+    ["301220","亚香股份",0],
+    ["301221","光庭信息",0],
+    ["301222","浙江恒威",0],
+    ["301223","中荣股份",0],
+    ["301225","恒勃股份",0],
+    ["301226","祥明智能",0],
+    ["301227","森鹰窗业",0],
+    ["301228","实朴检测",0],
+    ["301229","纽泰格",0],
+    ["301230","泓博医药",0],
+    ["301231","荣信文化",0],
+    ["301232","飞沃科技",0],
+    ["301233","盛帮股份",0],
+    ["301234","五洲医疗",0],
+    ["301235","华康洁净",0],
+    ["301236","软通动力",0],
+    ["301237","和顺科技",0],
+    ["301238","瑞泰新材",0],
+    ["301239","普瑞眼科",0],
+    ["301246","宏源药业",0],
+    ["301248","杰创智能",0],
+    ["301251","威尔高",0],
+    ["301252","同星科技",0],
+    ["301255","通力科技",0],
+    ["301256","华融化学",0],
+    ["301257","普蕊斯",0],
+    ["301258","富士莱",0],
+    ["301259","艾布鲁",0],
+    ["301260","格力博",0],
+    ["301261","恒工精密",0],
+    ["301262","海看股份",0],
+    ["301263","泰恩康",0],
+    ["301265","华新科技",0],
+    ["301266","宇邦新材",0],
+    ["301267","华厦眼科",0],
+    ["301268","铭利达",0],
+    ["301269","华大九天",0],
+    ["301270","汉仪股份",0],
+    ["301272","英华特",0],
+    ["301273","瑞晨环保",0],
+    ["301275","汉朔科技",0],
+    ["301276","嘉曼服饰",0],
+    ["301277","新天地",0],
+    ["301278","快可电子",0],
+    ["301279","金道科技",0],
+    ["301280","珠城科技",0],
+    ["301281","科源制药",0],
+    ["301282","金禄电子",0],
+    ["301283","聚胶股份",0],
+    ["301285","鸿日达",0],
+    ["301286","侨源股份",0],
+    ["301287","康力源",0],
+    ["301288","清研环境",0],
+    ["301289","国缆检测",0],
+    ["301290","东星医疗",0],
+    ["301291","明阳电气",0],
+    ["301292","海科新源",0],
+    ["301293","三博脑科",0],
+    ["301295","美硕科技",0],
+    ["301296","新巨丰",0],
+    ["301297","富乐德",0],
+    ["301298","东利机械",0],
+    ["301299","卓创资讯",0],
+    ["301300","远翔新材",0],
+    ["301301","川宁生物",0],
+    ["301302","华如科技",0],
+    ["301303","真兰仪表",0],
+    ["301305","朗坤科技",0],
+    ["301306","西测测试",0],
+    ["301307","美利信",0],
+    ["301308","江波龙",0],
+    ["301309","万得凯",0],
+    ["301310","鑫宏业",0],
+    ["301311","昆船智能",0],
+    ["301312","智立方",0],
+    ["301313","凡拓数创",0],
+    ["301314","科瑞思",0],
+    ["301315","威士顿",0],
+    ["301316","慧博云通",0],
+    ["301317","鑫磊股份",0],
+    ["301318","维海德",0],
+    ["301319","唯特偶",0],
+    ["301320","豪江智能",0],
+    ["301321","翰博高新",0],
+    ["301322","绿通科技",0],
+    ["301323","新莱福",0],
+    ["301325","曼恩斯特",0],
+    ["301326","捷邦科技",0],
+    ["301327","华宝新能",0],
+    ["301328","维峰电子",0],
+    ["301329","信音电子",0],
+    ["301330","熵基科技",0],
+    ["301331","恩威医药",0],
+    ["301332","德尔玛",0],
+    ["301333","诺思格",0],
+    ["301335","天元宠物",0],
+    ["301336","趣睡科技",0],
+    ["301337","亚华电子",0],
+    ["301338","凯格精机",0],
+    ["301339","苏交数智",0],
+    ["301345","涛涛车业",0],
+    ["301348","蓝箭电子",0],
+    ["301349","信德新材",0],
+    ["301353","普莱得",0],
+    ["301355","南王科技",0],
+    ["301356","天振股份",0],
+    ["301357","北方长龙",0],
+    ["301358","湖南裕能",0],
+    ["301359","东南电子",0],
+    ["301360","荣旗科技",0],
+    ["301361","众智科技",0],
+    ["301362","民爆光电",0],
+    ["301363","美好医疗",0],
+    ["301365","矩阵股份",0],
+    ["301366","一博科技",0],
+    ["301367","瑞迈特",0],
+    ["301368","丰立智能",0],
+    ["301369","联动科技",0],
+    ["301370","国科恒泰",0],
+    ["301371","敷尔佳",0],
+    ["301372","科净源",0],
+    ["301373","凌玮科技",0],
+    ["301376","致欧科技",0],
+    ["301377","鼎泰高科",0],
+    ["301378","通达海",0],
+    ["301379","天山电子",0],
+    ["301380","挖金客",0],
+    ["301381","赛维时代",0],
+    ["301382","蜂助手",0],
+    ["301383","天键股份",0],
+    ["301386","未来电器",0],
+    ["301387","光大同创",0],
+    ["301388","欣灵电气",0],
+    ["301389","隆扬电子",0],
+    ["301390","经纬股份",0],
+    ["301391","卡莱特",0],
+    ["301392","汇成真空",0],
+    ["301393","昊帆生物",0],
+    ["301395","仁信新材",0],
+    ["301396","宏景科技",0],
+    ["301397","溯联股份",0],
+    ["301398","星源卓镁",0],
+    ["301399","英特科技",0],
+    ["301408","华人健康",0],
+    ["301413","安培龙",0],
+    ["301418","协昌科技",0],
+    ["301419","阿莱德",0],
+    ["301421","波长光电",0],
+    ["301428","世纪恒通",0],
+    ["301429","森泰股份",0],
+    ["301439","泓淋电力",0],
+    ["301446","福事特",0],
+    ["301448","开创电气",0],
+    ["301449","天溯计量",0],
+    ["301456","盘古智能",0],
+    ["301458","钧崴电子",0],
+    ["301459","丰茂股份",0],
+    ["301468","博盈特焊",0],
+    ["301469","恒达新材",0],
+    ["301479","弘景光电",0],
+    ["301486","致尚科技",0],
+    ["301487","盟固利",0],
+    ["301488","豪恩汽电",0],
+    ["301489","思泉新材",0],
+    ["301491","汉桑科技",0],
+    ["301498","乖宝宠物",0],
+    ["301499","维科精密",0],
+    ["301500","飞南资源",0],
+    ["301501","恒鑫生活",0],
+    ["301502","华阳智能",0],
+    ["301503","智迪科技",0],
+    ["301505","苏州规划",0],
+    ["301507","民生健康",0],
+    ["301508","中机认检",0],
+    ["301509","金凯生科",0],
+    ["301510","固高科技",0],
+    ["301511","德福科技",0],
+    ["301512","智信精密",0],
+    ["301513","尚水智能",0],
+    ["301515","港通医疗",0],
+    ["301516","中远通",0],
+    ["301517","陕西华达",0],
+    ["301518","长华化学",0],
+    ["301519","舜禹股份",0],
+    ["301520","万邦医药",0],
+    ["301522","上大股份",0],
+    ["301525","儒竞科技",0],
+    ["301526","国际复材",0],
+    ["301528","多浦乐",0],
+    ["301529","福赛科技",0],
+    ["301531","春光集团",0],
+    ["301533","威马农机",0],
+    ["301535","浙江华远",0],
+    ["301536","星宸科技",0],
+    ["301538","骏鼎达",0],
+    ["301539","宏鑫科技",0],
+    ["301548","崇德科技",0],
+    ["301550","斯菱智驱",0],
+    ["301551","无线传媒",0],
+    ["301552","科力装备",0],
+    ["301555","惠柏新材",0],
+    ["301556","托普云农",0],
+    ["301557","常友科技",0],
+    ["301558","三态股份",0],
+    ["301559","中集环科",0],
+    ["301560","众捷股份",0],
+    ["301563","云汉芯城",0],
+    ["301565","中仑新材",0],
+    ["301566","达利凯普",0],
+    ["301567","贝隆精密",0],
+    ["301568","思泰克",0],
+    ["301569","联亚药业",0],
+    ["301571","国科天成",0],
+    ["301575","艾芬达",0],
+    ["301577","美信科技",0],
+    ["301578","辰奕智能",0],
+    ["301580","爱迪特",0],
+    ["301581","黄山谷捷",0],
+    ["301583","托伦斯",0],
+    ["301584","建发致新",0],
+    ["301585","蓝宇股份",0],
+    ["301586","佳力奇",0],
+    ["301587","中瑞股份",0],
+    ["301588","美新科技",0],
+    ["301589","诺瓦星云",0],
+    ["301590","优优绿能",0],
+    ["301591","肯特股份",0],
+    ["301592","六九一二",0],
+    ["301595","太力科技",0],
+    ["301596","瑞迪智驱",0],
+    ["301598","博科测试",0],
+    ["301599","理奇智能",0],
+    ["301600","慧翰股份",0],
+    ["301601","惠通科技",0],
+    ["301602","超研股份",0],
+    ["301603","乔锋智能",0],
+    ["301606","绿联科技",0],
+    ["301607","富特科技",0],
+    ["301608","博实结",0],
+    ["301609","山大电力",0],
+    ["301611","珂玛科技",0],
+    ["301613","新铝时代",0],
+    ["301616","浙江华业",0],
+    ["301617","博苑新材",0],
+    ["301618","长联科技",0],
+    ["301622","英思特",0],
+    ["301626","苏州天脉",0],
+    ["301628","强达电路",0],
+    ["301629","矽电股份",0],
+    ["301630","同宇新材",0],
+    ["301631","壹连科技",0],
+    ["301632","广东建科",0],
+    ["301633","港迪技术",0],
+    ["301636","泽润新能",0],
+    ["301638","南网数字",0],
+    ["301655","绿控传动",0],
+    ["301656","联合动力",0],
+    ["301658","首航新能",0],
+    ["301660","粤芯半导",0],
+    ["301662","宏工科技",0],
+    ["301665","泰禾股份",0],
+    ["301666","大普微",0],
+    ["301667","纳百川",0],
+    ["301668","昊创瑞通",0],
+    ["301669","高特电子",0],
+    ["301677","欣兴工具",0],
+    ["301678","新恒汇",0],
+    ["301680","固德电材",0],
+    ["301682","宏明电子",0],
+    ["301683","慧谷新材",0],
+    ["301686","中塑股份",0],
+    ["301687","新广益",0],
+    ["301688","格林生物",0],
+    ["301689","电科思仪",0],
+    ["301696","三瑞智能",0],
+    ["301697","贝特利",0],
+    ["301699","洛轴股份",0],
+    ["301707","展芯股份",0],
+    ["301716","鸿富诚",0],
+    ["301717","超纯应材",0],
+    ["301718","通则康威",0],
+    ["302132","中航成飞",0],
+    ["600000","浦发银行",1],
+    ["600004","白云机场",1],
+    ["600006","东风股份",1],
+    ["600007","中国国贸",1],
+    ["600008","首创环保",1],
+    ["600009","上海机场",1],
+    ["600010","包钢股份",1],
+    ["600011","华能国际",1],
+    ["600012","皖通高速",1],
+    ["600015","华夏银行",1],
+    ["600016","民生银行",1],
+    ["600017","日照港",1],
+    ["600018","上港集团",1],
+    ["600019","宝钢股份",1],
+    ["600020","中原高速",1],
+    ["600021","上海电力",1],
+    ["600022","山东钢铁",1],
+    ["600023","浙能电力",1],
+    ["600025","华能水电",1],
+    ["600026","中远海能",1],
+    ["600027","华电国际",1],
+    ["600028","中国石化",1],
+    ["600029","南方航空",1],
+    ["600030","中信证券",1],
+    ["600031","三一重工",1],
+    ["600032","浙江新能",1],
+    ["600033","福建高速",1],
+    ["600035","楚天高速",1],
+    ["600036","招商银行",1],
+    ["600037","歌华有线",1],
+    ["600038","中直股份",1],
+    ["600039","四川路桥",1],
+    ["600048","保利发展",1],
+    ["600050","中国联通",1],
+    ["600051","宁波联合",1],
+    ["600052","东望时代",1],
+    ["600053","*ST九鼎",1],
+    ["600054","黄山旅游",1],
+    ["600055","万东医疗",1],
+    ["600056","中国医药",1],
+    ["600057","厦门象屿",1],
+    ["600058","五矿发展",1],
+    ["600059","古越龙山",1],
+    ["600060","海信视像",1],
+    ["600061","国投资本",1],
+    ["600062","华润双鹤",1],
+    ["600063","皖维高新",1],
+    ["600064","南京高科",1],
+    ["600066","宇通客车",1],
+    ["600067","冠城新材",1],
+    ["600071","凤凰光学",1],
+    ["600072","中船科技",1],
+    ["600073","光明肉业",1],
+    ["600075","新疆天业",1],
+    ["600076","康欣新材",1],
+    ["600078","澄星股份",1],
+    ["600079","ST人福",1],
+    ["600080","ST金花",1],
+    ["600081","东风科技",1],
+    ["600082","ST海泰",1],
+    ["600084","*ST尼雅",1],
+    ["600085","同仁堂",1],
+    ["600088","中视传媒",1],
+    ["600089","特变电工",1],
+    ["600094","大名城",1],
+    ["600095","湘财股份",1],
+    ["600096","云天化",1],
+    ["600097","开创国际",1],
+    ["600098","广州发展",1],
+    ["600099","林海股份",1],
+    ["600100","同方股份",1],
+    ["600101","明星电力",1],
+    ["600103","青山纸业",1],
+    ["600104","上汽集团",1],
+    ["600105","永鼎股份",1],
+    ["600106","重庆路桥",1],
+    ["600107","*ST尔雅",1],
+    ["600108","亚盛集团",1],
+    ["600109","国金证券",1],
+    ["600110","诺德股份",1],
+    ["600111","北方稀土",1],
+    ["600113","浙江东日",1],
+    ["600114","东睦股份",1],
+    ["600115","中国东航",1],
+    ["600116","三峡水利",1],
+    ["600117","西宁特钢",1],
+    ["600118","中国卫星",1],
+    ["600119","*ST长投",1],
+    ["600120","浙江东方",1],
+    ["600121","郑州煤电",1],
+    ["600123","兰花科创",1],
+    ["600125","铁龙物流",1],
+    ["600126","杭钢股份",1],
+    ["600127","金健米业",1],
+    ["600128","苏豪弘业",1],
+    ["600129","太极集团",1],
+    ["600130","波导股份",1],
+    ["600131","国网信通",1],
+    ["600132","重庆啤酒",1],
+    ["600133","东湖高新",1],
+    ["600135","乐凯胶片",1],
+    ["600136","ST明诚",1],
+    ["600137","浪莎股份",1],
+    ["600138","中青旅",1],
+    ["600141","兴发集团",1],
+    ["600143","金发科技",1],
+    ["600148","长春一东",1],
+    ["600149","廊坊发展",1],
+    ["600150","中国船舶",1],
+    ["600151","航天机电",1],
+    ["600152","维科技术",1],
+    ["600153","建发股份",1],
+    ["600155","华创云信",1],
+    ["600156","华升股份",1],
+    ["600157","永泰能源",1],
+    ["600158","中体产业",1],
+    ["600159","大龙地产",1],
+    ["600160","巨化股份",1],
+    ["600161","天坛生物",1],
+    ["600162","香江控股",1],
+    ["600163","中闽能源",1],
+    ["600165","宁科生物",1],
+    ["600166","福田汽车",1],
+    ["600167","联美控股",1],
+    ["600168","武汉控股",1],
+    ["600169","ST太重",1],
+    ["600170","上海建工",1],
+    ["600171","上海贝岭",1],
+    ["600172","黄河旋风",1],
+    ["600173","卧龙新能",1],
+    ["600176","中国巨石",1],
+    ["600177","雅戈尔",1],
+    ["600178","东安动力",1],
+    ["600179","安通控股",1],
+    ["600180","*ST瑞茂",1],
+    ["600182","S佳通",1],
+    ["600183","生益科技",1],
+    ["600184","光电股份",1],
+    ["600185","珠免集团",1],
+    ["600186","莲花控股",1],
+    ["600187","*ST国中",1],
+    ["600188","兖矿能源",1],
+    ["600189","泉阳泉",1],
+    ["600191","华资实业",1],
+    ["600192","长城电工",1],
+    ["600195","中牧股份",1],
+    ["600196","复星医药",1],
+    ["600197","伊力特",1],
+    ["600198","大唐电信",1],
+    ["600199","金种子酒",1],
+    ["600201","生物股份",1],
+    ["600202","哈空调",1],
+    ["600203","福日电子",1],
+    ["600206","有研新材",1],
+    ["600207","安彩高科",1],
+    ["600208","衢州发展",1],
+    ["600210","紫江企业",1],
+    ["600211","西藏药业",1],
+    ["600212","绿能慧充",1],
+    ["600215","派斯林",1],
+    ["600216","浙江医药",1],
+    ["600217","中再资环",1],
+    ["600218","全柴动力",1],
+    ["600219","南山铝业",1],
+    ["600221","海航控股",1],
+    ["600222","太龙药业",1],
+    ["600223","福瑞达",1],
+    ["600226","亨通股份",1],
+    ["600227","赤天化",1],
+    ["600228","返利科技",1],
+    ["600229","城市传媒",1],
+    ["600230","沧州大化",1],
+    ["600231","凌钢股份",1],
+    ["600232","金鹰股份",1],
+    ["600233","圆通速递",1],
+    ["600234","科新发展",1],
+    ["600235","民丰特纸",1],
+    ["600236","桂冠电力",1],
+    ["600237","铜峰电子",1],
+    ["600238","ST椰岛",1],
+    ["600239","ST云城",1],
+    ["600241","时代万恒",1],
+    ["600243","*ST海华",1],
+    ["600246","万通发展",1],
+    ["600248","陕建股份",1],
+    ["600249","两面针",1],
+    ["600250","南京商旅",1],
+    ["600251","新疆冠农",1],
+    ["600252","中恒集团",1],
+    ["600255","鑫科材料",1],
+    ["600256","广汇能源",1],
+    ["600257","大湖股份",1],
+    ["600258","首旅酒店",1],
+    ["600259","中稀有色",1],
+    ["600261","阳光照明",1],
+    ["600262","北方股份",1],
+    ["600265","*ST景谷",1],
+    ["600266","城建发展",1],
+    ["600267","海正药业",1],
+    ["600268","国电南自",1],
+    ["600269","赣粤高速",1],
+    ["600271","航天信息",1],
+    ["600272","开开实业",1],
+    ["600273","嘉化能源",1],
+    ["600276","恒瑞医药",1],
+    ["600278","东方创业",1],
+    ["600279","重庆港",1],
+    ["600280","中央商场",1],
+    ["600281","华阳新材",1],
+    ["600282","南钢股份",1],
+    ["600283","钱江水利",1],
+    ["600284","浦东建设",1],
+    ["600285","羚锐制药",1],
+    ["600287","苏豪时尚",1],
+    ["600288","大恒科技",1],
+    ["600289","ST信通",1],
+    ["600292","电投水电",1],
+    ["600293","三峡新材",1],
+    ["600295","鄂尔多斯",1],
+    ["600298","安琪酵母",1],
+    ["600299","安迪苏",1],
+    ["600300","维维股份",1],
+    ["600301","华锡有色",1],
+    ["600302","ST标准",1],
+    ["600303","曙光股份",1],
+    ["600305","恒顺醋业",1],
+    ["600307","酒钢宏兴",1],
+    ["600308","华泰股份",1],
+    ["600309","万华化学",1],
+    ["600310","广西能源",1],
+    ["600312","平高电气",1],
+    ["600313","农发种业",1],
+    ["600315","上海家化",1],
+    ["600316","洪都航空",1],
+    ["600318","新力金融",1],
+    ["600319","亚星化学",1],
+    ["600320","振华重工",1],
+    ["600322","津投城开",1],
+    ["600323","瀚蓝环境",1],
+    ["600325","华发股份",1],
+    ["600326","西藏天路",1],
+    ["600327","大东方",1],
+    ["600328","中盐化工",1],
+    ["600329","达仁堂",1],
+    ["600330","天通股份",1],
+    ["600331","宏达股份",1],
+    ["600332","白云山",1],
+    ["600333","长春燃气",1],
+    ["600335","国机汽车",1],
+    ["600336","澳柯玛",1],
+    ["600337","ST美克",1],
+    ["600338","西藏珠峰",1],
+    ["600339","中油工程",1],
+    ["600340","*ST华幸",1],
+    ["600343","航天动力",1],
+    ["600345","长江通信",1],
+    ["600346","恒力石化",1],
+    ["600348","华阳股份",1],
+    ["600350","山东高速",1],
+    ["600351","亚宝药业",1],
+    ["600352","浙江龙盛",1],
+    ["600353","旭光电子",1],
+    ["600354","敦煌种业",1],
+    ["600356","恒丰纸业",1],
+    ["600358","国旅联合",1],
+    ["600359","新农开发",1],
+    ["600360","华微电子",1],
+    ["600361","创新新材",1],
+    ["600362","江西铜业",1],
+    ["600363","ST联光",1],
+    ["600365","ST通葡",1],
+    ["600366","宁波韵升",1],
+    ["600367","红星发展",1],
+    ["600368","五洲交通",1],
+    ["600369","西南证券",1],
+    ["600370","*ST三房",1],
+    ["600371","万向德农",1],
+    ["600372","中航机载",1],
+    ["600373","中文传媒",1],
+    ["600375","汉马科技",1],
+    ["600376","首开股份",1],
+    ["600377","宁沪高速",1],
+    ["600378","昊华科技",1],
+    ["600379","宝光股份",1],
+    ["600380","健康元",1],
+    ["600381","*ST春天",1],
+    ["600382","广东明珠",1],
+    ["600383","金地集团",1],
+    ["600386","北巴传媒",1],
+    ["600388","紫金龙净",1],
+    ["600389","江山股份",1],
+    ["600390","五矿资本",1],
+    ["600391","航发科技",1],
+    ["600392","XD盛和资",1],
+    ["600395","盘江股份",1],
+    ["600396","华电辽能",1],
+    ["600397","江钨装备",1],
+    ["600398","海澜之家",1],
+    ["600399","抚顺特钢",1],
+    ["600400","红豆股份",1],
+    ["600403","大有能源",1],
+    ["600405","动力源",1],
+    ["600406","国电南瑞",1],
+    ["600408","安泰集团",1],
+    ["600409","三友化工",1],
+    ["600410","华胜天成",1],
+    ["600415","小商品城",1],
+    ["600416","湘电股份",1],
+    ["600418","江淮汽车",1],
+    ["600419","天润乳业",1],
+    ["600420","国药现代",1],
+    ["600422","昆药集团",1],
+    ["600423","*ST柳化",1],
+    ["600425","青松建化",1],
+    ["600426","华鲁恒升",1],
+    ["600428","中远海特",1],
+    ["600429","三元股份",1],
+    ["600433","冠豪高新",1],
+    ["600435","北方导航",1],
+    ["600436","片仔癀",1],
+    ["600438","通威股份",1],
+    ["600439","ST瑞贝卡",1],
+    ["600444","国机通用",1],
+    ["600446","金证股份",1],
+    ["600448","华纺股份",1],
+    ["600449","宁夏建材",1],
+    ["600452","涪陵电力",1],
+    ["600455","博通股份",1],
+    ["600456","宝钛股份",1],
+    ["600458","时代新材",1],
+    ["600459","贵研铂业",1],
+    ["600460","士兰微",1],
+    ["600461","洪城环境",1],
+    ["600463","空港股份",1],
+    ["600467","好当家",1],
+    ["600468","百利电气",1],
+    ["600469","风神股份",1],
+    ["600470","六国化工",1],
+    ["600475","华光环能",1],
+    ["600476","*ST湘邮",1],
+    ["600477","杭萧钢构",1],
+    ["600478","科力远",1],
+    ["600479","千金药业",1],
+    ["600480","凌云股份",1],
+    ["600481","双良节能",1],
+    ["600482","中国动力",1],
+    ["600483","福能股份",1],
+    ["600486","扬农化工",1],
+    ["600487","亨通光电",1],
+    ["600488","津药药业",1],
+    ["600489","中金黄金",1],
+    ["600490","鹏欣资源",1],
+    ["600491","ST龙元",1],
+    ["600493","凤竹纺织",1],
+    ["600495","晋西车轴",1],
+    ["600496","精工钢构",1],
+    ["600497","驰宏锌锗",1],
+    ["600498","烽火通信",1],
+    ["600499","科达制造",1],
+    ["600500","中化国际",1],
+    ["600501","航天晨光",1],
+    ["600502","安徽建工",1],
+    ["600503","华丽家族",1],
+    ["600505","西昌电力",1],
+    ["600506","统一股份",1],
+    ["600507","方大特钢",1],
+    ["600508","上海能源",1],
+    ["600509","天富能源",1],
+    ["600510","黑牡丹",1],
+    ["600511","国药股份",1],
+    ["600512","腾达建设",1],
+    ["600513","联环药业",1],
+    ["600515","海南机场",1],
+    ["600516","方大炭素",1],
+    ["600517","国网英大",1],
+    ["600518","康美药业",1],
+    ["600519","贵州茅台",1],
+    ["600520","三佳科技",1],
+    ["600521","华海药业",1],
+    ["600522","中天科技",1],
+    ["600523","贵航股份",1],
+    ["600525","长园集团",1],
+    ["600526","菲达环保",1],
+    ["600527","江南高纤",1],
+    ["600528","中铁工业",1],
+    ["600529","山东药玻",1],
+    ["600530","ST交昂",1],
+    ["600531","豫光金铅",1],
+    ["600533","栖霞建设",1],
+    ["600535","天士力",1],
+    ["600536","中国软件",1],
+    ["600537","*ST亿晶",1],
+    ["600538","国发股份",1],
+    ["600539","狮头股份",1],
+    ["600540","新赛股份",1],
+    ["600543","*ST莫高",1],
+    ["600545","卓郎智能",1],
+    ["600546","山煤国际",1],
+    ["600547","山东黄金",1],
+    ["600548","深高速",1],
+    ["600549","厦门钨业",1],
+    ["600550","保变电气",1],
+    ["600551","时代出版",1],
+    ["600552","凯盛科技",1],
+    ["600556","天下秀",1],
+    ["600557","康缘药业",1],
+    ["600558","大西洋",1],
+    ["600559","老白干酒",1],
+    ["600560","金自天正",1],
+    ["600561","江西长运",1],
+    ["600562","国睿科技",1],
+    ["600563","法拉电子",1],
+    ["600566","济川药业",1],
+    ["600567","山鹰国际",1],
+    ["600568","ST中珠",1],
+    ["600569","安阳钢铁",1],
+    ["600570","恒生电子",1],
+    ["600571","信雅达",1],
+    ["600572","康恩贝",1],
+    ["600573","惠泉啤酒",1],
+    ["600575","淮河能源",1],
+    ["600576","祥源文旅",1],
+    ["600577","精达股份",1],
+    ["600578","京能电力",1],
+    ["600579","中化装备",1],
+    ["600580","卧龙电驱",1],
+    ["600581","*ST八钢",1],
+    ["600582","天地科技",1],
+    ["600583","海油工程",1],
+    ["600584","长电科技",1],
+    ["600585","海螺水泥",1],
+    ["600586","金晶科技",1],
+    ["600587","新华医疗",1],
+    ["600588","用友网络",1],
+    ["600589","大位科技",1],
+    ["600590","泰豪科技",1],
+    ["600592","龙溪股份",1],
+    ["600593","大连圣亚",1],
+    ["600594","益佰制药",1],
+    ["600595","中孚实业",1],
+    ["600596","新安股份",1],
+    ["600597","光明乳业",1],
+    ["600598","北大荒",1],
+    ["600600","青岛啤酒",1],
+    ["600601","方正科技",1],
+    ["600602","云赛智联",1],
+    ["600603","广汇物流",1],
+    ["600604","市北高新",1],
+    ["600605","汇通能源",1],
+    ["600606","绿地控股",1],
+    ["600609","金杯汽车",1],
+    ["600610","中毅达",1],
+    ["600611","大众交通",1],
+    ["600612","老凤祥",1],
+    ["600613","神奇制药",1],
+    ["600615","鑫源智造",1],
+    ["600616","金枫酒业",1],
+    ["600617","国新能源",1],
+    ["600618","氯碱化工",1],
+    ["600619","海立股份",1],
+    ["600620","天宸股份",1],
+    ["600621","华鑫股份",1],
+    ["600622","光大嘉宝",1],
+    ["600623","华谊集团",1],
+    ["600624","ST复华",1],
+    ["600626","申达股份",1],
+    ["600628","新世界",1],
+    ["600629","华建集团",1],
+    ["600630","龙头股份",1],
+    ["600633","浙数文化",1],
+    ["600635","大众公用",1],
+    ["600637","东方明珠",1],
+    ["600638","新黄浦",1],
+    ["600639","浦东金桥",1],
+    ["600640","国脉文化",1],
+    ["600641","先导基电",1],
+    ["600642","申能股份",1],
+    ["600643","爱建集团",1],
+    ["600644","乐山电力",1],
+    ["600645","中源协和",1],
+    ["600648","外高桥",1],
+    ["600649","城投控股",1],
+    ["600650","锦江在线",1],
+    ["600651","飞乐音响",1],
+    ["600653","申华控股",1],
+    ["600654","中安科",1],
+    ["600655","豫园股份",1],
+    ["600657","信达地产",1],
+    ["600658","电子城",1],
+    ["600660","福耀玻璃",1],
+    ["600661","昂立教育",1],
+    ["600662","外服控股",1],
+    ["600663","陆家嘴",1],
+    ["600664","哈药股份",1],
+    ["600665","天地源",1],
+    ["600666","奥瑞德",1],
+    ["600667","太极实业",1],
+    ["600668","尖峰集团",1],
+    ["600671","天目药业",1],
+    ["600673","东阳光",1],
+    ["600674","川投能源",1],
+    ["600675","中华企业",1],
+    ["600676","久事动娱",1],
+    ["600678","ST金顶",1],
+    ["600679","上海凤凰",1],
+    ["600681","百川能源",1],
+    ["600682","南京新百",1],
+    ["600683","京投发展",1],
+    ["600684","珠江股份",1],
+    ["600685","中船防务",1],
+    ["600686","金龙汽车",1],
+    ["600688","上海石化",1],
+    ["600689","上海三毛",1],
+    ["600690","海尔智家",1],
+    ["600691","潞化科技",1],
+    ["600692","亚通股份",1],
+    ["600693","东百集团",1],
+    ["600694","大商股份",1],
+    ["600697","欧亚集团",1],
+    ["600698","湖南天雁",1],
+    ["600699","均胜电子",1],
+    ["600702","舍得酒业",1],
+    ["600703","三安光电",1],
+    ["600704","物产中大",1],
+    ["600706","曲江文旅",1],
+    ["600707","彩虹股份",1],
+    ["600708","光明地产",1],
+    ["600710","苏美达",1],
+    ["600711","盛屯矿业",1],
+    ["600712","南宁百货",1],
+    ["600713","南京医药",1],
+    ["600714","金瑞矿业",1],
+    ["600715","文投控股",1],
+    ["600716","凤凰股份",1],
+    ["600717","天津港",1],
+    ["600718","东软集团",1],
+    ["600719","大连热电",1],
+    ["600720","中交设计",1],
+    ["600721","百花医药",1],
+    ["600722","金牛化工",1],
+    ["600724","宁波富达",1],
+    ["600725","云维股份",1],
+    ["600726","华电能源",1],
+    ["600727","鲁北化工",1],
+    ["600728","佳都科技",1],
+    ["600729","重百集团",1],
+    ["600730","*ST高科",1],
+    ["600731","湖南海利",1],
+    ["600732","爱旭股份",1],
+    ["600733","北汽蓝谷",1],
+    ["600734","*ST实达",1],
+    ["600735","ST新华锦",1],
+    ["600736","苏州高新",1],
+    ["600737","中粮糖业",1],
+    ["600738","丽尚国潮",1],
+    ["600739","辽宁成大",1],
+    ["600740","山西焦化",1],
+    ["600741","华域汽车",1],
+    ["600742","富维股份",1],
+    ["600743","华远控股",1],
+    ["600744","华银电力",1],
+    ["600745","*ST闻泰",1],
+    ["600746","江苏索普",1],
+    ["600748","上实发展",1],
+    ["600749","西藏旅游",1],
+    ["600750","华润江中",1],
+    ["600751","海航科技",1],
+    ["600753","ST海钦",1],
+    ["600754","锦江酒店",1],
+    ["600755","厦门国贸",1],
+    ["600756","浪潮软件",1],
+    ["600757","长江传媒",1],
+    ["600758","辽宁能源",1],
+    ["600759","ST洲际",1],
+    ["600760","中航沈飞",1],
+    ["600761","安徽合力",1],
+    ["600763","通策医疗",1],
+    ["600764","中国海防",1],
+    ["600765","中航重机",1],
+    ["600768","富邦新材",1],
+    ["600769","祥龙电业",1],
+    ["600770","综艺股份",1],
+    ["600771","广誉远",1],
+    ["600773","西藏城投",1],
+    ["600774","汉商集团",1],
+    ["600775","南京熊猫",1],
+    ["600776","东方通信",1],
+    ["600777","新潮能源",1],
+    ["600778","友好集团",1],
+    ["600779","水井坊",1],
+    ["600780","通宝能源",1],
+    ["600782","新钢股份",1],
+    ["600783","鲁信创投",1],
+    ["600784","鲁银投资",1],
+    ["600785","新华百货",1],
+    ["600787","中储股份",1],
+    ["600789","鲁抗医药",1],
+    ["600790","轻纺城",1],
+    ["600791","京能置业",1],
+    ["600792","云煤能源",1],
+    ["600793","宜宾纸业",1],
+    ["600794","保税科技",1],
+    ["600795","国电电力",1],
+    ["600796","钱江生化",1],
+    ["600797","浙大网新",1],
+    ["600798","宁波海运",1],
+    ["600800","渤海化学",1],
+    ["600801","华新建材",1],
+    ["600802","福建水泥",1],
+    ["600803","新奥股份",1],
+    ["600805","悦达投资",1],
+    ["600807","济高发展",1],
+    ["600808","马钢股份",1],
+    ["600809","山西汾酒",1],
+    ["600810","神马股份",1],
+    ["600812","华北制药",1],
+    ["600814","杭州解百",1],
+    ["600815","厦工股份",1],
+    ["600816","建元信托",1],
+    ["600817","宇通重工",1],
+    ["600818","ST中路",1],
+    ["600819","耀皮玻璃",1],
+    ["600820","隧道股份",1],
+    ["600821","金开新能",1],
+    ["600822","上海物贸",1],
+    ["600824","益民集团",1],
+    ["600825","新华传媒",1],
+    ["600826","兰生股份",1],
+    ["600827","百联股份",1],
+    ["600828","茂业商业",1],
+    ["600829","人民同泰",1],
+    ["600830","香溢融通",1],
+    ["600831","广电网络",1],
+    ["600833","第一医药",1],
+    ["600834","申通地铁",1],
+    ["600835","上海机电",1],
+    ["600838","上海九百",1],
+    ["600839","四川长虹",1],
+    ["600841","动力新科",1],
+    ["600843","上工申贝",1],
+    ["600844","金煤科技",1],
+    ["600845","宝信软件",1],
+    ["600846","同济科技",1],
+    ["600847","万里股份",1],
+    ["600848","上海临港",1],
+    ["600850","电科数字",1],
+    ["600851","海欣股份",1],
+    ["600853","龙建股份",1],
+    ["600854","春兰股份",1],
+    ["600855","航天长峰",1],
+    ["600857","宁波中百",1],
+    ["600858","银座股份",1],
+    ["600859","王府井",1],
+    ["600860","京城股份",1],
+    ["600861","北京人力",1],
+    ["600862","中航高科",1],
+    ["600863","华能蒙电",1],
+    ["600864","哈投股份",1],
+    ["600865","百大集团",1],
+    ["600866","星湖科技",1],
+    ["600867","通化东宝",1],
+    ["600868","梅雁吉祥",1],
+    ["600869","远东股份",1],
+    ["600871","石化油服",1],
+    ["600872","中炬高新",1],
+    ["600873","梅花生物",1],
+    ["600874","创业环保",1],
+    ["600875","东方电气",1],
+    ["600876","凯盛新能",1],
+    ["600877","电科芯片",1],
+    ["600879","航天电子",1],
+    ["600880","博瑞传播",1],
+    ["600881","亚泰集团",1],
+    ["600882","妙可蓝多",1],
+    ["600883","博闻科技",1],
+    ["600884","杉杉股份",1],
+    ["600885","宏发股份",1],
+    ["600886","国投电力",1],
+    ["600887","伊利股份",1],
+    ["600888","新疆众和",1],
+    ["600889","*ST京化",1],
+    ["600892","大晟文化",1],
+    ["600893","航发动力",1],
+    ["600894","XD广日股",1],
+    ["600895","张江高科",1],
+    ["600897","厦门空港",1],
+    ["600900","长江电力",1],
+    ["600901","江苏金租",1],
+    ["600903","贵州燃气",1],
+    ["600905","三峡能源",1],
+    ["600906","财达证券",1],
+    ["600908","无锡银行",1],
+    ["600909","华安证券",1],
+    ["600916","中国黄金",1],
+    ["600917","重庆燃气",1],
+    ["600918","中泰证券",1],
+    ["600919","江苏银行",1],
+    ["600925","苏能股份",1],
+    ["600926","杭州银行",1],
+    ["600927","永安期货",1],
+    ["600928","西安银行",1],
+    ["600929","雪天盐业",1],
+    ["600930","华电新能",1],
+    ["600933","爱柯迪",1],
+    ["600935","华塑股份",1],
+    ["600936","北投科技",1],
+    ["600938","中国海油",1],
+    ["600939","重庆建工",1],
+    ["600941","中国移动",1],
+    ["600955","维远股份",1],
+    ["600956","新天绿能",1],
+    ["600958","东方证券",1],
+    ["600959","江苏有线",1],
+    ["600960","渤海汽车",1],
+    ["600961","株冶集团",1],
+    ["600962","国投中鲁",1],
+    ["600963","岳阳林纸",1],
+    ["600965","*ST福成",1],
+    ["600966","博汇纸业",1],
+    ["600967","内蒙一机",1],
+    ["600968","海油发展",1],
+    ["600969","郴电国际",1],
+    ["600970","中材国际",1],
+    ["600971","恒源煤电",1],
+    ["600973","宝胜股份",1],
+    ["600975","新五丰",1],
+    ["600976","健民集团",1],
+    ["600977","中国电影",1],
+    ["600979","广安爱众",1],
+    ["600980","北矿科技",1],
+    ["600981","苏豪汇鸿",1],
+    ["600982","宁波能源",1],
+    ["600983","惠而浦",1],
+    ["600984","建设机械",1],
+    ["600985","淮北矿业",1],
+    ["600986","浙文互联",1],
+    ["600987","航民股份",1],
+    ["600988","赤峰黄金",1],
+    ["600989","宝丰能源",1],
+    ["600990","四创电子",1],
+    ["600992","贵绳股份",1],
+    ["600993","马应龙",1],
+    ["600995","南网储能",1],
+    ["600996","贵广网络",1],
+    ["600997","开滦股份",1],
+    ["600998","九州通",1],
+    ["600999","招商证券",1],
+    ["601000","唐山港",1],
+    ["601001","晋控煤业",1],
+    ["601002","晋亿实业",1],
+    ["601003","柳钢股份",1],
+    ["601005","重庆钢铁",1],
+    ["601006","大秦铁路",1],
+    ["601007","金陵饭店",1],
+    ["601008","连云港",1],
+    ["601009","南京银行",1],
+    ["601010","ST文峰",1],
+    ["601011","宝泰隆",1],
+    ["601012","隆基绿能",1],
+    ["601015","陕西黑猫",1],
+    ["601016","节能风电",1],
+    ["601018","宁波港",1],
+    ["601019","山东出版",1],
+    ["601020","华钰矿业",1],
+    ["601021","春秋航空",1],
+    ["601022","宁波远洋",1],
+    ["601026","道生天合",1],
+    ["601033","永兴股份",1],
+    ["601038","一拖股份",1],
+    ["601058","赛轮轮胎",1],
+    ["601061","中信金属",1],
+    ["601065","江盐集团",1],
+    ["601066","中信建投",1],
+    ["601068","中铝国际",1],
+    ["601069","西部黄金",1],
+    ["601077","渝农商行",1],
+    ["601083","锦江航运",1],
+    ["601086","国芳集团",1],
+    ["601088","中国神华",1],
+    ["601089","福元医药",1],
+    ["601091","沈鼓集团",1],
+    ["601096","宏盛华源",1],
+    ["601098","中南传媒",1],
+    ["601099","太平洋",1],
+    ["601100","恒立液压",1],
+    ["601101","昊华能源",1],
+    ["601106","中国一重",1],
+    ["601107","四川成渝",1],
+    ["601108","财通证券",1],
+    ["601111","中国国航",1],
+    ["601112","振石股份",1],
+    ["601113","华鼎股份",1],
+    ["601116","三江购物",1],
+    ["601117","中国化学",1],
+    ["601118","海南橡胶",1],
+    ["601121","宝地矿业",1],
+    ["601123","马矿股份",1],
+    ["601126","四方股份",1],
+    ["601127","赛力斯",1],
+    ["601128","XD常熟银",1],
+    ["601133","柏诚股份",1],
+    ["601136","首创证券",1],
+    ["601137","博威合金",1],
+    ["601138","工业富联",1],
+    ["601139","深圳燃气",1],
+    ["601155","新城控股",1],
+    ["601156","东航物流",1],
+    ["601158","重庆水务",1],
+    ["601162","天风证券",1],
+    ["601163","三角轮胎",1],
+    ["601166","兴业银行",1],
+    ["601168","西部矿业",1],
+    ["601169","北京银行",1],
+    ["601177","杭齿前进",1],
+    ["601179","中国西电",1],
+    ["601186","中国铁建",1],
+    ["601187","厦门银行",1],
+    ["601188","龙江交通",1],
+    ["601199","江南水务",1],
+    ["601200","上海环境",1],
+    ["601208","东材科技",1],
+    ["601211","国泰海通",1],
+    ["601212","白银有色",1],
+    ["601216","君正集团",1],
+    ["601218","吉鑫科技",1],
+    ["601222","林洋能源",1],
+    ["601225","陕西煤业",1],
+    ["601226","华电科工",1],
+    ["601228","广州港",1],
+    ["601229","上海银行",1],
+    ["601231","环旭电子",1],
+    ["601233","桐昆股份",1],
+    ["601236","红塔证券",1],
+    ["601238","广汽集团",1],
+    ["601279","英利汽车",1],
+    ["601288","农业银行",1],
+    ["601298","青岛港",1],
+    ["601311","骆驼股份",1],
+    ["601318","中国平安",1],
+    ["601319","中国人保",1],
+    ["601326","秦港股份",1],
+    ["601328","交通银行",1],
+    ["601330","绿色动力",1],
+    ["601333","广深铁路",1],
+    ["601336","新华保险",1],
+    ["601339","百隆东方",1],
+    ["601360","三六零",1],
+    ["601366","利群股份",1],
+    ["601368","绿城水务",1],
+    ["601369","陕鼓动力",1],
+    ["601375","中原证券",1],
+    ["601377","兴业证券",1],
+    ["601388","怡球资源",1],
+    ["601390","中国中铁",1],
+    ["601398","工商银行",1],
+    ["601399","国机重装",1],
+    ["601456","国联民生",1],
+    ["601500","通用股份",1],
+    ["601512","中新集团",1],
+    ["601515","衢州东峰",1],
+    ["601518","吉林高速",1],
+    ["601519","大智慧",1],
+    ["601528","瑞丰银行",1],
+    ["601555","东吴证券",1],
+    ["601566","九牧王",1],
+    ["601567","三星电气",1],
+    ["601568","北元化工",1],
+    ["601577","长沙银行",1],
+    ["601579","会稽山",1],
+    ["601588","北辰实业",1],
+    ["601595","上海电影",1],
+    ["601598","中国外运",1],
+    ["601599","浙文影业",1],
+    ["601600","中国铝业",1],
+    ["601601","中国太保",1],
+    ["601606","长城军工",1],
+    ["601607","上海医药",1],
+    ["601608","中信重工",1],
+    ["601609","金田股份",1],
+    ["601611","中国核建",1],
+    ["601615","明阳智能",1],
+    ["601616","广电电气",1],
+    ["601618","中国中冶",1],
+    ["601619","嘉泽新能",1],
+    ["601628","中国人寿",1],
+    ["601633","长城汽车",1],
+    ["601636","旗滨集团",1],
+    ["601658","邮储银行",1],
+    ["601665","齐鲁银行",1],
+    ["601666","平煤股份",1],
+    ["601668","中国建筑",1],
+    ["601669","中国电建",1],
+    ["601677","明泰铝业",1],
+    ["601678","滨化股份",1],
+    ["601686","友发集团",1],
+    ["601688","华泰证券",1],
+    ["601689","拓普集团",1],
+    ["601696","中银证券",1],
+    ["601698","中国卫通",1],
+    ["601699","潞安环能",1],
+    ["601700","风范股份",1],
+    ["601702","华峰铝业",1],
+    ["601717","中创智领",1],
+    ["601718","ST际华",1],
+    ["601727","上海电气",1],
+    ["601728","中国电信",1],
+    ["601766","中国中车",1],
+    ["601777","千里科技",1],
+    ["601778","晶科科技",1],
+    ["601788","光大证券",1],
+    ["601789","宁波建工",1],
+    ["601798","蓝科高新",1],
+    ["601799","星宇股份",1],
+    ["601800","中国交建",1],
+    ["601801","皖新传媒",1],
+    ["601808","中海油服",1],
+    ["601811","新华文轩",1],
+    ["601816","京沪高铁",1],
+    ["601818","光大银行",1],
+    ["601825","沪农商行",1],
+    ["601827","三峰环境",1],
+    ["601828","美凯龙",1],
+    ["601838","成都银行",1],
+    ["601857","中国石油",1],
+    ["601858","中国科传",1],
+    ["601860","紫金银行",1],
+    ["601865","福莱特",1],
+    ["601866","中远海发",1],
+    ["601868","中国能建",1],
+    ["601869","长飞光纤",1],
+    ["601872","招商轮船",1],
+    ["601877","正泰电器",1],
+    ["601878","浙商证券",1],
+    ["601880","辽港股份",1],
+    ["601881","中国银河",1],
+    ["601882","海天精工",1],
+    ["601886","江河集团",1],
+    ["601888","中国中免",1],
+    ["601890","亚星锚链",1],
+    ["601898","中煤能源",1],
+    ["601899","紫金矿业",1],
+    ["601900","南方传媒",1],
+    ["601901","方正证券",1],
+    ["601908","京运通",1],
+    ["601916","浙商银行",1],
+    ["601918","新集能源",1],
+    ["601919","中远海控",1],
+    ["601921","浙版传媒",1],
+    ["601928","凤凰传媒",1],
+    ["601929","吉视传媒",1],
+    ["601933","永辉超市",1],
+    ["601939","建设银行",1],
+    ["601949","中国出版",1],
+    ["601952","苏垦农发",1],
+    ["601956","东贝集团",1],
+    ["601958","金钼股份",1],
+    ["601963","重庆银行",1],
+    ["601965","中国汽研",1],
+    ["601966","玲珑轮胎",1],
+    ["601968","宝钢包装",1],
+    ["601969","海南矿业",1],
+    ["601975","招商南油",1],
+    ["601985","中国核电",1],
+    ["601988","中国银行",1],
+    ["601990","南京证券",1],
+    ["601991","大唐发电",1],
+    ["601992","金隅集团",1],
+    ["601995","中金公司",1],
+    ["601996","丰林集团",1],
+    ["601997","贵阳银行",1],
+    ["601998","中信银行",1],
+    ["601999","出版传媒",1],
+    ["603000","人民网",1],
+    ["603001","奥康国际",1],
+    ["603002","宏昌电子",1],
+    ["603004","鼎龙科技",1],
+    ["603005","晶方科技",1],
+    ["603006","联明股份",1],
+    ["603007","顺景科技",1],
+    ["603008","ST喜临门",1],
+    ["603009","北特科技",1],
+    ["603010","万盛股份",1],
+    ["603011","合锻智能",1],
+    ["603012","创力集团",1],
+    ["603013","亚普股份",1],
+    ["603014","威高血净",1],
+    ["603015","弘讯科技",1],
+    ["603016","新宏泰",1],
+    ["603017","中衡设计",1],
+    ["603018","华设集团",1],
+    ["603019","中科曙光",1],
+    ["603020","爱普股份",1],
+    ["603021","*ST华鹏",1],
+    ["603022","新通联",1],
+    ["603023","威帝股份",1],
+    ["603025","大豪科技",1],
+    ["603026","石大胜华",1],
+    ["603027","千禾味业",1],
+    ["603028","赛福天",1],
+    ["603029","天鹅股份",1],
+    ["603030","全筑股份",1],
+    ["603031","安孚科技",1],
+    ["603032","德新科技",1],
+    ["603033","三维股份",1],
+    ["603035","常熟汽饰",1],
+    ["603036","如通股份",1],
+    ["603037","凯众股份",1],
+    ["603038","华立股份",1],
+    ["603039","泛微网络",1],
+    ["603040","新坐标",1],
+    ["603041","美思德",1],
+    ["603042","华脉科技",1],
+    ["603043","广州酒家",1],
+    ["603045","福达合金",1],
+    ["603048","浙江黎明",1],
+    ["603049","中策橡胶",1],
+    ["603050","科林电气",1],
+    ["603051","鹿山新材",1],
+    ["603052","可川科技",1],
+    ["603053","成都燃气",1],
+    ["603055","台华新材",1],
+    ["603057","紫燕食品",1],
+    ["603058","永吉股份",1],
+    ["603059","倍加洁",1],
+    ["603060","国检集团",1],
+    ["603061","金海通",1],
+    ["603062","麦加芯彩",1],
+    ["603063","禾望电气",1],
+    ["603065","宿迁联盛",1],
+    ["603066","音飞储存",1],
+    ["603067","振华股份",1],
+    ["603068","博通集成",1],
+    ["603069","海汽集团",1],
+    ["603070","万控智造",1],
+    ["603071","物产环能",1],
+    ["603072","天和磁材",1],
+    ["603073","彩蝶实业",1],
+    ["603075","热威股份",1],
+    ["603076","乐惠国际",1],
+    ["603077","和邦生物",1],
+    ["603078","江化微",1],
+    ["603079","圣达生物",1],
+    ["603080","新疆火炬",1],
+    ["603081","大丰实业",1],
+    ["603082","北自科技",1],
+    ["603083","剑桥科技",1],
+    ["603085","天成自控",1],
+    ["603086","先达股份",1],
+    ["603087","甘李药业",1],
+    ["603088","宁波精达",1],
+    ["603089","正裕工业",1],
+    ["603090","宏盛股份",1],
+    ["603091","众鑫股份",1],
+    ["603092","德力佳",1],
+    ["603093","南华期货",1],
+    ["603095","越剑智能",1],
+    ["603096","新经典",1],
+    ["603097","江苏华辰",1],
+    ["603098","森特股份",1],
+    ["603099","长白山",1],
+    ["603100","川仪股份",1],
+    ["603101","汇嘉时代",1],
+    ["603102","百合股份",1],
+    ["603103","横店影视",1],
+    ["603105","芯能科技",1],
+    ["603106","恒银科技",1],
+    ["603107","上海汽配",1],
+    ["603108","润达医疗",1],
+    ["603109","神驰机电",1],
+    ["603110","东方材料",1],
+    ["603111","康尼机电",1],
+    ["603112","华翔股份",1],
+    ["603113","金能科技",1],
+    ["603115","海星股份",1],
+    ["603116","红蜻蜓",1],
+    ["603117","万林物流",1],
+    ["603118","共进股份",1],
+    ["603119","浙江荣泰",1],
+    ["603120","肯特催化",1],
+    ["603121","华培动力",1],
+    ["603122","合富中国",1],
+    ["603123","翠微股份",1],
+    ["603124","江南新材",1],
+    ["603125","常青科技",1],
+    ["603126","中材节能",1],
+    ["603127","昭衍新药",1],
+    ["603128","华贸物流",1],
+    ["603129","春风动力",1],
+    ["603130","云中马",1],
+    ["603131","上海沪工",1],
+    ["603132","金徽股份",1],
+    ["603135","中重科技",1],
+    ["603136","天目湖",1],
+    ["603137","恒尚节能",1],
+    ["603138","海量数据",1],
+    ["603139","康惠股份",1],
+    ["603150","万朗磁塑",1],
+    ["603151","邦基科技",1],
+    ["603153","上海建科",1],
+    ["603155","新亚强",1],
+    ["603156","养元饮品",1],
+    ["603158","腾龙股份",1],
+    ["603159","上海亚虹",1],
+    ["603160","汇顶科技",1],
+    ["603161","科华控股",1],
+    ["603162","海通发展",1],
+    ["603163","圣晖集成",1],
+    ["603165","荣晟环保",1],
+    ["603166","福达股份",1],
+    ["603167","渤海轮渡",1],
+    ["603168","莎普爱思",1],
+    ["603169","兰石重装",1],
+    ["603170","宝立食品",1],
+    ["603171","税友股份",1],
+    ["603172","万丰股份",1],
+    ["603173","福斯达",1],
+    ["603175","超颖电子",1],
+    ["603176","汇通集团",1],
+    ["603177","德创环保",1],
+    ["603178","圣龙股份",1],
+    ["603179","新泉股份",1],
+    ["603180","金牌家居",1],
+    ["603181","皇马科技",1],
+    ["603182","嘉华股份",1],
+    ["603183","建研院",1],
+    ["603185","弘元绿能",1],
+    ["603186","华正新材",1],
+    ["603187","海容冷链",1],
+    ["603188","亚邦股份",1],
+    ["603189","*ST网达",1],
+    ["603190","亚通精工",1],
+    ["603191","望变电气",1],
+    ["603192","汇得科技",1],
+    ["603193","润本股份",1],
+    ["603194","中力股份",1],
+    ["603195","公牛集团",1],
+    ["603196","璞源材料",1],
+    ["603197","保隆科技",1],
+    ["603198","迎驾贡酒",1],
+    ["603199","九华旅游",1],
+    ["603200","上海洗霸",1],
+    ["603201","常润股份",1],
+    ["603202","天有为",1],
+    ["603203","快克智能",1],
+    ["603205","健尔康",1],
+    ["603206","嘉环科技",1],
+    ["603207","小方制药",1],
+    ["603208","江山欧派",1],
+    ["603209","兴通股份",1],
+    ["603210","泰鸿万立",1],
+    ["603211","晋拓股份",1],
+    ["603212","赛伍技术",1],
+    ["603213","镇洋发展",1],
+    ["603214","爱婴室",1],
+    ["603215","比依股份",1],
+    ["603216","梦天家居",1],
+    ["603217","元利科技",1],
+    ["603218","日月股份",1],
+    ["603219","富佳股份",1],
+    ["603220","中贝通信",1],
+    ["603221","爱丽家居",1],
+    ["603222","济民健康",1],
+    ["603223","恒通股份",1],
+    ["603225","新凤鸣",1],
+    ["603226","菲林格尔",1],
+    ["603227","雪峰科技",1],
+    ["603228","景旺电子",1],
+    ["603229","奥翔药业",1],
+    ["603230","内蒙新华",1],
+    ["603231","索宝蛋白",1],
+    ["603232","格尔软件",1],
+    ["603233","大参林",1],
+    ["603235","天新药业",1],
+    ["603236","移远通信",1],
+    ["603237","五芳斋",1],
+    ["603238","诺邦股份",1],
+    ["603239","浙江仙通",1],
+    ["603248","锡华科技",1],
+    ["603255","鼎际得",1],
+    ["603256","宏和科技",1],
+    ["603257","中国瑞林",1],
+    ["603258","电魂网络",1],
+    ["603259","药明康德",1],
+    ["603260","合盛硅业",1],
+    ["603261","立航科技",1],
+    ["603262","技源集团",1],
+    ["603266","天龙股份",1],
+    ["603267","鸿远电子",1],
+    ["603268","松发股份",1],
+    ["603269","海鸥股份",1],
+    ["603270","金帝股份",1],
+    ["603271","永杰新材",1],
+    ["603272","*ST联翔",1],
+    ["603273","天元智能",1],
+    ["603275","众辰科技",1],
+    ["603276","恒兴新材",1],
+    ["603277","银都股份",1],
+    ["603278","大业股份",1],
+    ["603279","景津装备",1],
+    ["603280","南方路机",1],
+    ["603281","江瀚新材",1],
+    ["603282","亚光股份",1],
+    ["603283","赛腾股份",1],
+    ["603284","林平发展",1],
+    ["603285","键邦股份",1],
+    ["603286","日盈电子",1],
+    ["603288","海天味业",1],
+    ["603289","泰瑞机器",1],
+    ["603290","斯达半导",1],
+    ["603291","联合水务",1],
+    ["603293","埃泰克",1],
+    ["603296","华勤技术",1],
+    ["603297","永新光学",1],
+    ["603298","杭叉集团",1],
+    ["603299","苏盐井神",1],
+    ["603300","海南华铁",1],
+    ["603301","振德医疗",1],
+    ["603303","得邦照明",1],
+    ["603305","旭升集团",1],
+    ["603306","华懋科技",1],
+    ["603307","扬州金泉",1],
+    ["603308","应流股份",1],
+    ["603309","维力医疗",1],
+    ["603310","巍华新材",1],
+    ["603311","金海高科",1],
+    ["603312","西典新能",1],
+    ["603313","梦百合",1],
+    ["603315","福鞍股份",1],
+    ["603316","诚邦股份",1],
+    ["603317","天味食品",1],
+    ["603318","水发燃气",1],
+    ["603319","美湖股份",1],
+    ["603320","迪贝电气",1],
+    ["603321","梅轮电梯",1],
+    ["603322","超讯科技",1],
+    ["603323","苏农银行",1],
+    ["603324","盛剑科技",1],
+    ["603325","博隆技术",1],
+    ["603326","我乐家居",1],
+    ["603327","福蓉科技",1],
+    ["603328","依顿电子",1],
+    ["603329","上海雅仕",1],
+    ["603330","天洋新材",1],
+    ["603331","百达精工",1],
+    ["603332","苏州龙杰",1],
+    ["603333","福华尚纬",1],
+    ["603334","丰倍生物",1],
+    ["603335","迪生力",1],
+    ["603336","宏辉果蔬",1],
+    ["603337","杰克科技",1],
+    ["603338","浙江鼎力",1],
+    ["603339","四方科技",1],
+    ["603341","龙旗科技",1],
+    ["603344","星德胜",1],
+    ["603345","安井食品",1],
+    ["603348","文灿股份",1],
+    ["603350","安乃达",1],
+    ["603351","威尔药业",1],
+    ["603352","至信股份",1],
+    ["603353","和顺石油",1],
+    ["603355","莱克电气",1],
+    ["603356","华菱精工",1],
+    ["603357","设计总院",1],
+    ["603358","华达科技",1],
+    ["603359","*ST东珠",1],
+    ["603360","百傲化学",1],
+    ["603363","傲农生物",1],
+    ["603365","水星家纺",1],
+    ["603366","日出东方",1],
+    ["603367","辰欣药业",1],
+    ["603368","柳药集团",1],
+    ["603369","今世缘",1],
+    ["603370","华新精科",1],
+    ["603373","安邦护卫",1],
+    ["603375","盛景微",1],
+    ["603376","大明电子",1],
+    ["603377","ST东时",1],
+    ["603378","*ST亚士",1],
+    ["603379","三美股份",1],
+    ["603380","易德龙",1],
+    ["603381","永臻股份",1],
+    ["603382","海阳科技",1],
+    ["603383","顶点软件",1],
+    ["603385","惠达卫浴",1],
+    ["603386","骏亚科技",1],
+    ["603387","基蛋生物",1],
+    ["603389","亚振家居",1],
+    ["603390","通达电气",1],
+    ["603391","力聚热能",1],
+    ["603392","万泰生物",1],
+    ["603393","新天然气",1],
+    ["603395","红四方",1],
+    ["603396","金辰股份",1],
+    ["603398","*ST沐邦",1],
+    ["603399","永杉锂业",1],
+    ["603400","华之杰",1],
+    ["603402","陕西旅游",1],
+    ["603406","天富龙",1],
+    ["603407","长裕集团",1],
+    ["603408","建霖家居",1],
+    ["603409","汇通控股",1],
+    ["603416","信捷电气",1],
+    ["603418","友升股份",1],
+    ["603421","鼎信通讯",1],
+    ["603429","*ST集友",1],
+    ["603435","嘉德利",1],
+    ["603439","三力制药",1],
+    ["603444","XD吉比特",1],
+    ["603448","天博智能",1],
+    ["603456","九洲药业",1],
+    ["603458","勘设股份",1],
+    ["603459","红板科技",1],
+    ["603466","风语筑",1],
+    ["603468","津富士达",1],
+    ["603477","巨星农牧",1],
+    ["603486","科沃斯",1],
+    ["603488","展鹏科技",1],
+    ["603489","八方股份",1],
+    ["603496","恒为科技",1],
+    ["603499","翔港科技",1],
+    ["603500","祥和实业",1],
+    ["603501","豪威集团",1],
+    ["603505","金石资源",1],
+    ["603506","南都物业",1],
+    ["603507","振江股份",1],
+    ["603508","思维列控",1],
+    ["603511","爱慕股份",1],
+    ["603515","欧普照明",1],
+    ["603516","淳中科技",1],
+    ["603517","绝味食品",1],
+    ["603518","锦泓集团",1],
+    ["603519","立霸股份",1],
+    ["603520","司太立",1],
+    ["603527","众源新材",1],
+    ["603528","多伦科技",1],
+    ["603529","爱玛科技",1],
+    ["603530","神马电力",1],
+    ["603533","掌阅科技",1],
+    ["603535","嘉诚国际",1],
+    ["603536","惠发食品",1],
+    ["603538","美诺华",1],
+    ["603551","奥普科技",1],
+    ["603556","海兴电力",1],
+    ["603557","*ST起步",1],
+    ["603558","健盛集团",1],
+    ["603559","中通国脉",1],
+    ["603565","中谷物流",1],
+    ["603566","普莱柯",1],
+    ["603567","珍宝岛",1],
+    ["603568","伟明环保",1],
+    ["603569","长久物流",1],
+    ["603577","汇金通",1],
+    ["603578","三星新材",1],
+    ["603579","荣泰健康",1],
+    ["603580","艾艾精工",1],
+    ["603583","捷昌驱动",1],
+    ["603585","苏利股份",1],
+    ["603586","金麒麟",1],
+    ["603587","地素时尚",1],
+    ["603588","高能时代",1],
+    ["603589","口子窖",1],
+    ["603590","康辰药业",1],
+    ["603595","ST东尼",1],
+    ["603596","伯特利",1],
+    ["603598","引力传媒",1],
+    ["603599","广信股份",1],
+    ["603600","永艺股份",1],
+    ["603601","再升科技",1],
+    ["603602","纵横通信",1],
+    ["603605","珀莱雅",1],
+    ["603606","东方电缆",1],
+    ["603607","京华激光",1],
+    ["603608","天创股份",1],
+    ["603609","禾丰股份",1],
+    ["603610","麒盛科技",1],
+    ["603611","诺力股份",1],
+    ["603612","索通发展",1],
+    ["603613","国联股份",1],
+    ["603615","茶花股份",1],
+    ["603616","韩建河山",1],
+    ["603617","君禾股份",1],
+    ["603618","杭电股份",1],
+    ["603619","中曼石油",1],
+    ["603626","科森科技",1],
+    ["603628","清源股份",1],
+    ["603629","利通电子",1],
+    ["603630","拉芳家化",1],
+    ["603633","徕木股份",1],
+    ["603636","南威软件",1],
+    ["603637","镇海股份",1],
+    ["603638","艾迪精密",1],
+    ["603639","海利尔",1],
+    ["603648","畅联股份",1],
+    ["603650","彤程新材",1],
+    ["603655","朗博科技",1],
+    ["603656","泰禾智能",1],
+    ["603657","春光科技",1],
+    ["603658","安图生物",1],
+    ["603659","璞泰来",1],
+    ["603660","苏州科达",1],
+    ["603661","恒林股份",1],
+    ["603662","柯力传感",1],
+    ["603663","三祥新材",1],
+    ["603665","康隆达",1],
+    ["603666","亿嘉和",1],
+    ["603667","五洲新春",1],
+    ["603668","天马科技",1],
+    ["603669","灵康药业",1],
+    ["603676","卫信康",1],
+    ["603677","奇精机械",1],
+    ["603678","火炬电子",1],
+    ["603679","华体科技",1],
+    ["603680","今创集团",1],
+    ["603681","永冠新材",1],
+    ["603682","锦和商管",1],
+    ["603683","晶华新材",1],
+    ["603685","晨丰科技",1],
+    ["603686","福龙马",1],
+    ["603687","大胜达",1],
+    ["603688","石英股份",1],
+    ["603689","皖天然气",1],
+    ["603690","至纯科技",1],
+    ["603693","江苏新能",1],
+    ["603696","安记食品",1],
+    ["603697","有友食品",1],
+    ["603698","航天工程",1],
+    ["603699","纽威股份",1],
+    ["603700","宁水集团",1],
+    ["603701","德宏股份",1],
+    ["603703","盛洋科技",1],
+    ["603706","东方环宇",1],
+    ["603707","健友股份",1],
+    ["603708","家家悦",1],
+    ["603709","中源家居",1],
+    ["603711","香飘飘",1],
+    ["603712","七一二",1],
+    ["603713","密尔克卫",1],
+    ["603716","塞力医疗",1],
+    ["603717","天域生物",1],
+    ["603718","*ST海利",1],
+    ["603719","良品铺子",1],
+    ["603721","中广天择",1],
+    ["603722","阿科力",1],
+    ["603725","天安新材",1],
+    ["603726","朗迪集团",1],
+    ["603727","博迈科",1],
+    ["603728","鸣志电器",1],
+    ["603729","ST龙韵",1],
+    ["603730","岱美股份",1],
+    ["603733","仙鹤股份",1],
+    ["603737","三棵树",1],
+    ["603738","泰晶科技",1],
+    ["603739","蔚蓝生物",1],
+    ["603755","日辰股份",1],
+    ["603757","大元泵业",1],
+    ["603758","秦安股份",1],
+    ["603759","海天股份",1],
+    ["603766","隆鑫通用",1],
+    ["603767","中马传动",1],
+    ["603768","常青股份",1],
+    ["603773","沃格光电",1],
+    ["603776","永安行",1],
+    ["603777","来伊份",1],
+    ["603778","国晟科技",1],
+    ["603779","威龙股份",1],
+    ["603786","科博达",1],
+    ["603787","新日股份",1],
+    ["603788","宁波高发",1],
+    ["603789","ST星农",1],
+    ["603790","雅运股份",1],
+    ["603797","联泰环保",1],
+    ["603798","康普顿",1],
+    ["603799","华友钴业",1],
+    ["603800","洪田股份",1],
+    ["603801","志邦家居",1],
+    ["603803","瑞斯康达",1],
+    ["603806","福斯特",1],
+    ["603808","歌力思",1],
+    ["603809","豪能股份",1],
+    ["603810","丰山集团",1],
+    ["603811","诚意药业",1],
+    ["603813","原尚股份",1],
+    ["603815","交建股份",1],
+    ["603816","顾家家居",1],
+    ["603817","海峡环保",1],
+    ["603818","曲美家居",1],
+    ["603819","神力股份",1],
+    ["603822","ST嘉澳",1],
+    ["603823","百合花",1],
+    ["603825","ST华扬",1],
+    ["603826","坤彩科技",1],
+    ["603828","*ST利达",1],
+    ["603829","洛凯股份",1],
+    ["603833","欧派家居",1],
+    ["603836","海程邦达",1],
+    ["603838","四通股份",1],
+    ["603839","安正时尚",1],
+    ["603843","*ST正平",1],
+    ["603848","好太太",1],
+    ["603855","华荣股份",1],
+    ["603856","东宏股份",1],
+    ["603858","步长制药",1],
+    ["603859","能科科技",1],
+    ["603860","中公高科",1],
+    ["603861","白云电器",1],
+    ["603863","松炀资源",1],
+    ["603866","桃李面包",1],
+    ["603867","新化股份",1],
+    ["603868","飞科电器",1],
+    ["603869","ST智知",1],
+    ["603871","嘉友国际",1],
+    ["603876","鼎胜新材",1],
+    ["603877","太平鸟",1],
+    ["603878","武进不锈",1],
+    ["603879","永悦科技",1],
+    ["603880","南卫股份",1],
+    ["603881","数据港",1],
+    ["603882","金域医学",1],
+    ["603883","老百姓",1],
+    ["603885","吉祥航空",1],
+    ["603886","元祖股份",1],
+    ["603887","城地香江",1],
+    ["603888","新华网",1],
+    ["603889","新澳股份",1],
+    ["603890","春秋电子",1],
+    ["603893","瑞芯微",1],
+    ["603895","天永智能",1],
+    ["603896","寿仙谷",1],
+    ["603897","长城科技",1],
+    ["603898","好莱客",1],
+    ["603899","晨光股份",1],
+    ["603900","莱绅通灵",1],
+    ["603901","永创智能",1],
+    ["603903","中持股份",1],
+    ["603906","龙蟠科技",1],
+    ["603908","牧高笛",1],
+    ["603909","建发合诚",1],
+    ["603912","佳力图",1],
+    ["603915","国茂股份",1],
+    ["603916","苏博特",1],
+    ["603917","合力科技",1],
+    ["603918","金桥信息",1],
+    ["603919","金徽酒",1],
+    ["603920","世运电路",1],
+    ["603922","ST金鸿顺",1],
+    ["603926","铁流股份",1],
+    ["603927","中科软",1],
+    ["603928","兴业股份",1],
+    ["603929","亚翔集成",1],
+    ["603931","格林达",1],
+    ["603933","睿能科技",1],
+    ["603936","博敏电子",1],
+    ["603937","丽岛新材",1],
+    ["603938","三孚股份",1],
+    ["603939","益丰药房",1],
+    ["603948","建业股份",1],
+    ["603949","雪龙集团",1],
+    ["603950","长源东谷",1],
+    ["603955","大千生态",1],
+    ["603956","威派格",1],
+    ["603958","哈森股份",1],
+    ["603959","ST百利",1],
+    ["603960","克来机电",1],
+    ["603966","法兰泰克",1],
+    ["603967","中创物流",1],
+    ["603968","醋化股份",1],
+    ["603969","银龙股份",1],
+    ["603970","中农立华",1],
+    ["603976","正川股份",1],
+    ["603977","国泰集团",1],
+    ["603978","深圳新星",1],
+    ["603979","金诚信",1],
+    ["603980","吉华集团",1],
+    ["603982","泉峰汽车",1],
+    ["603983","丸美生物",1],
+    ["603985","恒润股份",1],
+    ["603986","兆易创新",1],
+    ["603987","康德莱",1],
+    ["603988","中电电机",1],
+    ["603989","艾华集团",1],
+    ["603990","麦迪科技",1],
+    ["603991","领先股份",1],
+    ["603992","松霖科技",1],
+    ["603993","洛阳钼业",1],
+    ["603995","甬金股份",1],
+    ["603997","继峰股份",1],
+    ["603998","方盛制药",1],
+    ["603999","读者传媒",1],
+    ["605001","威奥股份",1],
+    ["605003","众望布艺",1],
+    ["605005","合兴股份",1],
+    ["605006","山东玻纤",1],
+    ["605007","五洲特纸",1],
+    ["605008","长鸿高科",1],
+    ["605009","豪悦护理",1],
+    ["605011","杭州热电",1],
+    ["605016","百龙创园",1],
+    ["605018","长华集团",1],
+    ["605020","永和股份",1],
+    ["605028","世茂能源",1],
+    ["605033","美邦股份",1],
+    ["605050","福然德",1],
+    ["605055","迎丰股份",1],
+    ["605056","咸亨国际",1],
+    ["605058","澳弘电子",1],
+    ["605060","联德股份",1],
+    ["605066","天正电气",1],
+    ["605068","明新旭腾",1],
+    ["605069","正和生态",1],
+    ["605077","华康股份",1],
+    ["605080","浙江自然",1],
+    ["605086","龙高股份",1],
+    ["605088","冠盛股份",1],
+    ["605089","味知香",1],
+    ["605090","九丰能源",1],
+    ["605098","行动教育",1],
+    ["605099","共创草坪",1],
+    ["605100","华丰股份",1],
+    ["605108","同庆楼",1],
+    ["605111","新洁能",1],
+    ["605116","奥锐特",1],
+    ["605117","德业股份",1],
+    ["605118","力鼎光电",1],
+    ["605122","四方新材",1],
+    ["605123","派克新材",1],
+    ["605128","上海沿浦",1],
+    ["605133","嵘泰股份",1],
+    ["605136","丽人丽妆",1],
+    ["605138","盛泰集团",1],
+    ["605151","西上海",1],
+    ["605155","西大门",1],
+    ["605158","华达新材",1],
+    ["605162","新中港",1],
+    ["605166","聚合顺",1],
+    ["605167","利柏特",1],
+    ["605168","三人行",1],
+    ["605169","洪通燃气",1],
+    ["605177","东亚药业",1],
+    ["605178","时空科技",1],
+    ["605179","一鸣食品",1],
+    ["605180","华生科技",1],
+    ["605183","确成股份",1],
+    ["605186","健麾信息",1],
+    ["605188","国光连锁",1],
+    ["605189","富春染织",1],
+    ["605196","华通线缆",1],
+    ["605198","安德利",1],
+    ["605199","ST葫芦娃",1],
+    ["605208","永茂泰",1],
+    ["605218","伟时电子",1],
+    ["605222","起帆电缆",1],
+    ["605228","神通科技",1],
+    ["605255","天普股份",1],
+    ["605258","协和电子",1],
+    ["605259","绿田机械",1],
+    ["605266","健之佳",1],
+    ["605268","王力安防",1],
+    ["605277","新亚电子",1],
+    ["605286","同力天启",1],
+    ["605287","德才股份",1],
+    ["605288","凯迪股份",1],
+    ["605289","罗曼股份",1],
+    ["605296","神农集团",1],
+    ["605298","必得科技",1],
+    ["605299","舒华体育",1],
+    ["605300","佳禾食品",1],
+    ["605303","园林股份",1],
+    ["605305","中际联合",1],
+    ["605318","法狮龙",1],
+    ["605319","无锡振华",1],
+    ["605333","沪光股份",1],
+    ["605336","*ST帅电",1],
+    ["605337","李子园",1],
+    ["605338","巴比食品",1],
+    ["605339","南侨食品",1],
+    ["605358","立昂微",1],
+    ["605365","立达信",1],
+    ["605366","宏柏新材",1],
+    ["605368","蓝天燃气",1],
+    ["605369","拱东医疗",1],
+    ["605376","博迁新材",1],
+    ["605377","华旺科技",1],
+    ["605378","野马电池",1],
+    ["605388","均瑶健康",1],
+    ["605389","长龄液压",1],
+    ["605398","新炬网络",1],
+    ["605399","晨光新材",1],
+    ["605488","福莱新材",1],
+    ["605499","东鹏饮料",1],
+    ["605500","森林包装",1],
+    ["605507","国邦医药",1],
+    ["605555","德昌股份",1],
+    ["605566","福莱蒽特",1],
+    ["605567","春雪食品",1],
+    ["605577","龙版传媒",1],
+    ["605580","恒盛能源",1],
+    ["605588","冠石科技",1],
+    ["605589","圣泉集团",1],
+    ["605598","上海港湾",1],
+    ["605599","菜百股份",1],
+    ["688001","华兴源创",1],
+    ["688002","睿创微纳",1],
+    ["688003","天准科技",1],
+    ["688004","博汇科技",1],
+    ["688005","容百科技",1],
+    ["688006","杭可科技",1],
+    ["688007","光峰科技",1],
+    ["688008","澜起科技",1],
+    ["688009","中国通号",1],
+    ["688010","福光股份",1],
+    ["688011","新光光电",1],
+    ["688012","中微公司",1],
+    ["688013","天臣医疗",1],
+    ["688015","交控科技",1],
+    ["688016","心脉医疗",1],
+    ["688017","绿的谐波",1],
+    ["688018","乐鑫科技",1],
+    ["688019","安集科技",1],
+    ["688020","方邦股份",1],
+    ["688021","奥福科技",1],
+    ["688022","ST瀚川",1],
+    ["688023","安恒信息",1],
+    ["688025","杰普特",1],
+    ["688026","洁特生物",1],
+    ["688027","国盾量子",1],
+    ["688028","沃尔德",1],
+    ["688029","南微医学",1],
+    ["688030","山石网科",1],
+    ["688031","星环科技",1],
+    ["688032","禾迈股份",1],
+    ["688033","*ST天宜",1],
+    ["688035","德邦科技",1],
+    ["688036","传音控股",1],
+    ["688037","芯源微",1],
+    ["688038","中科通达",1],
+    ["688039","当虹科技",1],
+    ["688041","海光信息",1],
+    ["688045","必易微",1],
+    ["688046","药康生物",1],
+    ["688047","龙芯中科",1],
+    ["688048","长光华芯",1],
+    ["688049","炬芯科技",1],
+    ["688050","爱博医疗",1],
+    ["688051","佳华科技",1],
+    ["688052","纳芯微",1],
+    ["688053","思科瑞",1],
+    ["688055","龙腾光电",1],
+    ["688056","莱伯泰科",1],
+    ["688057","金达莱",1],
+    ["688058","宝兰德",1],
+    ["688059","华锐精密",1],
+    ["688060","云涌科技",1],
+    ["688061","灿瑞科技",1],
+    ["688062","迈威生物",1],
+    ["688063","派能科技",1],
+    ["688065","凯赛生物",1],
+    ["688066","*ST航图",1],
+    ["688067","爱威科技",1],
+    ["688068","热景生物",1],
+    ["688069","德林海",1],
+    ["688070","纵横股份",1],
+    ["688071","华依科技",1],
+    ["688072","拓荆科技",1],
+    ["688073","毕得医药",1],
+    ["688075","安旭生物",1],
+    ["688076","ST诺泰",1],
+    ["688077","大地熊",1],
+    ["688078","龙软科技",1],
+    ["688079","美迪凯",1],
+    ["688080","映翰通",1],
+    ["688081","兴图新科",1],
+    ["688082","盛美上海",1],
+    ["688083","中望软件",1],
+    ["688084","晶品特装",1],
+    ["688085","三友医疗",1],
+    ["688087","英科再生",1],
+    ["688088","虹软科技",1],
+    ["688089","ST嘉必优",1],
+    ["688090","瑞松科技",1],
+    ["688091","上海谊众",1],
+    ["688092","爱科科技",1],
+    ["688093","世华科技",1],
+    ["688095","福昕软件",1],
+    ["688096","京源环保",1],
+    ["688097","博众精工",1],
+    ["688098","申联生物",1],
+    ["688099","晶晨股份",1],
+    ["688100","威胜信息",1],
+    ["688101","三达膜",1],
+    ["688102","斯瑞新材",1],
+    ["688103","国力电子",1],
+    ["688105","诺唯赞",1],
+    ["688106","金宏气体",1],
+    ["688107","安路科技",1],
+    ["688108","赛诺医疗",1],
+    ["688109","品茗科技",1],
+    ["688110","东芯股份",1],
+    ["688111","金山办公",1],
+    ["688112","鼎阳科技",1],
+    ["688113","联测科技",1],
+    ["688114","华大智造",1],
+    ["688115","思林杰",1],
+    ["688116","天奈科技",1],
+    ["688117","圣诺生物",1],
+    ["688118","普元信息",1],
+    ["688119","中钢洛耐",1],
+    ["688120","华海清科",1],
+    ["688121","*ST卓然",1],
+    ["688122","西部超导",1],
+    ["688123","聚辰股份",1],
+    ["688125","安达智能",1],
+    ["688126","沪硅产业",1],
+    ["688127","蓝特光学",1],
+    ["688128","中国电研",1],
+    ["688129","东来技术",1],
+    ["688130","晶华微",1],
+    ["688131","皓元医药",1],
+    ["688132","邦彦技术",1],
+    ["688133","泰坦科技",1],
+    ["688135","利扬芯片",1],
+    ["688136","科兴制药",1],
+    ["688137","近岸蛋白",1],
+    ["688138","清溢光电",1],
+    ["688139","海尔生物",1],
+    ["688141","杰华特",1],
+    ["688143","长盈通",1],
+    ["688146","中船特气",1],
+    ["688147","微导纳米",1],
+    ["688148","芳源股份",1],
+    ["688150","莱特光电",1],
+    ["688151","华强科技",1],
+    ["688152","麒麟信安",1],
+    ["688153","唯捷创芯",1],
+    ["688155","先惠技术",1],
+    ["688156","路德科技",1],
+    ["688157","松井股份",1],
+    ["688158","优刻得",1],
+    ["688159","有方科技",1],
+    ["688160","步科股份",1],
+    ["688161","威高骨科",1],
+    ["688162","巨一科技",1],
+    ["688163","赛伦生物",1],
+    ["688165","埃夫特",1],
+    ["688166","博瑞医药",1],
+    ["688167","炬光科技",1],
+    ["688168","安博通",1],
+    ["688169","石头科技",1],
+    ["688170","德龙激光",1],
+    ["688171","纬德信息",1],
+    ["688172","燕东微",1],
+    ["688173","希荻微",1],
+    ["688175","高凌信息",1],
+    ["688176","亚虹医药",1],
+    ["688177","百奥泰",1],
+    ["688178","万德斯",1],
+    ["688179","阿拉丁",1],
+    ["688180","君实生物",1],
+    ["688181","八亿时空",1],
+    ["688182","灿勤科技",1],
+    ["688183","生益电子",1],
+    ["688184","ST帕瓦",1],
+    ["688185","康希诺",1],
+    ["688186","广大特材",1],
+    ["688187","时代电气",1],
+    ["688188","柏楚电子",1],
+    ["688189","ST南新",1],
+    ["688190","云路股份",1],
+    ["688191","智洋创新",1],
+    ["688192","迪哲医药",1],
+    ["688193","仁度生物",1],
+    ["688195","腾景科技",1],
+    ["688196","卓越新能",1],
+    ["688197","首药控股",1],
+    ["688198","佰仁医疗",1],
+    ["688199","久日新材",1],
+    ["688200","华峰测控",1],
+    ["688201","ST信安",1],
+    ["688202","美迪西",1],
+    ["688203","海正生材",1],
+    ["688205","德科立",1],
+    ["688206","概伦电子",1],
+    ["688207","格灵深瞳",1],
+    ["688208","道通科技",1],
+    ["688209","英集芯",1],
+    ["688210","统联精密",1],
+    ["688211","中科微至",1],
+    ["688212","澳华内镜",1],
+    ["688213","思特威",1],
+    ["688215","瑞晟智能",1],
+    ["688216","气派科技",1],
+    ["688217","睿昂基因",1],
+    ["688218","江苏北人",1],
+    ["688219","会通股份",1],
+    ["688220","翱捷科技",1],
+    ["688221","前沿生物",1],
+    ["688222","成都先导",1],
+    ["688223","晶科能源",1],
+    ["688225","亚信集团",1],
+    ["688226","威腾电气",1],
+    ["688227","品高股份",1],
+    ["688228","开普云",1],
+    ["688229","博睿数据",1],
+    ["688230","芯导科技",1],
+    ["688231","隆达股份",1],
+    ["688232","新点软件",1],
+    ["688233","神工股份",1],
+    ["688234","天岳先进",1],
+    ["688235","百济神州",1],
+    ["688236","春立医疗",1],
+    ["688237","超卓航科",1],
+    ["688238","和元生物",1],
+    ["688239","航宇科技",1],
+    ["688244","永信至诚",1],
+    ["688246","嘉和美康",1],
+    ["688247","宣泰医药",1],
+    ["688248","南网科技",1],
+    ["688249","晶合集成",1],
+    ["688251","井松智能",1],
+    ["688252","天德钰",1],
+    ["688253","英诺特",1],
+    ["688255","凯尔达",1],
+    ["688256","寒武纪",1],
+    ["688257","新锐股份",1],
+    ["688258","卓易信息",1],
+    ["688259","创耀科技",1],
+    ["688260","昀冢科技",1],
+    ["688261","东微半导",1],
+    ["688262","国芯科技",1],
+    ["688265","南模生物",1],
+    ["688266","泽璟制药",1],
+    ["688267","中触媒",1],
+    ["688268","华特气体",1],
+    ["688269","凯立新材",1],
+    ["688270","ST臻镭",1],
+    ["688271","联影医疗",1],
+    ["688272","富吉瑞",1],
+    ["688273","麦澜德",1],
+    ["688275","万润新能",1],
+    ["688276","百克生物",1],
+    ["688277","天智航",1],
+    ["688278","特宝生物",1],
+    ["688279","峰岹科技",1],
+    ["688280","精进电动",1],
+    ["688281","华秦科技",1],
+    ["688282","理工导航",1],
+    ["688283","坤恒顺维",1],
+    ["688285","高铁电气",1],
+    ["688286","敏芯股份",1],
+    ["688288","鸿泉技术",1],
+    ["688289","圣湘生物",1],
+    ["688290","景业智能",1],
+    ["688291","金橙子",1],
+    ["688292","浩瀚深度",1],
+    ["688293","奥浦迈",1],
+    ["688295","中复神鹰",1],
+    ["688296","和达科技",1],
+    ["688297","中无人机",1],
+    ["688298","东方生物",1],
+    ["688299","长阳科技",1],
+    ["688300","联瑞新材",1],
+    ["688301","奕瑞科技",1],
+    ["688302","海创药业",1],
+    ["688303","大全能源",1],
+    ["688305","科德数控",1],
+    ["688306","均普智能",1],
+    ["688307","中润光学",1],
+    ["688308","欧科亿",1],
+    ["688309","恒誉科技",1],
+    ["688310","迈得医疗",1],
+    ["688311","盟升电子",1],
+    ["688312","燕麦科技",1],
+    ["688313","仕佳光子",1],
+    ["688314","康拓医疗",1],
+    ["688315","诺禾致源",1],
+    ["688316","青云科技",1],
+    ["688317","之江生物",1],
+    ["688318","财富趋势",1],
+    ["688319","欧林生物",1],
+    ["688320","禾川科技",1],
+    ["688321","微芯生物",1],
+    ["688322","奥比中光",1],
+    ["688323","瑞华泰",1],
+    ["688325","赛微微电",1],
+    ["688326","经纬恒润",1],
+    ["688327","云从科技",1],
+    ["688328","深科达",1],
+    ["688329","艾隆科技",1],
+    ["688330","宏力达",1],
+    ["688331","荣昌生物",1],
+    ["688332","中科蓝讯",1],
+    ["688333","铂力特",1],
+    ["688334","西高院",1],
+    ["688335","复洁科技",1],
+    ["688336","三生国健",1],
+    ["688337","普源精电",1],
+    ["688338","赛科希德",1],
+    ["688339","亿华通",1],
+    ["688343","云天励飞",1],
+    ["688345","博力威",1],
+    ["688347","华虹宏力",1],
+    ["688348","昱能科技",1],
+    ["688349","三一重能",1],
+    ["688350","富淼科技",1],
+    ["688351","微电生理",1],
+    ["688352","颀中科技",1],
+    ["688353","华盛锂电",1],
+    ["688355","明志科技",1],
+    ["688356","键凯科技",1],
+    ["688357","建龙微纳",1],
+    ["688358","祥生医疗",1],
+    ["688359","三孚新科",1],
+    ["688360","德马科技",1],
+    ["688361","中科飞测",1],
+    ["688362","甬矽电子",1],
+    ["688363","华熙生物",1],
+    ["688365","光云科技",1],
+    ["688366","昊海生科",1],
+    ["688367","工大高科",1],
+    ["688368","晶丰明源",1],
+    ["688369","致远互联",1],
+    ["688370","丛麟科技",1],
+    ["688371","菲沃泰",1],
+    ["688372","伟测科技",1],
+    ["688373","盟科药业",1],
+    ["688375","国博电子",1],
+    ["688376","美埃科技",1],
+    ["688377","迪威尔",1],
+    ["688378","奥来德",1],
+    ["688379","华光新材",1],
+    ["688380","中微半导",1],
+    ["688381","帝奥微",1],
+    ["688382","益方生物",1],
+    ["688383","新益昌",1],
+    ["688385","复旦微电",1],
+    ["688386","泛亚微透",1],
+    ["688387","信科移动",1],
+    ["688388","嘉元科技",1],
+    ["688389","普门科技",1],
+    ["688390","固德威",1],
+    ["688391","钜泉科技",1],
+    ["688392","骄成超声",1],
+    ["688393","安必平",1],
+    ["688395","正弦电气",1],
+    ["688396","华润微",1],
+    ["688398","赛特新材",1],
+    ["688399","硕世生物",1],
+    ["688400","凌云光",1],
+    ["688401","路维光电",1],
+    ["688403","汇成股份",1],
+    ["688408","中信博",1],
+    ["688409","富创精密",1],
+    ["688410","山外山",1],
+    ["688411","海博思创",1],
+    ["688416","恒烁股份",1],
+    ["688418","震有科技",1],
+    ["688419","耐科装备",1],
+    ["688420","美腾科技",1],
+    ["688425","铁建重工",1],
+    ["688426","康为世纪",1],
+    ["688428","诺诚健华",1],
+    ["688429","时创能源",1],
+    ["688432","有研硅",1],
+    ["688433","华曙高科",1],
+    ["688435","英方软件",1],
+    ["688439","振华风光",1],
+    ["688443","智翔金泰",1],
+    ["688448","磁谷科技",1],
+    ["688449","联芸科技",1],
+    ["688450","光格科技",1],
+    ["688455","科捷智能",1],
+    ["688456","有研粉材",1],
+    ["688458","美芯晟",1],
+    ["688459","哈铁科技",1],
+    ["688466","金科环境",1],
+    ["688468","科美诊断",1],
+    ["688469","芯联集成",1],
+    ["688472","阿特斯",1],
+    ["688475","萤石网络",1],
+    ["688478","晶升股份",1],
+    ["688479","友车科技",1],
+    ["688480","赛恩斯",1],
+    ["688484","南芯科技",1],
+    ["688485","九州一轨",1],
+    ["688486","龙迅股份",1],
+    ["688488","艾迪药业",1],
+    ["688489","三未信安",1],
+    ["688496","*ST清越",1],
+    ["688498","源杰科技",1],
+    ["688499","利元亨",1],
+    ["688500","慧辰股份",1],
+    ["688501","青达环保",1],
+    ["688502","茂莱光学",1],
+    ["688503","聚和材料",1],
+    ["688505","复旦张江",1],
+    ["688506","百利天恒",1],
+    ["688507","索辰科技",1],
+    ["688508","芯朋微",1],
+    ["688509","正元地信",1],
+    ["688510","航亚科技",1],
+    ["688511","天微电子",1],
+    ["688512","慧智微",1],
+    ["688513","苑东生物",1],
+    ["688515","裕太微",1],
+    ["688516","奥特维",1],
+    ["688517","金冠电气",1],
+    ["688518","联赢激光",1],
+    ["688519","南亚新材",1],
+    ["688520","神州细胞",1],
+    ["688521","芯原股份",1],
+    ["688522","纳睿雷达",1],
+    ["688523","航天环宇",1],
+    ["688525","佰维存储",1],
+    ["688526","科前生物",1],
+    ["688528","秦川物联",1],
+    ["688529","豪森智能",1],
+    ["688530","欧莱新材",1],
+    ["688531","日联科技",1],
+    ["688533","上声电子",1],
+    ["688535","华海诚科",1],
+    ["688536","思瑞浦",1],
+    ["688538","和辉光电",1],
+    ["688539","高华科技",1],
+    ["688543","国科军工",1],
+    ["688545","兴福电子",1],
+    ["688548","广钢气体",1],
+    ["688549","中巨芯",1],
+    ["688550","瑞联新材",1],
+    ["688551","科威尔",1],
+    ["688552","航天南湖",1],
+    ["688553","汇宇制药",1],
+    ["688556","高测股份",1],
+    ["688557","兰剑智能",1],
+    ["688558","国盛智科",1],
+    ["688559","海目星",1],
+    ["688560","明冠新材",1],
+    ["688561","奇安信",1],
+    ["688562","航天软件",1],
+    ["688563","航材股份",1],
+    ["688565","力源科技",1],
+    ["688566","吉贝尔",1],
+    ["688567","孚能科技",1],
+    ["688568","中科星图",1],
+    ["688569","铁科轨道",1],
+    ["688570","天玛智控",1],
+    ["688571","杭华股份",1],
+    ["688573","信宇人",1],
+    ["688575","亚辉龙",1],
+    ["688576","西山科技",1],
+    ["688577","浙海德曼",1],
+    ["688578","艾力斯",1],
+    ["688579","地纬智能",1],
+    ["688580","伟思医疗",1],
+    ["688581","安杰思",1],
+    ["688582","芯动联科",1],
+    ["688583","思看科技",1],
+    ["688584","上海合晶",1],
+    ["688585","上纬新材",1],
+    ["688586","江航装备",1],
+    ["688588","凌志软件",1],
+    ["688589","力合微",1],
+    ["688590","新致软件",1],
+    ["688591","泰凌微",1],
+    ["688592","司南导航",1],
+    ["688593","新相微",1],
+    ["688595","芯海科技",1],
+    ["688596","正帆科技",1],
+    ["688597","煜邦电力",1],
+    ["688598","金博股份",1],
+    ["688599","天合光能",1],
+    ["688600","皖仪科技",1],
+    ["688601","力芯微",1],
+    ["688602","康鹏科技",1],
+    ["688603","天承科技",1],
+    ["688605","先锋精科",1],
+    ["688606","奥泰生物",1],
+    ["688607","康众科技",1],
+    ["688608","恒玄科技",1],
+    ["688609","九联科技",1],
+    ["688610","埃科光电",1],
+    ["688611","杭州柯林",1],
+    ["688612","威迈斯",1],
+    ["688613","奥精医疗",1],
+    ["688615","合合信息",1],
+    ["688616","西力科技",1],
+    ["688617","惠泰医疗",1],
+    ["688618","三旺通信",1],
+    ["688619","罗普特",1],
+    ["688620","安凯微",1],
+    ["688621","阳光诺和",1],
+    ["688622","*ST禾信",1],
+    ["688623","双元科技",1],
+    ["688625","呈和科技",1],
+    ["688626","翔宇医疗",1],
+    ["688627","精智达",1],
+    ["688628","优利德",1],
+    ["688629","华丰科技",1],
+    ["688630","芯碁微装",1],
+    ["688631","莱斯信息",1],
+    ["688633","星球石墨",1],
+    ["688635","长进光子",1],
+    ["688636","智明达",1],
+    ["688638","誉辰智能",1],
+    ["688639","华恒生物",1],
+    ["688646","逸飞激光",1],
+    ["688648","中邮科技",1],
+    ["688651","盛邦安全",1],
+    ["688652","京仪装备",1],
+    ["688653","康希通信",1],
+    ["688655","迅捷兴",1],
+    ["688656","浩欧博",1],
+    ["688657","浩辰软件",1],
+    ["688658","悦康药业",1],
+    ["688659","元琛科技",1],
+    ["688660","电气风电",1],
+    ["688661","和林微纳",1],
+    ["688662","富信科技",1],
+    ["688663","新风光",1],
+    ["688665","四方光电",1],
+    ["688667","菱电电控",1],
+    ["688668","鼎通科技",1],
+    ["688669","聚石化学",1],
+    ["688670","金迪克",1],
+    ["688671","碧兴物联",1],
+    ["688676","金盘科技",1],
+    ["688677","海泰新光",1],
+    ["688678","福立旺",1],
+    ["688679","通源环境",1],
+    ["688680","海优新材",1],
+    ["688681","科汇股份",1],
+    ["688682","霍莱沃",1],
+    ["688683","莱尔科技",1],
+    ["688685","迈信林",1],
+    ["688686","奥普特",1],
+    ["688687","凯因科技",1],
+    ["688689","银河微电",1],
+    ["688690","纳微科技",1],
+    ["688691","灿芯股份",1],
+    ["688692","达梦数据",1],
+    ["688693","锴威特",1],
+    ["688695","中创股份",1],
+    ["688696","极米科技",1],
+    ["688697","纽威数控",1],
+    ["688698","伟创电气",1],
+    ["688699","明微电子",1],
+    ["688700","东威科技",1],
+    ["688701","卓锦股份",1],
+    ["688702","盛科通信",1],
+    ["688707","振华新材",1],
+    ["688708","佳驰科技",1],
+    ["688709","成都华微",1],
+    ["688710","益诺思",1],
+    ["688711","宏微科技",1],
+    ["688712","北芯生命",1],
+    ["688716","中研股份",1],
+    ["688717","艾罗能源",1],
+    ["688718","唯赛勃",1],
+    ["688719","爱科赛博",1],
+    ["688720","艾森股份",1],
+    ["688721","龙图光罩",1],
+    ["688722","同益中",1],
+    ["688726","拉普拉斯",1],
+    ["688727","恒坤新材",1],
+    ["688728","格科微",1],
+    ["688729","屹唐股份",1],
+    ["688733","壹石通",1],
+    ["688737","中自科技",1],
+    ["688739","成大生物",1],
+    ["688750","金天钛业",1],
+    ["688755","汉邦科技",1],
+    ["688757","胜科纳米",1],
+    ["688758","赛分科技",1],
+    ["688759","必贝特",1],
+    ["688765","禾元生物",1],
+    ["688766","普冉股份",1],
+    ["688767","博拓生物",1],
+    ["688768","容知日新",1],
+    ["688772","珠海冠宇",1],
+    ["688775","影石创新",1],
+    ["688776","国光电气",1],
+    ["688777","中控技术",1],
+    ["688778","厦钨新能",1],
+    ["688779","五矿新能",1],
+    ["688781","视涯科技",1],
+    ["688783","西安奕材",1],
+    ["688785","恒运昌",1],
+    ["688786","悦安新材",1],
+    ["688787","海天瑞声",1],
+    ["688788","科思科技",1],
+    ["688789","宏华数科",1],
+    ["688790","昂瑞微",1],
+    ["688793","倍轻松",1],
+    ["688795","摩尔线程",1],
+    ["688796","百奥赛图",1],
+    ["688797","臻宝科技",1],
+    ["688798","艾为电子",1],
+    ["688799","华纳药厂",1],
+    ["688800","瑞可达",1],
+    ["688801","燧原科技",1],
+    ["688802","沐曦股份",1],
+    ["688805","健信超导",1],
+    ["688806","泰诺麦博",1],
+    ["688807","优迅股份",1],
+    ["688808","联讯仪器",1],
+    ["688809","强一股份",1],
+    ["688811","有研复材",1],
+    ["688813","泰金新能",1],
+    ["688816","易思维",1],
+    ["688818","电科蓝天",1],
+    ["688819","天能股份",1],
+    ["688820","盛合晶微",1],
+    ["688825","长鑫科技",1],
+    ["688826","频准激光",1],
+    ["688827","C钶锐",1],
+    ["688828","国仪公司",1],
+    ["688835","高凯技术",1],
+    ["688836","宇树科技",1],
+    ["688837","信诺维",1],
+    ["688981","中芯国际",1],
+    ["920000","安徽凤凰",2],
+    ["920001","纬达光电",2],
+    ["920002","万达轴承",2],
+    ["920003","中诚咨询",2],
+    ["920005","鼎佳精密",2],
+    ["920006","晟楠科技",2],
+    ["920007","酉立智能",2],
+    ["920008","成电光信",2],
+    ["920009","丹娜生物",2],
+    ["920010","凯添燃气",2],
+    ["920011","晨光电机",2],
+    ["920012","创达新材",2],
+    ["920014","特瑞斯",2],
+    ["920015","锦华新材",2],
+    ["920016","中草香料",2],
+    ["920017","星昊医药",2],
+    ["920018","宏远股份",2],
+    ["920019","铜冠矿建",2],
+    ["920020","泰凯英",2],
+    ["920021","流金科技",2],
+    ["920022","世昌股份",2],
+    ["920023","*ST田野",2],
+    ["920025","凯达重工",2],
+    ["920026","卓兆点胶",2],
+    ["920027","交大铁发",2],
+    ["920028","新恒泰",2],
+    ["920029","开发科技",2],
+    ["920030","德众汽车",2],
+    ["920033","康普化学",2],
+    ["920035","精创电气",2],
+    ["920036","觅睿科技",2],
+    ["920037","广信科技",2],
+    ["920038","森合高科",2],
+    ["920039","国义招标",2],
+    ["920045","蘅东光",2],
+    ["920046","亿能电力",2],
+    ["920047","诺思兰德",2],
+    ["920050","爱伦医疗",2],
+    ["920055","隆源股份",2],
+    ["920056","能之光",2],
+    ["920057","百甲科技",2],
+    ["920058","华洋赛车",2],
+    ["920059","双英集团",2],
+    ["920060","万源通",2],
+    ["920061","西磁科技",2],
+    ["920062","科润智控",2],
+    ["920065","千岸科技",2],
+    ["920066","科拜尔",2],
+    ["920068","天工股份",2],
+    ["920069","普昂医疗",2],
+    ["920071","金钛股份",2],
+    ["920072","科莱瑞迪",2],
+    ["920075","柏星龙",2],
+    ["920076","国亮新材",2],
+    ["920077","吉林碳谷",2],
+    ["920078","族兴新材",2],
+    ["920079","乔路铭",2],
+    ["920080","奥美森",2],
+    ["920081","欧伦电气",2],
+    ["920082","方正阀门",2],
+    ["920083","金戈新材",2],
+    ["920085","森峰激光",2],
+    ["920086","科马材料",2],
+    ["920087","秋乐种业",2],
+    ["920088","科力股份",2],
+    ["920089","禾昌聚合",2],
+    ["920090","*ST同辉",2],
+    ["920091","大鹏工业",2],
+    ["920092","汉鑫科技",2],
+    ["920093","信胜科技",2],
+    ["920096","嘉晨智能",2],
+    ["920098","科隆新材",2],
+    ["920099","瑞华技术",2],
+    ["920100","三协电机",2],
+    ["920101","志高机械",2],
+    ["920106","林泰新材",2],
+    ["920107","恒兴股份",2],
+    ["920108","宏海科技",2],
+    ["920110","雷特科技",2],
+    ["920111","聚星科技",2],
+    ["920112","巴兰仕",2],
+    ["920116","星图测控",2],
+    ["920117","龙鑫智能",2],
+    ["920118","太湖远大",2],
+    ["920119","美德乐",2],
+    ["920121","江天科技",2],
+    ["920122","中纺标",2],
+    ["920123","芭薇股份",2],
+    ["920124","南特科技",2],
+    ["920125","鸿仕达",2],
+    ["920126","永大股份",2],
+    ["920128","胜业电气",2],
+    ["920130","立方控股",2],
+    ["920132","泰鹏智能",2],
+    ["920136","永励精密",2],
+    ["920138","杰理科技",2],
+    ["920139","华岭股份",2],
+    ["920145","恒合股份",2],
+    ["920146","华阳变速",2],
+    ["920149","旭杰科技",2],
+    ["920152","昆工科技",2],
+    ["920156","海昌智能",2],
+    ["920157","宇特光电",2],
+    ["920158","长江能科",2],
+    ["920159","农大科技",2],
+    ["920160","北矿检测",2],
+    ["920161","龙辰科技",2],
+    ["920162","莫森泰克",2],
+    ["920163","方大新材",2],
+    ["920165","珈凯生物",2],
+    ["920166","海圣医疗",2],
+    ["920167","同享科技",2],
+    ["920168","通宝光电",2],
+    ["920169","七丰精工",2],
+    ["920171","志晟信息",2],
+    ["920174","五新智能",2],
+    ["920175","东方碳素",2],
+    ["920176","维琪科技",2],
+    ["920177","恒道科技",2],
+    ["920178","锐翔智能",2],
+    ["920179","凯德石英",2],
+    ["920180","爱得科技",2],
+    ["920181","赛英电子",2],
+    ["920183","海菲曼",2],
+    ["920184","国源科技",2],
+    ["920185","贝特瑞",2],
+    ["920186","中科仪",2],
+    ["920187","通领科技",2],
+    ["920188","悦龙科技",2],
+    ["920189","康美特",2],
+    ["920190","雷神科技",2],
+    ["920191","瑞尔竞达",2],
+    ["920193","吉和昌",2],
+    ["920195","三祥科技",2],
+    ["920196","南方乳业",2],
+    ["920198","微创光电",2],
+    ["920199","倍益康",2],
+    ["920200","振宏股份",2],
+    ["920201","百瑞吉",2],
+    ["920202","安达股份",2],
+    ["920204","沪江材料",2],
+    ["920206","彩客科技",2],
+    ["920207","众诚科技",2],
+    ["920208","青矩技术",2],
+    ["920211","新睿电子",2],
+    ["920212","智新电子",2],
+    ["920218","新天力",2],
+    ["920220","朗信电气",2],
+    ["920221","易实精密",2],
+    ["920222","益坤电气",2],
+    ["920223","荣亿精密",2],
+    ["920225","利通科技",2],
+    ["920227","美登科技",2],
+    ["920229","世纪数码",2],
+    ["920230","欧康医药",2],
+    ["920237","力佳科技",2],
+    ["920238","长鹰硬科",2],
+    ["920239","长虹能源",2],
+    ["920242","建邦科技",2],
+    ["920245","威博液压",2],
+    ["920247","华密新材",2],
+    ["920249","利尔达",2],
+    ["920252","天宏锂电",2],
+    ["920258","聚仁新材",2],
+    ["920260","中寰股份",2],
+    ["920261","一诺威",2],
+    ["920262","太湖雪",2],
+    ["920263","中航泰达",2],
+    ["920266","生物谷",2],
+    ["920267","鑫汇科",2],
+    ["920268","百迈科",2],
+    ["920269","杰锋动力",2],
+    ["920270","天铭科技",2],
+    ["920271","邦德股份",2],
+    ["920273","一致魔芋",2],
+    ["920274","宏裕包材",2],
+    ["920275","驱动力",2],
+    ["920278","鹿得医疗",2],
+    ["920284","灵鸽科技",2],
+    ["920285","远大健科",2],
+    ["920288","华大海天",2],
+    ["920289","华汇智能",2],
+    ["920296","文峰光电",2],
+    ["920298","腾信精密",2],
+    ["920299","灿能电力",2],
+    ["920300","辰光医疗",2],
+    ["920304","迪尔化工",2],
+    ["920306","天元重工",2],
+    ["920339","恒太照明",2],
+    ["920344","三元基因",2],
+    ["920346","威贸电子",2],
+    ["920351","华光源海",2],
+    ["920357","雅葆轩",2],
+    ["920363","莱赛激光",2],
+    ["920367","新赣江",2],
+    ["920368","连城数控",2],
+    ["920370","新安洁",2],
+    ["920371","欧福蛋业",2],
+    ["920374","云里物里",2],
+    ["920375","派诺科技",2],
+    ["920378","泰德股份",2],
+    ["920392","佳合科技",2],
+    ["920394","民士达",2],
+    ["920395","朗鸿科技",2],
+    ["920396","常辅股份",2],
+    ["920402","硅烷科技",2],
+    ["920403","康农种业",2],
+    ["920405","海希通讯",2],
+    ["920407","驰诚股份",2],
+    ["920414","欧普泰",2],
+    ["920415","恒拓开源",2],
+    ["920418","苏轴股份",2],
+    ["920419","路斯股份",2],
+    ["920422","润普食品",2],
+    ["920425","乐创技术",2],
+    ["920427","华维设计",2],
+    ["920429","康比特",2],
+    ["920433","大唐药业",2],
+    ["920436","大地电气",2],
+    ["920438","戈碧迦",2],
+    ["920445","龙竹科技",2],
+    ["920454","同心传动",2],
+    ["920455","汇隆活塞",2],
+    ["920469","富恒新材",2],
+    ["920471","美邦科技",2],
+    ["920475","三友科技",2],
+    ["920476","海能技术",2],
+    ["920478","峆一药业",2],
+    ["920489","佳先股份",2],
+    ["920491","奥迪威",2],
+    ["920493","并行科技",2],
+    ["920496","许昌智能",2],
+    ["920504","博迅生物",2],
+    ["920505","九菱科技",2],
+    ["920508","殷图网联",2],
+    ["920509","同惠电子",2],
+    ["920510","丰光精密",2],
+    ["920519","万德股份",2],
+    ["920522","纳科诺尔",2],
+    ["920523","德瑞锂电",2],
+    ["920526","凯华材料",2],
+    ["920527","夜光明",2],
+    ["920533","骏创科技",2],
+    ["920541","铁大科技",2],
+    ["920547","无锡晶海",2],
+    ["920553","凯腾精工",2],
+    ["920556","雅达股份",2],
+    ["920564","天润科技",2],
+    ["920566","梓橦宫",2],
+    ["920570","坤博精工",2],
+    ["920571","国航远洋",2],
+    ["920575","*ST康乐",2],
+    ["920576","天力复合",2],
+    ["920578","巨能股份",2],
+    ["920579","机科股份",2],
+    ["920580","科创新材",2],
+    ["920592","华信永道",2],
+    ["920593","鼎智科技",2],
+    ["920599","同力股份",2],
+    ["920608","丰安股份",2],
+    ["920627","力王股份",2],
+    ["920634","新威凌",2],
+    ["920639","晨光电缆",2],
+    ["920640","富士达",2],
+    ["920641","格利尔",2],
+    ["920642","通易航天",2],
+    ["920651","天罡股份",2],
+    ["920656","海昇药业",2],
+    ["920662","方盛股份",2],
+    ["920663","明阳科技",2],
+    ["920665","科强股份",2],
+    ["920670","数字人",2],
+    ["920675","秉扬科技",2],
+    ["920679","前进科技",2],
+    ["920682","球冠电缆",2],
+    ["920685","新芝生物",2],
+    ["920689","克莱特",2],
+    ["920690","捷众科技",2],
+    ["920693","阿为特",2],
+    ["920694","中裕科技",2],
+    ["920699","海达尔",2],
+    ["920701","豪声电子",2],
+    ["920703","广厦环能",2],
+    ["920706","铁拓机械",2],
+    ["920717","瑞星股份",2],
+    ["920718","合肥高科",2],
+    ["920719","宁新新材",2],
+    ["920720","吉冈精密",2],
+    ["920725","惠丰钻石",2],
+    ["920726","朱老六",2],
+    ["920729","永顺生物",2],
+    ["920735","德源药业",2],
+    ["920748","路桥信息",2],
+    ["920751","惠同新材",2],
+    ["920753","天纺标",2],
+    ["920765","美之高",2],
+    ["920768","拾比佰",2],
+    ["920770","艾能聚",2],
+    ["920779","武汉蓝电",2],
+    ["920781","瑞奇智造",2],
+    ["920786","骑士乳业",2],
+    ["920790","联迪信息",2],
+    ["920792","东和新材",2],
+    ["920799","艾融软件",2],
+    ["920802","保丽洁",2],
+    ["920806","云星宇",2],
+    ["920807","奔朗新材",2],
+    ["920808","曙光数创",2],
+    ["920809","安达科技",2],
+    ["920810","春光智能",2],
+    ["920819","颖泰生物",2],
+    ["920821","则成电子",2],
+    ["920826","盖世食品",2],
+    ["920832","齐鲁华信",2],
+    ["920833","美心翼申",2],
+    ["920834","三维装备",2],
+    ["920837","华原股份",2],
+    ["920839","万通液压",2],
+    ["920855","浙江大农",2],
+    ["920856","浩淼科技",2],
+    ["920857","泓禧科技",2],
+    ["920866","绿亨科技",2],
+    ["920870","恒进感应",2],
+    ["920871","派特尔",2],
+    ["920873","中设咨询",2],
+    ["920876","慧为智能",2],
+    ["920879","基康技术",2],
+    ["920885","星辰科技",2],
+    ["920892","广咨国际",2],
+    ["920895","花溪科技",2],
+    ["920896","旺成科技",2],
+    ["920906","舜宇精工",2],
+    ["920914","远航精密",2],
+    ["920924","广脉科技",2],
+    ["920925","锦好医疗",2],
+    ["920926","鸿智科技",2],
+    ["920931","无锡鼎邦",2],
+    ["920932","科达自控",2],
+    ["920942","恒立钻具",2],
+    ["920943","优机股份",2],
+    ["920946","森萱医药",2],
+    ["920950","迅安科技",2],
+    ["920953","国子软件",2],
+    ["920957","汉维科技",2],
+    ["920961","创远信科",2],
+    ["920964","润农节水",2],
+    ["920970","大禹生物",2],
+    ["920971","天马新材",2],
+    ["920974","凯大催化",2],
+    ["920976","视声智能",2],
+    ["920978","开特股份",2],
+    ["920981","晶赛科技",2],
+    ["920982","锦波生物",2],
+    ["920985","海泰新能",2],
+    ["920992","中科美菱",2]
+  ];
+  // 外围代码 → 元信息（判断标的类型、显示单位）
+  const GLOBAL_MAP = {};
+  WATCHLIST.global.items.forEach(x => { GLOBAL_MAP[x.code] = x; });
+  function isGlobalCode(code) { return !!GLOBAL_MAP[String(code || '').toUpperCase()]; }
+  const CATS = ['index', 'sector', 'stock', 'etf', 'future', 'global', 'fav'];
+  let wlActive = 'index';
+  let WL_Q = '';    // 行情列表搜索词，五个分类共用（个股走渲染过滤，其余走 DOM 显隐）
+  let curCat = 'index';   // 当前标的来自哪个分类：指数 000001 与平安银行 000001 同码，高亮只比代码会串
+
+  // ---------- 自选：顶栏 ☆ 加入 / 移出，localStorage 持久化 ----------
+  WATCHLIST.fav = { label: '自选', items: [] };
+  const FAV_KEY = 'chan.fav';
+  const FAV_SEED = 'chan.favSeed2';   // 默认自选只补一次的标记
+  let FAV = [];
+  // 首次打开（还没存过 chan.fav）时的默认自选：四条主要指数 + 常看的几只票。
+  // 只要存过一次就以你自己的为准，不再回填，免得删掉的又冒出来。
+  const FAV_DEFAULTS = [
+    { code: '000001', name: '上证指数', cat: 'index', market: 1 },
+    { code: '399001', name: '深证成指', cat: 'index', market: 0 },
+    { code: '399006', name: '创业板指', cat: 'index', market: 0 },
+    { code: '000688', name: '科创50', cat: 'index', market: 1 },
+    { code: '159995', name: '芯片ETF', cat: 'etf', market: 0 },
+    { code: '601808', name: '中海油服', cat: 'stock', market: 1 },
+    { code: '300016', name: '北陆药业', cat: 'stock', market: 0 },
+    { code: '002063', name: '远光软件', cat: 'stock', market: 0 },
+  ];
+  function favNormCode(code) {
+    const s = String(code == null ? '' : code).trim();
+    const m = s.match(/^(sh|sz|bj)[.:]?(\d{6})$/i) || s.match(/^(\d{6})[.:]?(sh|sz|bj)$/i);
+    if (!m) return s;
+    return m[1].length === 2 ? m[2] : m[1];
+  }
+  function favNormMarket(code, cat, market) {
+    const s = String(code == null ? '' : code).trim();
+    const m = s.match(/^(sh|sz|bj)[.:]?(\d{6})$/i) || s.match(/^(\d{6})[.:]?(sh|sz|bj)$/i);
+    if (m) {
+      const p = (m[1].length === 2 ? m[1] : m[2]).toUpperCase();
+      return p === 'SH' ? 1 : p === 'SZ' ? 0 : marketOf(favNormCode(s));
+    }
+    return favMarket(s, cat, market);
+  }
+  function favNormItem(x) {
+    if (!x || !x.code) return null;
+    const code = favNormCode(x.code);
+    if (!code) return null;
+    return Object.assign({}, x, { code: code, market: favNormMarket(x.code, x.cat, x.market) });
+  }
+  function favKey(code, cat, market) {
+    const c = favNormCode(code);
+    const m = favNormMarket(code, cat, market);
+    return String(cat || '') + '|' + m + '|' + (/^\d{6}$/.test(c) ? c : c.toUpperCase());
+  }
+  function dedupFav(list) {
+    const out = [], at = {};
+    for (const raw of (Array.isArray(list) ? list : [])) {
+      const x = favNormItem(raw);
+      if (!x) continue;
+      const k = favKey(x.code, x.cat, x.market);
+      if (!Object.prototype.hasOwnProperty.call(at, k)) {
+        at[k] = out.length;
+        x.notify = !!x.notify;
+        out.push(x);
+      } else {
+        const p = out[at[k]];
+        if (x.notify) p.notify = true;
+        if (!p.name && x.name) p.name = x.name;
+        if (!p.src && x.src) p.src = x.src;
+        if (!p.cat && x.cat) p.cat = x.cat;
+      }
+    }
+    return out;
+  }
+  function loadFav() {
+    let raw = null;
+    try { raw = localStorage.getItem(FAV_KEY); } catch (e) {}
+    try {
+      const a = JSON.parse(raw || '[]');
+      FAV = Array.isArray(a) ? a.filter(x => x && x.code) : [];
+    } catch (e) { FAV = []; }
+    FAV = dedupFav(FAV).slice(0, 100);
+    // 默认自选只补一次：补完记个标记，之后你手动删掉的就不会再自己回来
+    let seeded = false;
+    try { seeded = localStorage.getItem(FAV_SEED) === '1'; } catch (e) {}
+    if (!seeded) {
+      const keys = new Set(FAV.map(f => favKey(f.code, f.cat, f.market)));
+      for (const d of FAV_DEFAULTS) {
+        const k = favKey(d.code, d.cat, d.market);
+        if (!keys.has(k)) { FAV.push(favNormItem(d)); keys.add(k); }
+      }
+      try { localStorage.setItem(FAV_SEED, '1'); } catch (e) {}
+    }
+    FAV = dedupFav(FAV).slice(0, 100);
+    saveFav();
+    WATCHLIST.fav.items = FAV;
+  }
+  function saveFav() {
+    FAV = dedupFav(FAV).slice(0, 100);
+    WATCHLIST.fav.items = FAV;
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(FAV)); } catch (e) {}
+    try { favSyncServer(); } catch (e) {}
+  }
+  function favIndex(code, cat, market) {
+    const k = favKey(code, cat, market);
+    return FAV.findIndex(f => favKey(f.code, f.cat, f.market) === k);
+  }
+  // 行首星标：与顶栏自选按钮同一来源 FAV（favKey 去重），点它只切自选不切标的
+  function wlStarHtml(code, cat, market) {
+    const on = favIndex(code, cat, market) >= 0;
+    return '<span class="wl-star' + (on ? ' on' : '') + '" role="button" tabindex="0" aria-pressed="'
+      + (on ? 'true' : 'false') + '" title="' + (on ? '移出自选' : '加入自选') + '">'
+      + (on ? '★' : '☆') + '</span>';
+  }
+  function paintFavBtn() {
+    const b = $('favBtn'); if (!b) return;
+    const on = favIndex(current && current.code, current.cat || curCat, current.market) >= 0;
+    b.classList.toggle('on', on);
+    b.textContent = on ? '★' : '☆';
+    b.title = (on ? '移出自选：' : '加入自选：') + ((current && current.name) || (current && current.code) || '');
+  }
+  function toggleFavByData(d) {
+    const code = String((d && d.code) || '').trim();
+    if (!code) return;
+    const cat = d.cat || curCat;
+    const mk = (d.market === undefined || d.market === null || d.market === '') ? undefined : d.market;
+    const i = favIndex(code, cat, mk);
+    if (i >= 0) { FAV.splice(i, 1); toast('已移出自选：' + code); }
+    else {
+      FAV.push({ code: favNormCode(code), name: d.name || code, cat,
+                 src: d.src || '', market: favNormMarket(code, cat, mk) });
+      toast('已加入自选：' + (d.name || code));
+    }
+    saveFav();
+    try { notifySyncServer(); } catch (e) {}
+    WATCHLIST.fav.items = FAV;
+    renderWatchlist();
+    paintFavBtn();
+  }
+  function toggleFav() {
+    const code = String((current && current.code) || '');
+    if (!code) return;
+    const fm = current.market !== undefined ? current.market
+      : (Object.prototype.hasOwnProperty.call(marketOverride, (current.cat || '') + '|' + code)
+        ? marketOverride[(current.cat || '') + '|' + code] : undefined);
+    toggleFavByData({ code, name: current.name || code, cat: current.cat || curCat,
+                      src: (current && current.src) || '', market: fm });
+  }
+  // 自选落盘：本机服务 data/fav.json（默认用户 local），与本机 localStorage 双向兼容；
+  // 服务端不可达（纯静态页 / 离线）时回退 localStorage，不丢用户自选。
+  let _favSynced = false, _favSyncTimer = 0, _favErr = '';
+  function favPushServer() {
+    if (!_favSynced || IS_EMBED || location.protocol === 'file:' || typeof fetch !== 'function') return;
+    const items = dedupFav(FAV).slice(0, 100).map(f => ({
+      code: String(f.code || ''), name: String(f.name || ''), cat: String(f.cat || ''),
+      src: String(f.src || ''), market: favNormMarket(f.code, f.cat, f.market), notify: !!f.notify,
+    }));
+    fetch('/api/fav', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: 'local', items }), keepalive: true })
+      .then(async res => {
+        let d = null; try { d = await res.json(); } catch (e) {}
+        if (!res.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + res.status));
+        _favErr = '';
+        try { localStorage.setItem('chan.fav.sync', '1'); } catch (e) {}
+      }).catch(e => {
+        const msg = String((e && e.message) || e || '网络错误').slice(0, 120);
+        if (msg !== _favErr) {
+          _favErr = msg;
+          try { toast('自选保存失败：' + msg + '（已保留本地自选）', 4000); } catch (x) {}
+        }
+      });
+  }
+  function favSyncServer() {
+    if (!_favSynced || IS_EMBED) return;
+    clearTimeout(_favSyncTimer);
+    _favSyncTimer = setTimeout(favPushServer, 250);
+  }
+  function favHydrateServer() {
+    if (IS_EMBED || location.protocol === 'file:' || typeof fetch !== 'function') { _favSynced = true; return Promise.resolve(false); }
+    return fetch('/api/fav', { cache: 'no-store' }).then(async res => {
+      let d = null; try { d = await res.json(); } catch (e) {}
+      if (!res.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + res.status));
+      const srv = dedupFav(Array.isArray(d.items) ? d.items : []);
+      const synced = (() => { try { return localStorage.getItem('chan.fav.sync') === '1'; } catch (e) { return false; } })();
+      if (synced) {
+        FAV = srv.slice(0, 100);      // 已同步过：以服务端为准，别把别处删掉的又并回来
+      } else {
+        const keys = new Set(srv.map(f => favKey(f.code, f.cat, f.market)));
+        const localOnly = FAV.filter(f => !keys.has(favKey(f.code, f.cat, f.market)));
+        FAV = dedupFav(srv.concat(localOnly)).slice(0, 100);   // 首次迁移：本机旧自选并入，不丢不重
+      }
+      saveFav();                      // _favSynced 仍为 false，此处不回推
+      _favSynced = true;
+      renderWatchlist();
+      paintFavBtn();
+      favSyncServer();                // 合并/迁移结果回写服务端
+      return true;
+    }).catch(e => {
+      _favSynced = true;              // 服务端读不到：保留本地自选，后续改动仍尝试写回
+      const msg = String((e && e.message) || e || '网络错误').slice(0, 120);
+      _favErr = msg;
+      try { toast('自选读取失败：' + msg + '（已保留本地自选）', 4000); } catch (x) {}
+      return false;
+    });
+  }
+  loadFav();
+
+  // 个股名录：直接内置 WL_STOCK_ALL（5578 只），与指数 / ETF 的做法一致。
+  // 原先「优先 /api/stocks 拉全市场，失败回退上面那 30 只样本股」的写法，
+  // 在线上资料库（纯静态页）和本地 app.py（没有这个路由）都必然拿不到接口，
+  // 于是首屏与页签里永远只剩 30 只，全市场搜索候选也缺了五千多只。
+  // 一次性铺 5578 个按钮会卡，所以搜索 + 分批渲染（每批 200，点「继续加载」续）。
+  const WL_PAGE = 200;
+  const WL_STOCK = {
+    items: WL_STOCK_ALL.map(x => ({ code: x[0], name: x[1], market: x[2] })),
+    loaded: true, loading: false, err: '', limit: WL_PAGE,
+    src: '内置全市场名录', total: WL_STOCK_ALL.length, checkedServer: false
+  };
+
+  // 可选增强：只有用 ?api= 显式指定了带 /api/stocks 的服务端时才问一次更新的名录
+  // （更长才替换）。线上静态页与本机 app.py 都没有这个路由，不再发那次注定 404 的请求；
+  // 失败完全静默，内置名录已够用。
+  async function ensureStockList() {
+    if (WL_STOCK.checkedServer) return;
+    WL_STOCK.checkedServer = true;
+    if (!API_OVERRIDE.length) return;
+    try {
+      const res = await apiFetch('/api/stocks', { cache: 'no-store' });
+      const d = await resJson(res);
+      if (d && Array.isArray(d.items) && d.items.length > WL_STOCK.items.length) {
+        WL_STOCK.items = d.items.map(x => ({ code: String(x[0]), name: x[1] || '', market: x[2] }));
+        WL_STOCK.src = d.source || '服务端名录';
+        WL_STOCK.total = d.total || WL_STOCK.items.length;
+        WL_ALL_CACHE = null;                  // 全市场候选表缓存要跟着失效
+        paintStockHead();
+        renderStockItems();
+        if (WL_Q && WL_Q.trim()) wlRefreshSuggest();
+      }
+    } catch (e) { /* 名录已内置，服务端缺这个接口不影响使用 */ }
+  }
+
+  function paintStockHead() {
+    const h = $('wlStockHead');
+    if (!h) return;
+    if (WL_STOCK.loaded) h.textContent = '个股（' + WL_STOCK.items.length + '）';
+    else if (WL_STOCK.loading) h.textContent = '个股（加载中…）';
+    else if (WL_STOCK.err) h.textContent = '个股（内置名录）';
+    else h.textContent = '个股';
+  }
+
+  function stockMatched(s, q) {
+    if (!q) return true;
+    if (s.code.indexOf(q) >= 0) return true;
+    const nm = String(s.name || '').replace(/\s+/g, '');
+    return nm.toLowerCase().indexOf(q) >= 0;
+  }
+
+  // 行情列表分组：个股按交易所、ETF按跟踪主题、期货按交易所。折叠沿用指数的 .wl-fold
+  // 机制（WL_FOLD + applyWlFold），组名全局唯一，不与指数五组冲突。
+  const WL_GRP_ORDER = {
+    sector: ['行业板块', '概念板块', '地区板块'],
+    stock:  ['沪市', '深市', '北交所'],
+    etf:    ['宽基ETF', '行业主题ETF', '跨境ETF', '债券ETF', '商品ETF', '货币ETF'],
+    future: ['中金所', '上期所', '上期能源', '大商所', '郑商所', '广期所'],
+  };
+  function stockGrp(x) {
+    const m = String(x.market);
+    return m === '1' ? '沪市' : (m === '2' || m === '116' || /^[48]/.test(String(x.code))) ? '北交所' : '深市';
+  }
+  function etfGrp(x) {
+    const n = String(x.name || '');
+    if (/货币|现金/.test(n)) return '货币ETF';
+    if (/债/.test(n)) return '债券ETF';
+    if (/黄金|白银|有色|商品|能源化工|豆粕/.test(n)) return '商品ETF';
+    if (/纳指|纳斯达克|标普|恒生|港股|中概|日经|德国|法国|东南亚|亚太|全球|国际|美国|QDII|海外|香港|沙特|墨西哥|印度/.test(n)) return '跨境ETF';
+    if (/沪深300|中证500|中证1000|上证50|上证180|上证380|创业板|科创50|科创100|科创综指|中证A500|中证全指|深证100|深证成指|上证综指|北证50|50ETF|300ETF|500ETF|1000ETF|A500/.test(n)) return '宽基ETF';
+    return '行业主题ETF';
+  }
+  function futureGrp(x) {
+    const g = String(x.g || '');
+    if (/所|中心/.test(g)) return g;             // 后端名录已给交易所名
+    const sec = String(EM_SEC[String(x.code).toUpperCase()] || '').split('.')[0];
+    return ({ '220': '中金所', '113': '上期所', '114': '大商所', '115': '郑商所', '142': '上期能源' })[sec] || '其他';
+  }
+  // 分批渲染时按组均衡取，保证首屏每组都有条目（否则个股前 200 条全是深市，
+  // 沪市/北交所组要滚很久才冒出来）。先按组序轮转，组内保持原顺序。
+  function balancedTake(list, grpFn, order, limit) {
+    const buckets = new Map();
+    for (const x of list) {
+      const g = grpFn(x);
+      if (!buckets.has(g)) buckets.set(g, []);
+      buckets.get(g).push(x);
+    }
+    const keys = order.filter(k => buckets.has(k))
+      .concat([...buckets.keys()].filter(k => !order.includes(k)));
+    const out = [], cursors = new Map(keys.map(k => [k, 0]));
+    let left = Math.min(limit, list.length);
+    while (left > 0) {
+      let moved = false;
+      for (const k of keys) {
+        const arr = buckets.get(k), i = cursors.get(k);
+        if (i < arr.length) { out.push(arr[i]); cursors.set(k, i + 1); left--; moved = true; }
+        if (!left) break;
+      }
+      if (!moved) break;
+    }
+    return out;
+  }
+  // 按组聚合后输出折叠块：组顺序固定，组内保持名录原顺序（避免交错代码产生重复组标题）。
+  function groupedFoldHtml(list, grpFn, order, rowHtml) {
+    const buckets = new Map();
+    for (const x of list) {
+      const g = grpFn(x);
+      if (!buckets.has(g)) buckets.set(g, []);
+      buckets.get(g).push(x);
+    }
+    const keys = order.filter(k => buckets.has(k))
+      .concat([...buckets.keys()].filter(k => !order.includes(k)));   // 未知组兜底排最后
+    return keys.map(g => {
+      const e = escapeHtml(g);
+      return `<div class="wl-fold" data-g="${e}"><button class="wl-grp wl-fold-h" data-fold="${e}" aria-expanded="true"><i class="wl-fold-i"></i>${e}</button><div class="wl-fold-b">`
+        + buckets.get(g).map(rowHtml).join('') + '</div></div>';
+    }).join('');
+  }
+
+  function renderStockItems() {
+    const box = $('wlStockItems');
+    if (!box) return;
+    const q = (WL_Q || '').trim().toLowerCase();
+    let list, tip = '';
+    if (WL_STOCK.loaded) {
+      list = q ? WL_STOCK.items.filter(s => stockMatched(s, q)) : WL_STOCK.items;
+      if (!list.length) tip = '<div class="wl-tip">没找到「' + escapeHtml(q) + '」，换个代码或名称试试</div>';
+    } else if (WL_STOCK.loading) {
+      box.innerHTML = '<div class="wl-tip">正在拉取全市场个股名录…</div>';
+      return;
+    } else {
+      // 兜底：名录已内置，正常不会走到；真走到也用全量，别再退回那 30 只样本股。
+      list = (WL_STOCK.items.length ? WL_STOCK.items
+        : WL_STOCK_ALL.map(x => ({ code: x[0], name: x[1], market: x[2] })))
+        .filter(s => stockMatched(s, q));
+      if (q && !list.length) tip = '<div class="wl-tip">没找到「' + escapeHtml(q) + '」，换个代码或名称试试</div>';
+    }
+    const show = balancedTake(list, stockGrp, WL_GRP_ORDER.stock, WL_STOCK.limit);
+    let html = groupedFoldHtml(show, stockGrp, WL_GRP_ORDER.stock, s =>
+      '<button class="wl-item" data-code="' + escapeHtml(s.code) + '" data-name="' + escapeHtml(s.name)
+      + '" data-market="' + (s.market === undefined ? '' : s.market)
+      + '" data-src="" data-cat="stock">' + wlStarHtml(s.code, 'stock', s.market)
+      + '<span class="wn">' + escapeHtml(s.name || s.code)
+      + '</span><span class="wc">' + escapeHtml(s.code) + '</span></button>');
+    if (list.length > show.length) {
+      html += '<button class="wl-more" id="wlStockMore">还有 ' + (list.length - show.length)
+        + ' 只，点这里继续加载</button>';
+    }
+    box.innerHTML = html + tip;
+    applyWlFold();               // 重铺后恢复各交易所组的折叠态
+    highlightWatchlist();
+  }
+
+  // 指数 / ETF 全量名录：内置 751 只 A 股指数、1717 只沪深 ETF，一次性铺 DOM 会卡，
+  // 所以和个股一样分批渲染（每批 200，滚到底或点按钮续）。搜索直接过滤全量数组，
+  // 不受"只渲染了前几批"影响。market 一并带上：000838 这类代码同时是股票和指数，
+  // 不指明市场会被后端按 00 开头当成深市股票。
+  const WL_BIG = {
+    index: { items: WL_INDEX_ALL, limit: WL_PAGE },
+    etf:   { items: WL_ETF_ALL,   limit: WL_PAGE },
+  };
+  const WL_BIG_META = {
+    index: { head: 'wlIndexHead', box: 'wlIndexItems', label: '指数', grp: m => m === 1 ? '沪市指数' : m === 0 ? '深市指数' : '北交所指数' },
+    etf:   { head: 'wlEtfHead',   box: 'wlEtfItems',   label: 'ETF',  grp: m => m === 1 ? '沪市ETF' : '深市ETF' },
+  };
+  function bigMatched(s, q) {
+    if (!q) return true;
+    if (String(s[0]).indexOf(q) >= 0) return true;
+    return String(s[1] || '').replace(/\s+/g, '').toLowerCase().indexOf(q) >= 0;
+  }
+  function renderBigItems(cat) {
+    const meta = WL_BIG_META[cat], st = WL_BIG[cat];
+    if (!meta || !st) return;
+    const box = $(meta.box), head = $(meta.head);
+    if (!box) return;
+    const q = (WL_Q || '').trim().toLowerCase();
+    const list = q ? st.items.filter(s => bigMatched(s, q)) : st.items;
+    const row = s => `<button class="wl-item" data-code="${escapeHtml(s[0])}" data-name="${escapeHtml(s[1])}" data-market="${escapeHtml(s[2])}" data-src="" data-cat="${escapeHtml(cat)}">` +
+      wlStarHtml(s[0], cat, s[2]) +
+      `<span class="wn">${escapeHtml(s[1])}</span><span class="wc">${escapeHtml(s[0])}</span></button>`;
+    // ETF 按跟踪主题分组，均衡取让六个主题首屏都出现；指数仍是平铺名录。
+    // WL_ETF_ALL 元素是 [code,name,market] 数组，etfGrp 读的是 .name，这里适配一下。
+    const etfNameGrp = s => etfGrp({ name: s[1] });
+    const show = cat === 'etf' ? balancedTake(list, etfNameGrp, WL_GRP_ORDER.etf, st.limit) : list.slice(0, st.limit);
+    let html = cat === 'etf'
+      ? groupedFoldHtml(show, etfNameGrp, WL_GRP_ORDER.etf, row)   // ETF 按跟踪主题分组折叠
+      : show.map(row).join('');
+    if (list.length > show.length) {
+      html += `<button class="wl-more" data-more="${cat}">还有 ${list.length - show.length} 只，点这里继续加载</button>`;
+    }
+    if (q && !list.length) html = `<div class="wl-tip">没找到「${escapeHtml(WL_Q.trim())}」</div>`;
+    box.innerHTML = html;
+    if (cat === 'etf') applyWlFold();
+    if (head) head.textContent = meta.label + '（' + list.length + '）';
+  }
+
+  // 静态渲染的分类（板块/外围）不重建 DOM，直接按关键词切 display：
+  // 重渲会丢掉滚动位置，而且这两栏一共几十项，切显隐比重新拼 innerHTML 便宜得多。
+  function filterStaticCols() {
+    const q = (WL_Q || '').trim().toLowerCase();
+    document.querySelectorAll('.wl-col').forEach(col => {
+      if (['stock', 'index', 'etf', 'future', 'sector'].includes(col.dataset.cat)) return;
+      let shown = 0;
+      col.querySelectorAll('.wl-item').forEach(el => {
+        const nm = String(el.dataset.name || '').replace(/\s+/g, '').toLowerCase();
+        const cd = String(el.dataset.code || '').toLowerCase();
+        const hit = !q || nm.indexOf(q) >= 0 || cd.indexOf(q) >= 0;
+        el.style.display = hit ? '' : 'none';
+        if (hit) shown++;
+      });
+      // 外围按 能源/贵金属/… 分组：整组条目都被过滤掉时，组标题也一起收起来
+      col.querySelectorAll('.wl-grp').forEach(h => {
+        let n = 0;
+        for (let s = h.nextElementSibling; s && !s.classList.contains('wl-grp'); s = s.nextElementSibling) {
+          if (s.classList.contains('wl-item') && s.style.display !== 'none') n++;
+        }
+        h.style.display = n ? '' : 'none';
+      });
+      // 该栏一条都没命中时才提示，免得空着让人以为卡住了
+      const box = col.querySelector('.wl-items') || col;
+      let tip = box.querySelector('.wl-empty');
+      if (q && !shown) {
+        if (!tip) { tip = document.createElement('div'); tip.className = 'wl-tip wl-empty'; box.appendChild(tip); }
+        tip.textContent = '没找到「' + WL_Q.trim() + '」';
+        tip.style.display = '';
+      } else if (tip) {
+        tip.style.display = 'none';
+      }
+    });
+  }
+  function applySearch() {
+    renderStockItems();          // 个股有名录与分批加载，过滤放在渲染里做
+    renderBigItems('index');     // 指数/ETF 全量名录，同样按搜索词重铺前几批
+    renderBigItems('etf');
+    filterStaticCols();          // 板块/外围直接切显隐
+    applyWlFold();               // 指数五组：折叠态重应用 + 关键词过滤
+  }
+
+  // ---------- 指数五组折叠 ----------
+  // 只记「收起了哪些组」，默认全展开：老用户升级后不会看到一片空列表。
+  function readWlFold() {
+    try { return JSON.parse(localStorage.getItem('chan.wlFold') || '{}') || {}; } catch (e) { return {}; }
+  }
+  let WL_FOLD = readWlFold();
+  function toggleWlFold(g) {
+    if (WL_FOLD[g]) delete WL_FOLD[g]; else WL_FOLD[g] = 1;
+    try { localStorage.setItem('chan.wlFold', JSON.stringify(WL_FOLD)); } catch (e) {}
+    applyWlFold();
+  }
+  // 顺带把指数栏的搜索过滤接上（原先只有板块/期货/外围能筛）：
+  // 搜索时强制展开所有组，否则命中的条目藏在收起的分组里等于没搜到。
+  function applyWlFold() {
+    const q = (WL_Q || '').trim().toLowerCase();
+    // 指数 / 板块 / 个股 / ETF / 期货五栏的可折叠分组共用同一套状态与过滤逻辑。
+    ['index', 'sector', 'stock', 'etf', 'future'].forEach(cat => {
+      const col = document.querySelector('.wl-col[data-cat="' + cat + '"]');
+      if (!col || !col.querySelector('.wl-fold')) return;
+      let total = 0;
+      col.querySelectorAll('.wl-fold').forEach(el => {
+        let hit = 0;
+        el.querySelectorAll('.wl-item').forEach(b => {
+          const nm = String(b.dataset.name || '').replace(/\s+/g, '').toLowerCase();
+          const cd = String(b.dataset.code || '').toLowerCase();
+          const ok = !q || nm.indexOf(q) >= 0 || cd.indexOf(q) >= 0;
+          b.style.display = ok ? '' : 'none';
+          if (ok) hit++;
+        });
+        const off = !q && !!WL_FOLD[el.dataset.g];
+        el.classList.toggle('off', off);
+        el.style.display = (q && !hit) ? 'none' : '';
+        const h = el.querySelector('.wl-fold-h');
+        if (h) h.setAttribute('aria-expanded', off ? 'false' : 'true');
+        total += hit;
+      });
+      // 个股/ETF 的渲染函数自己会出「没找到」提示，这里别重复插一条
+      if (cat === 'stock' || cat === 'etf') return;
+      const box = col.querySelector('.wl-items') || col;
+      let tip = box.querySelector('.wl-empty');
+      if (q && !total) {
+        if (!tip) { tip = document.createElement('div'); tip.className = 'wl-tip wl-empty'; box.appendChild(tip); }
+        tip.textContent = '没找到「' + WL_Q.trim() + '」';
+        tip.style.display = '';
+      } else if (tip) {
+        tip.style.display = 'none';
+      }
+    });
+  }
+
+  function highlightWatchlist() {
+    const code = current && current.code;
+    document.querySelectorAll('.wl-item').forEach(b => {
+      // 分类也要比：000001 既是上证指数又是平安银行，只比代码会让两只同时亮
+      // 自选列表（fav 列）不做整行高亮：通知状态只由右侧按钮自身的高亮/熄灭体现
+      const isFav = !!(b.closest && b.closest('.wl-col[data-cat="fav"]'));
+      const bm = b.dataset.market === '' || b.dataset.market == null ? undefined : +b.dataset.market;
+      b.classList.toggle('on', !isFav && !!code && b.dataset.code === code && b.dataset.cat === curCat
+        && bm === +(current && current.market));
+    });
+    paintFavBtn();
+  }
+  function renderWatchlist() {
+    FAV = dedupFav(FAV).slice(0, 100);
+    WATCHLIST.fav.items = FAV;
+    $('wlTabs').innerHTML = CATS.map(c =>
+      `<button class="wl-tab${c === wlActive ? ' on' : ''}" data-cat="${c}">${WATCHLIST[c].label}</button>`).join('');
+    $('wlCols').innerHTML = CATS.map(c => {
+      if (c === 'stock') {
+        // 个股页签：列表内容由 renderStockItems 填（搜索框已统一提到 tab 下面）
+        return `<div class="wl-col${c === wlActive ? ' active' : ''}" data-cat="stock">
+          <h5 id="wlStockHead">个股</h5>
+          <div class="wl-thead"><span></span><span>名称</span><span class="wl-th-c">代码</span></div>
+          <div class="wl-items" id="wlStockItems"></div></div>`;
+      }
+      if (c === 'etf') {
+        // ETF：全量名录分批渲染，内容由 renderBigItems 填
+        // （指数不走这条了：改成下面按 g 分「上证 / 深证 / 科创 / 创业 / 北证」五组，
+        //   751 只全量名录仍留着，搜索框「搜全市场」照样能搜到）
+        const meta = WL_BIG_META[c];
+        return `<div class="wl-col${c === wlActive ? ' active' : ''}" data-cat="${c}">
+          <h5 id="${meta.head}">${meta.label}</h5>
+          <div class="wl-thead"><span></span><span>名称</span><span class="wl-th-c">代码</span></div>
+          <div class="wl-items" id="${meta.box}"></div></div>`;
+      }
+      const catSrc = c === 'sector' ? 'sw' : (c === 'global' ? 'global' : '');
+      let lastG = '';
+      // 指数五组、板块三类、期货各交易所做成可折叠：每组包一层 .wl-fold，组标题变按钮，
+      // 点一下收起/展开，状态记在 localStorage。外围/自选仍是平铺小标题。
+      const foldable = (c === 'index' || c === 'future' || c === 'sector');
+      const itemCls = c === 'sector' ? 'sector' : c === 'global' ? 'global' : c === 'future' ? 'future' : '';
+      // 期货按交易所、板块按通达信分类（行业/概念/地区）分组：先按组序排好，
+      // 同一组的条目才连续，否则 consecutive-run 分组会冒出重复组标题。
+      const groupName = x => c === 'future' ? futureGrp(x) : c === 'sector' ? (x.g || '') : x.g;
+      const grpOrd = c === 'future' ? WL_GRP_ORDER.future : (c === 'sector' ? WL_GRP_ORDER.sector : null);
+      const srcItems = grpOrd
+        ? WATCHLIST[c].items.slice().sort((a, b) => {
+            const ia = grpOrd.indexOf(groupName(a)), ib = grpOrd.indexOf(groupName(b));
+            return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+          })
+        : WATCHLIST[c].items;
+      const grpCount = {};
+      if (c === 'sector') for (const x of srcItems) { const gg = groupName(x); if (gg) grpCount[gg] = (grpCount[gg] || 0) + 1; }
+      // 名称/代码来自静态表或后端全市场名录，属于外部字符串：进 innerHTML 前一律转义。
+      // 不转义时一个带引号或尖括号的名字就能撑破属性、插进标签（轻则破版，重则注入）。
+      let items = '';
+      for (const x of srcItems) {
+        const g = groupName(x);
+        // 指数(上证/深证/科创/创业/北证)、板块(行业/概念/地区)、期货(交易所)、外围(全球指数/外盘商品) 按 g 分组插小标题
+        if ((c === 'index' || c === 'sector' || c === 'future' || c === 'global') && g && g !== lastG) {
+          if (foldable && lastG) items += '</div></div>';   // 收掉上一组（.wl-fold-b + .wl-fold）
+          lastG = g;
+          const gTxt = escapeHtml(g) + (c === 'sector' ? '（' + (grpCount[g] || 0) + '）' : '');
+          items += foldable
+            ? `<div class="wl-fold" data-g="${escapeHtml(g)}">` +
+              `<button class="wl-grp wl-fold-h" data-fold="${escapeHtml(g)}" aria-expanded="true">` +
+              `<i class="wl-fold-i"></i>${gTxt}</button><div class="wl-fold-b">`
+            : `<div class="wl-grp">${escapeHtml(g)}</div>`;
+        }
+        const sub = x.unit || x.code;
+        const nk = x.noKline ? ' data-nokline="1"' : '';
+        const mk = (x.market != null) ? ` data-market="${escapeHtml(x.market)}"` : '';
+        const fk = c === 'fav' ? ` data-fav-key="${escapeHtml(favKey(x.code, x.cat || c, x.market))}"` : '';
+        const star = wlStarHtml(x.code, x.cat || c, x.market);
+        if (c === 'fav') {
+          const nf = !!x.notify;
+          items += `<div class="wl-item ${itemCls}" role="button" tabindex="0" data-code="${escapeHtml(x.code)}" data-name="${escapeHtml(x.name)}" data-src="${escapeHtml(x.src != null ? x.src : catSrc)}" data-cat="${escapeHtml(x.cat || c)}"${mk}${nk}${fk}>` +
+            star + `<span class="wn">${escapeHtml(x.name)}</span><span class="wc">${escapeHtml(sub)}</span>` +
+            `<button type="button" class="wl-nset${nf ? ' on' : ''}" data-notify="1" aria-pressed="${nf ? 'true' : 'false'}" title="通知设置（总开关）：当前${nf ? '开启（点击关闭）' : '关闭（点击开启）'}；开启后按选股页高亮的类型与周期推送企业微信">${nf ? '开启' : '关闭'}</button></div>`;
+        } else {
+          items += `<button class="wl-item ${itemCls}" data-code="${escapeHtml(x.code)}" data-name="${escapeHtml(x.name)}" data-src="${escapeHtml(x.src != null ? x.src : catSrc)}" data-cat="${escapeHtml(x.cat || c)}"${mk}${nk}>` +
+            star + `<span class="wn">${escapeHtml(x.name)}</span><span class="wc">${escapeHtml(sub)}</span></button>`;
+        }
+      }
+      if (foldable && lastG) items += '</div></div>';
+      const emptyTip = (c === 'fav' && !WATCHLIST[c].items.length)
+        ? '<div class="wl-tip">点顶栏 ☆ 把当前标的加入自选</div>' : '';
+      const thead = c === 'fav'
+        ? '<div class="wl-thead"><span></span><span>名称</span><span class="wl-th-c">代码</span><span class="wl-th-n">通知设置</span></div>'
+        : '<div class="wl-thead"><span></span><span>名称</span><span class="wl-th-c">代码</span></div>';
+      return `<div class="wl-col${c === wlActive ? ' active' : ''}" data-cat="${c}">` +
+        `<h5>${WATCHLIST[c].label}（${WATCHLIST[c].items.length}）</h5>${thead}` +
+        `<div class="wl-items">${emptyTip}${items}</div></div>`;
+    }).join('');
+    paintStockHead();
+    applySearch();
+    highlightWatchlist();
+  }
+
+  // ---------- 搜索框回车切换 ----------
+  // 点列表条目和「搜索框里按回车」最后都走 pickWatchItem：记下来源分类与市场记忆，再 load。
+  // 抽成一处是为了让两种入口行为完全一致（000001 这类同码标的靠 cat / market 区分）。
+  // 外盘商品(hf_)实时价：腾讯 qt.gtimg.cn 返回逗号分隔的 GBK 文本，只取现价/涨跌幅显示。
+  // 这些品种在静态环境无 K 线，但实时价可拿，点开时至少给出有意义的读数。
+  async function showHfQuote(code) {
+    try {
+      const r = await fetch('https://qt.gtimg.cn/q=' + encodeURIComponent(code), { cache: 'no-store' });
+      const buf = await r.arrayBuffer();
+      const txt = new TextDecoder('gbk').decode(buf);
+      const m = txt.match(/"([^"]+)"/);
+      if (!m) return null;
+      const f = m[1].split(',');
+      return { last: parseFloat(f[0]), chg: parseFloat(f[1]) };
+    } catch (e) { return null; }
+  }
+
+  function pickWatchItem(d) {
+    const code = String(d.code || '').trim();
+    if (!code) return;
+    if (d.name && d.name !== code) nameHint[code] = String(d.name).trim();
+    // 无 K 线数据源的品种（国内期货 / 外盘商品）：给占位说明，不走拉取，避免空图误导
+    if (d.noKline) {
+      // 伦敦金/银在本机服务托管的页面里有 K 线：/api/hf 走新浪外盘日线（回到 2006 年）。
+      // 静态单文件版没有后端，仍保留下面「仅实时价」的说明。
+      if (/^hf_/i.test(code) && onLocalSite()) {
+        curCat = d.cat || curCat;
+        delete marketOverride[curCat + '|' + code];
+        load(code, { src: 'em', market: d.market, cat: curCat });
+        highlightWatchlist();
+        return;
+      }
+      const nm = String(d.name || code).trim();
+      setNameHtml(nm === code ? '' : nm, code);   // 名字就是代码时别拼两遍（曾经显示成 hf_XAUhf_XAU）
+      const disp = $('price'); if (disp) disp.textContent = '--';
+      const cg = $('chg'); if (cg) cg.textContent = '';
+      const rg = $('range'); if (rg) rg.textContent = '暂无 K 线数据源';
+      errState = 'noKline:' + code;
+      draw();
+      // 外盘商品：拉一次实时价显示在价格栏，说明里标明「仅实时价、无K线」
+      if (/^hf_/i.test(code)) {
+        showHfQuote(code).then(q => {
+          if (errState !== 'noKline:' + code || !q || !Number.isFinite(q.last)) return;
+          if (disp) disp.textContent = q.last.toFixed(2);
+          if (cg) cg.textContent = (q.chg > 0 ? '+' : '') + (Number.isFinite(q.chg) ? q.chg.toFixed(2) + '%' : '');
+          if (rg) rg.textContent = '仅实时价 · 无 K 线';
+        });
+        toast(nm + '：仅提供实时价（上方已显示），当前静态页面无该品种 K 线数据源', () => {}, 5000);
+      } else {
+        toast(nm + '：国内期货在当前纯静态页面无可用 K 线数据源（本地行情服务 / 金十均未接入）', () => {}, 6000);
+      }
+      return;
+    }
+    const dcat = d.cat || curCat;
+    curCat = dcat;
+    if (d.market === undefined || d.market === null || d.market === '') delete marketOverride[dcat + '|' + code];
+    else marketOverride[dcat + '|' + code] = +d.market;
+    load(code, { src: d.src || '', market: d.market, cat: dcat });
+    highlightWatchlist();
+  }
+
+  // 外部统一入口：让选股结果 / 快捷跳转都以「切换当前标的」的方式联动，
+  // 走的是同一条 pickWatchItem 路径（加自选、高亮、重画、日志跟随 currentSymbol），
+  // 但不会把选股结果本身写进日志面板。
+  window.setCurrentSymbol = function (code, name, opt) {
+    const c = String(code || '').trim();
+    if (!c) return false;
+    // 选股结果带着扫描时的市场与类别；不能只按六位代码猜，否则 sh000150 指数会被当成深市个股。
+    let mk = opt && opt.market != null ? +opt.market : undefined;
+    const cat = (opt && opt.cat) || 'stock';
+    try {
+      pickWatchItem({ code: c, name: name || '', cat,
+                      src: (opt && opt.src) || '', market: mk });
+      return true;
+    } catch (e) {
+      try { window.__chanReport && window.__chanReport('切换标的失败', e); } catch (x) {}
+      return false;
+    }
+  };
+
+  function activateWlCat(cat) {
+    if (!CATS.includes(cat)) return;
+    wlActive = cat;
+    document.querySelectorAll('.wl-tab').forEach(x => x.classList.toggle('on', x.dataset.cat === cat));
+    document.querySelectorAll('.wl-col').forEach(c => c.classList.toggle('active', c.dataset.cat === cat));
+    const col = document.querySelector('.wl-col[data-cat="' + cat + '"]');
+    if (col) col.scrollIntoView({ inline: 'start', block: 'nearest' });
+    if (cat === 'stock') ensureStockList();   // 首次切到个股才拉全市场名录，不拖慢首屏
+  }
+
+  const wlNormCode = s => String(s || '').trim().replace(/^(sh|sz|bj)/i, '').toLowerCase();
+  const wlNormName = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+
+  // ---------- 全市场匹配：输入代码 / 名称时跨五个分类找候选 ----------
+  // 原来的输入只筛「当前页签」的列表，全市场个股名录还要先切到「个股」才拉，
+  // 导致在「指数」页签输 601808 看不见任何结果。这里把所有分类的名录合成一张表，
+  // 输入即出候选，完整 6 位代码且全市场唯一命中时自动切换到该标的。
+  const WL_CAT_LABEL = { index: '指数', sector: '板块', stock: '个股', etf: 'ETF', global: '外围' };
+  let WL_SUG = [], WL_SUG_IDX = -1, WL_SUG_TIMER = 0, WL_RENDER_TIMER = 0, WL_LAST_AUTO = 0;
+  let WL_ALL_CACHE = null;
+
+  function wlAllCandidates() {
+    if (WL_ALL_CACHE && WL_ALL_CACHE.stockLoaded === WL_STOCK.loaded) return WL_ALL_CACHE.list;
+    const out = [], seen = new Set();
+    const add = (code, name, cat, src, market) => {
+      const c = String(code == null ? '' : code);
+      if (!c) return;
+      const key = cat + '|' + market + '|' + wlNormCode(c);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ code: c, name: name || '', cat: cat, src: src || '', market: market });
+    };
+    for (const cat of CATS) {
+      const catSrc = cat === 'sector' ? 'sw' : cat === 'global' ? 'global' : '';
+      for (const x of WATCHLIST[cat].items) add(x.code, x.name, x.cat || cat, x.src != null ? x.src : catSrc, x.market);
+    }
+    for (const cat of ['index', 'etf'])
+      for (const s of WL_BIG[cat].items) add(s[0], s[1], cat, '', s[2]);
+    if (WL_STOCK.loaded)
+      for (const s of WL_STOCK.items) add(s.code, s.name, 'stock', '', s.market);
+    WL_ALL_CACHE = { stockLoaded: WL_STOCK.loaded, list: out };
+    return out;
+  }
+  function wlRank(d, low, norm) {
+    const c = wlNormCode(d.code), n = wlNormName(d.name);
+    if (norm && c === norm) return 0;              // 代码完全一致
+    if (low && n === low) return 1;                // 名称完全一致
+    if (norm && c.indexOf(norm) === 0) return 2;   // 代码前缀
+    if (low && n.indexOf(low) === 0) return 3;     // 名称前缀
+    if (norm && c.indexOf(norm) > 0) return 4;
+    if (low && n.indexOf(low) > 0) return 5;
+    return -1;
+  }
+  function wlMatches(q) {
+    const low = String(q || '').trim().toLowerCase(), norm = wlNormCode(q);
+    if (!low) return [];
+    const buckets = [[], [], [], [], [], []];      // 按 rank 分桶，免去大数组 sort
+    for (const d of wlAllCandidates()) {
+      const r = wlRank(d, low, norm);
+      if (r < 0) continue;
+      buckets[r].push({ code: d.code, name: d.name, cat: d.cat,
+                        src: d.src, market: d.market, rank: r });
+    }
+    const out = [];
+    for (const b of buckets) {
+      for (const d of b) { out.push(d); if (out.length >= 12) return out; }
+    }
+    return out;
+  }
+  function renderSuggest(q) {
+    const box = $('wlSuggest');
+    if (!box) return;
+    WL_SUG = q ? wlMatches(q) : [];
+    WL_SUG_IDX = WL_SUG.length ? 0 : -1;
+    if (!WL_SUG.length) { box.classList.remove('show'); box.innerHTML = ''; return; }
+    const hd = '<div class="wl-sug-hd">全市场匹配 · '
+      + (WL_STOCK.loaded ? '含 ' + WL_STOCK.items.length + ' 只个股' : '个股名录加载中')
+      + ' · ↑↓ 选择 / 回车切换</div>';
+    box.innerHTML = hd + WL_SUG.map((d, i) =>
+      '<button class="wl-sug' + (i === 0 ? ' on' : '') + '" type="button" data-i="' + i + '" role="option">'
+      + '<span class="wl-sug-n">' + escapeHtml(d.name || d.code) + '</span>'
+      + '<span class="wl-sug-c">' + escapeHtml(d.code) + '</span>'
+      + '<span class="wl-sug-t">' + (WL_CAT_LABEL[d.cat] || d.cat) + '</span></button>').join('');
+    box.classList.add('show');
+  }
+  function wlSugMove(delta) {
+    const box = $('wlSuggest');
+    if (!box || !WL_SUG.length) return;
+    WL_SUG_IDX = (WL_SUG_IDX + delta + WL_SUG.length) % WL_SUG.length;
+    const btns = box.querySelectorAll('.wl-sug');
+    btns.forEach((b, i) => b.classList.toggle('on', i === WL_SUG_IDX));
+    if (btns[WL_SUG_IDX]) btns[WL_SUG_IDX].scrollIntoView({ block: 'nearest' });
+  }
+  function wlChoose(d, auto) {
+    if (!d) return;
+    if (d.cat && d.cat !== wlActive) activateWlCat(d.cat);
+    pickWatchItem(d);
+    const inp = $('wlSearch');
+    if (inp) inp.value = '';
+    WL_Q = '';
+    WL_STOCK.limit = WL_PAGE;
+    WL_BIG.index.limit = WL_PAGE;
+    WL_BIG.etf.limit = WL_PAGE;
+    applySearch();
+    renderSuggest('');
+    if (auto) toast('全市场匹配：' + (d.name || d.code) + ' ' + d.code);
+  }
+  function wlAutoMatch(q) {
+    const norm = wlNormCode(q);
+    if (!/^\d{6}$/.test(norm)) return;                    // 只对完整 6 位代码自动切换
+    if (Date.now() - WL_LAST_AUTO < 1600) return;         // 防连发
+    const exact = WL_SUG.filter(d => wlNormCode(d.code) === norm && d.rank === 0);
+    if (exact.length !== 1) return;                       // 同码多标的（000001）交给候选列表
+    if (wlNormCode(current && current.code) === norm) return;
+    WL_LAST_AUTO = Date.now();
+    wlChoose(exact[0], true);
+  }
+  function wlRefreshSuggest() {
+    const inp = $('wlSearch');
+    const q = inp ? String(inp.value || '').trim() : '';
+    if (q) { renderSuggest(q); wlAutoMatch(q); }
+  }
+
+  // 回车解析的优先级：① 用户眼前已筛出来的条目（当前分类优先）→ ② 全量名录
+  // → ③ 名录里没有的裸代码直接交给行情管线（如 601808 这类未内置个股）。
+  function wlDomCandidates() {
+    const all = [...document.querySelectorAll('.wl-col')];
+    const cols = all.filter(c => c.dataset.cat === wlActive)
+                    .concat(all.filter(c => c.dataset.cat !== wlActive));
+    const out = [];
+    for (const col of cols) {
+      for (const el of col.querySelectorAll('.wl-item')) {
+        if (el.style.display === 'none') continue;
+        out.push({ code: el.dataset.code, name: el.dataset.name || '', market: el.dataset.market,
+                   src: el.dataset.src || '', cat: el.dataset.cat });
+      }
+    }
+    return out;
+  }
+  function wlCatalogCandidates() {
+    const out = [];
+    for (const cat of CATS) {
+      const catSrc = cat === 'sector' ? 'sw' : cat === 'global' ? 'global' : '';
+      for (const x of WATCHLIST[cat].items) out.push({ code: x.code, name: x.name, src: x.src != null ? x.src : catSrc, cat: x.cat || cat });
+    }
+    for (const cat of ['index', 'etf']) {
+      for (const s of WL_BIG[cat].items) out.push({ code: s[0], name: s[1], market: s[2], cat });
+    }
+    if (WL_STOCK.loaded) {
+      for (const s of WL_STOCK.items) out.push({ code: s.code, name: s.name, market: s.market, cat: 'stock' });
+    }
+    return out;
+  }
+  function wlPickFrom(list, low, norm) {
+    if (!list.length) return null;
+    const exact = list.find(d => wlNormCode(d.code) === norm || wlNormName(d.name) === low);
+    if (exact) return exact;
+    return list.find(d => wlNormCode(d.code).indexOf(norm) >= 0 || wlNormName(d.name).indexOf(low) >= 0) || null;
+  }
+  function wlResolveQuery(raw) {
+    const low = String(raw || '').trim().toLowerCase();
+    const norm = wlNormCode(raw);
+    if (!low) return null;
+    let hit = wlPickFrom(wlDomCandidates(), low, norm) || wlPickFrom(wlCatalogCandidates(), low, norm);
+    if (hit) return hit;
+    // 名录外个股：按裸代码直连线上接口；从「中海油服(601808)」这类粘贴文本里也抠出 6 位代码
+    if (/^\d{6}$/.test(norm)) return { code: norm, cat: 'stock' };
+    const m = low.match(/\d{6}/);
+    if (m) return { code: m[0], cat: 'stock' };
+    if (/^[a-z]{2,10}$/.test(norm)) {
+      const g = GLOBAL_MAP[norm.toUpperCase()];
+      return { code: norm.toUpperCase(), cat: 'global', src: g ? 'global' : '' };
+    }
+    return null;
+  }
+  function wlEnterSwitch(raw) {
+    const q = String(raw || '').trim();
+    if (!q) return;
+    const d = wlResolveQuery(q);
+    if (!d) { toast('没找到「' + q + '」，换个代码或名称试试'); return; }
+    if (d.cat && d.cat !== wlActive) activateWlCat(d.cat);   // 跨分类命中时把列表也切过去
+    pickWatchItem(d);
+    // 切完清掉搜索词、恢复完整列表，免得一直停在过滤状态
+    const inp = $('wlSearch');
+    if (inp) inp.value = '';
+    WL_Q = '';
+    WL_STOCK.limit = WL_PAGE;
+    WL_BIG.index.limit = WL_PAGE;
+    WL_BIG.etf.limit = WL_PAGE;
+    applySearch();
+  }
+
+  function initWatchlist() {
+    renderWatchlist();
+    // 名录（板块 / 期货 / 外围）异步补：先按静态表出界面，拿到就替换并重绘，不阻塞首屏
+    ensureCatalog().catch(() => {});
+    $('wlTabs').addEventListener('click', e => {
+      const t = e.target.closest('.wl-tab'); if (!t) return;
+      activateWlCat(t.dataset.cat);
+    });
+    $('wlCols').addEventListener('click', e => {
+      // 「加载更多」优先于标的点击
+      if (e.target.closest('#wlStockMore')) {
+        WL_STOCK.limit += WL_PAGE;
+        renderStockItems();
+        return;
+      }
+      const more = e.target.closest('[data-more]');
+      if (more && WL_BIG[more.dataset.more]) {
+        WL_BIG[more.dataset.more].limit += WL_PAGE;
+        renderBigItems(more.dataset.more);
+        return;
+      }
+      // 行首星标：只切自选，不触发分组折叠/折叠标题或标的切换
+      const st = e.target.closest('.wl-star');
+      if (st) {
+        e.preventDefault();
+        e.stopPropagation();
+        const r = st.closest('.wl-item');
+        if (r) {
+          const mv = r.dataset.market;
+          toggleFavByData({ code: r.dataset.code, name: r.dataset.name, cat: r.dataset.cat,
+            src: r.dataset.src || '', market: (mv === undefined || mv === '') ? undefined : +mv });
+        }
+        return;
+      }
+      // 指数分组的折叠标题：先于标的点击处理（标题是 button，不是 .wl-item）
+      const fh = e.target.closest('[data-fold]');
+      if (fh) { toggleWlFold(fh.dataset.fold); return; }
+      const nb = e.target.closest('[data-notify]');
+      if (nb) {
+        const row = nb.closest('.wl-item');
+        const i = row ? (row.dataset.favKey
+          ? FAV.findIndex(f => favKey(f.code, f.cat, f.market) === row.dataset.favKey)
+          : favIndex(row.dataset.code, row.dataset.cat, row.dataset.market)) : -1;
+        if (i >= 0) {
+          FAV[i].notify = !FAV[i].notify;
+          saveFav();
+          nb.classList.toggle('on', !!FAV[i].notify);
+          nb.setAttribute('aria-pressed', FAV[i].notify ? 'true' : 'false');
+          nb.textContent = FAV[i].notify ? '开启' : '关闭';
+          nb.title = '通知设置（总开关）：当前' + (FAV[i].notify ? '开启（点击关闭）' : '关闭（点击开启）')
+            + '；开启后按选股页高亮的类型与周期推送企业微信';
+          try { notifySyncServer(); } catch (err) {}
+          try {
+            const cd = String(FAV[i].code || '');
+            if (FAV[i].notify) {
+              const hotN = NOTIFY_DEFS.filter(d => NOTIFY_ON[d.key]).length;
+              const perN = notifyPeriods().length;
+              toast(cd + ' 通知已开启' + (!hotN ? '，但选股页 8 个通知按钮全熄灭，暂不推送'
+                : (!perN ? '，但周期通知全熄灭，暂不推送' : '（' + hotN + ' 类类型 · ' + perN + ' 个周期）')));
+            } else toast(cd + ' 通知已关闭：不再推送该股任何信号');
+          } catch (err) {}
+        }
+        return;
+      }
+      const b = e.target.closest('.wl-item'); if (!b) return;
+      // 顶部代码输入框移除后曾有一句 q.value = code 对 null 赋值，导致点列表不切换；
+      // 现在点选与「搜索框回车」统一走 pickWatchItem，不再各自维护一份切换逻辑。
+      pickWatchItem({ code: b.dataset.code, src: b.dataset.src || '',
+                      cat: b.dataset.cat, market: b.dataset.market, name: b.dataset.name,
+                      noKline: b.dataset.nokline === '1' });
+    });
+    // 输入即跨全市场匹配：既保留原有五类列表过滤，也拉起统一候选；
+    // 首次输入就顺带加载全市场个股名录，不必先切到「个股」页签。
+    $('wlSearch').addEventListener('input', e => {
+      WL_Q = e.target.value || '';
+      WL_STOCK.limit = WL_PAGE;
+      WL_BIG.index.limit = WL_PAGE;
+      WL_BIG.etf.limit = WL_PAGE;
+      // 状态同步改，渲染防抖：applySearch() 与 renderSuggest() 都会整段重写三个列表的
+      // innerHTML，而中文输入法合成期间每个拼音字母都会触发一次 input（"shanghai" 就是 8 次）。
+      // 120ms 内只渲染最后一次，打字不再卡顿。
+      const q = WL_Q.trim();
+      if (q) ensureStockList();
+      clearTimeout(WL_RENDER_TIMER);
+      WL_RENDER_TIMER = setTimeout(() => { applySearch(); renderSuggest(WL_Q.trim()); }, 120);
+      clearTimeout(WL_SUG_TIMER);
+      WL_SUG_TIMER = setTimeout(() => { if (q && WL_Q.trim() === q) wlAutoMatch(q); }, 320);
+    });
+    // 候选用 mousedown 选中，避免 input 先失焦把候选收掉
+    $('wlSuggest').addEventListener('mousedown', e => {
+      const b = e.target.closest('.wl-sug'); if (!b) return;
+      e.preventDefault();
+      wlChoose(WL_SUG[+b.dataset.i], false);
+    });
+    $('wlSearch').addEventListener('blur', () => {
+      setTimeout(() => { if (document.activeElement !== $('wlSearch')) renderSuggest(''); }, 160);
+    });
+    // 回车 = 直接切换到输入的标的（输入框仍保留「输入即筛」功能）。
+    // 中文输入法选词时的回车（isComposing / keyCode 229）必须放过，否则打「茅台」选词就跳走了。
+    $('wlSearch').addEventListener('keydown', e => {
+      if (e.key === 'Escape') { renderSuggest(''); return; }
+      const box = $('wlSuggest');
+      if (box && box.classList.contains('show') && WL_SUG.length
+          && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        wlSugMove(e.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (e.key !== 'Enter' && e.keyCode !== 13) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();          // type=search 的回车默认行为，别让它再触发一次
+      if (box && box.classList.contains('show') && WL_SUG.length && WL_SUG_IDX >= 0) {
+        wlChoose(WL_SUG[WL_SUG_IDX], false);   // 有候选时优先选高亮项（带名称与市场记忆）
+        return;
+      }
+      wlEnterSwitch(e.target.value);           // 没候选时仍走原来的裸代码 / 粘贴文本兜底
+    });
+    // 滚到接近底部时自动续一批，省得一路点「加载更多」
+    $('wlCols').addEventListener('scroll', () => {
+      if (WL_Q) return;
+      const el = $('wlCols');
+      if (el.scrollTop + el.clientHeight < el.scrollHeight - 140) return;
+      if (wlActive === 'stock') {
+        if (!WL_STOCK.loaded || WL_STOCK.limit >= WL_STOCK.items.length) return;
+        WL_STOCK.limit = Math.min(WL_STOCK.items.length, WL_STOCK.limit + WL_PAGE);
+        renderStockItems();
+        return;
+      }
+      const st = WL_BIG[wlActive];
+      if (!st || st.limit >= st.items.length) return;
+      st.limit = Math.min(st.items.length, st.limit + WL_PAGE);
+      renderBigItems(wlActive);
+    });
+    $('wlHead').addEventListener('click', e => {
+      // 点到 tab、标的、搜索框、折叠按钮时不折叠（搜索框已上移到标题行）
+      if (e.target.closest('.wl-tab') || e.target.closest('.wl-item') || e.target.closest('#wlSearch')
+          || e.target.closest('#sideToggle')) return;
+      $('watchlist').classList.toggle('collapsed');
+      renderSuggest('');
+    });
+  }
+
+
+  // ---------- 图例开关 ----------
+  // 每个开关的状态集中成一张表：单项开关和「整组」开关都走这两条函数，
+  // 免得两处各改一半、或者整组切换时漏掉某个变量（原先是 17 个 if / 三目拼出来的）。
+  // ===== v179 单一数据源：legendState =====
+  // 图例按钮的高亮、主图图层、方案默认状态全部读这一张表；
+  // 旧的 showXxx 变量降级为「绘制期镜像」，每次 draw 前由 syncLegendMirrors() 从 legendState 灌入，
+  // 任何地方都不再从按钮 class 反推状态。
+  const LEGEND_DEFAULTS = {
+    inc: true, merge: true, frac: true, bad: false, pend: true,
+    bi: true, feat: true, bizs: true, bibs: true, bei: true,
+    seg: true, segzs: true, trends: true, segbs: true, segbei: true,
+    zsplain: true, zsup9: false, zsexpand: false,
+    num: true, dyn: true, op: true,
+  };
+  const legendState = Object.assign({}, LEGEND_DEFAULTS);
+  // 买卖点分类筛选：六类可叠加多选，全部选中为默认态
+  let bsTypeSel = new Set(['b1', 'b2', 'b3', 's1', 's2', 's3']);
+  // 背驰分类筛选：四类可叠加多选，全部选中为默认态（与买卖点同构）
+  const BEI_KIND_KEY = { '趋势背驰': 'qb', '盘整背驰': 'pb', '类趋势背驰': 'lqb', '类盘整背驰': 'lpb' };
+  const BEI_TYPE_ALL = ['qb', 'pb', 'lqb', 'lpb'];
+  let beiTypeSel = new Set(BEI_TYPE_ALL);
+  // 绘制期镜像（历史绘制函数仍读这些变量名；值只由 legendState 写入）
+  const LEGEND_MIRROR = {
+    inc: v => showInc = v, merge: v => showMerge = v, frac: v => showFrac = v,
+    bad: v => showBad = v, pend: v => showPend = v, bi: v => showBi = v,
+    feat: v => showFeat = v, bizs: v => showBiZs = v, bibs: v => showBiBS = v,
+    bei: v => showBiBei = v, seg: v => showSeg = v, segzs: v => showSegZs = v,
+    trends: v => showTrends = v, segbs: v => showSegBS = v, segbei: v => showSegBei = v,
+    zsplain: v => showZsPlain = v, zsup9: v => showZsUp9 = v, zsexpand: v => showZsExpand = v,
+    num: v => showNum = v, dyn: v => showDyn = v, op: v => showOp = v,
+  };
+  function syncLegendMirrors() { Object.keys(legendState).forEach(k => { if (LEGEND_MIRROR[k]) LEGEND_MIRROR[k](!!legendState[k]); }); }
+  const LG_TOGGLES = {};
+  Object.keys(LEGEND_DEFAULTS).forEach(k => {
+    LG_TOGGLES[k] = [() => !!legendState[k], v => { legendState[k] = !!v; if (LEGEND_MIRROR[k]) LEGEND_MIRROR[k](!!v); }];
+  });
+  const lgOn = k => !!(LG_TOGGLES[k] && LG_TOGGLES[k][0]());
+  // 每套方案一份独立图例状态；切换时保存 / 恢复，首次进入用方案默认值。
+  const planLegendSaved = Object.create(null);
+  let planRecCache = null;          // 最近一次推荐 {i, alt, why}：图例筛选、快捷入口高亮与日志标题都用它
+  // 方案一~三 / 短差程序 / 分段反弹 / 策略谱系 / 三类点完备性 / 中小资金高效：
+  // 按分解级别裁剪主图图例：返回当前级别允许开启的结构图层键
+  function planLevelLegendKeys(i) {
+    const seg = opLv === 'seg';
+    if (i === 0) return seg ? ['bi', 'seg', 'num', 'dyn'] : ['bi', 'num', 'dyn'];
+    // 表里关系：笔级别 包含/合并/分型/待确认/笔/序号/动力，线段级别 笔/特征序列/线段/序号/动力
+    if (i === 8) return seg ? ['bi', 'feat', 'seg', 'num', 'dyn']
+      : ['inc', 'merge', 'frac', 'pend', 'bi', 'num', 'dyn'];
+    if ([1, 2, 3, 4, 5, 7, 10].indexOf(i) >= 0) return seg
+      ? ['bi', 'seg', 'segzs', 'segbs', 'segbei', 'num', 'dyn']
+      : ['bi', 'bizs', 'bibs', 'bei', 'num', 'dyn'];
+    // 中枢震荡监视器：笔级别 笔/笔中枢，线段级别加 线段/段中枢（笔中枢保留）
+    if (i === 6) return seg
+      ? ['bi', 'bizs', 'seg', 'segzs', 'num', 'dyn']
+      : ['bi', 'bizs', 'num', 'dyn'];
+    // 中阴阶段：笔级别 笔/笔中枢，线段级别 笔/线段/段中枢
+    if (i === 9) return seg
+      ? ['bi', 'seg', 'segzs', 'num', 'dyn']
+      : ['bi', 'bizs', 'num', 'dyn'];
+    return null;
+  }
+  function planLegendDefaults(i) {
+    const base = Object.assign({}, LEGEND_DEFAULTS);
+    // 非图层项（包含/分型等）沿用当前状态，不被方案重置
+    if (typeof PLAN_LAYER_DEFAULTS !== 'undefined' && PLAN_LAYER_DEFAULTS) Object.assign(base, PLAN_LAYER_DEFAULTS);
+    const cfg = (typeof PLAN_CHART !== 'undefined' && PLAN_CHART[i]) || null;
+    if (cfg) Object.keys(cfg).forEach(k => { if (k in base) base[k] = !!cfg[k]; });
+    // 走级别联动的方案：按笔/线段级别给最小集
+    const lvKeys = planLevelLegendKeys(i);
+    if (lvKeys) {
+      CHAN_LAYERS.forEach(k => { if (k in base) base[k] = lvKeys.indexOf(k) >= 0; });
+      if ('op' in base) base.op = i === 0;
+      ZS_ALG_KEYS.forEach(k => { if (k in base) base[k] = k === 'zsplain' && i !== 8; });
+      base.zsplain = i !== 8;
+      return base;
+    }
+    return base;
+  }
+  function planLegendKey() { return planIdx; }   // -1 = 还在「按当下推荐」，不算任何一套方案
+  function savePlanLegend(i) {
+    // 推荐视图没有自己的方案槽，别把默认全开的状态写进方案1，否则第一次进方案1拿不到默认值
+    if (!(i >= 0)) return;
+    planLegendSaved[i] = Object.assign({}, legendState);
+  }
+  // v180：方案 → 图例的硬性映射。切换方案时先全部置 false，再按规则点亮；
+  // 不再沿用历史存档，彻底消灭「按钮亮着但图里没有」。
+  const STRATEGY_LEGEND = {
+    // 走级别联动的方案不走静态映射：按 opLv 笔/线段级别动态裁剪，见 planLevelLegendKeys / applyStrategyLegend 开头
+  };
+  function applyStrategyLegend(i) {
+    const id = Number(i);
+    // 级别联动方案：按笔级别 / 线段级别精确设置结构层、中枢状态与序号/动力，避免切换残留
+    const lvKeys = planLevelLegendKeys(id);
+    if (lvKeys) {
+      CHAN_LAYERS.forEach(k => { if (k in legendState) legendState[k] = lvKeys.indexOf(k) >= 0; });
+      if ('op' in legendState) legendState.op = id === 0;
+      ZS_ALG_KEYS.forEach(k => { if (k in legendState) legendState[k] = (k === 'zsplain' && id !== 8); });
+      legendState.zsplain = id !== 8;
+      syncLegendMirrors();
+      if (typeof lgSyncClasses === 'function') lgSyncClasses();
+      if (typeof lgSyncGroups === 'function') lgSyncGroups();
+      planLegendSaved[id] = Object.assign({}, legendState);
+      return;
+    }
+    // 第一步：只重置「结构图层」——包含/合并/分型/待确认 属于 K 线处理，不该被方案切换灭掉
+    // 包含/合并/分型/无效/待确认 是「K线怎么画」，不属于方案结构层，切换方案不动它们
+    const KEEP_LAYERS = { inc: 1, merge: 1, frac: 1, bad: 1, pend: 1 };
+    CHAN_LAYERS.forEach(k => { if (!KEEP_LAYERS[k] && k in legendState) legendState[k] = false; });
+    if ('op' in legendState) legendState.op = false;
+    ZS_ALG_KEYS.forEach(k => { if (k in legendState) legendState[k] = false; });
+    legendState.zsplain = true;
+    // 第二步：按方案规则点亮
+    const rule = STRATEGY_LEGEND[id];
+    if (rule) {
+      rule.on.forEach(k => { if (k in legendState) legendState[k] = true; });
+      rule.off.forEach(k => { if (k in legendState) legendState[k] = false; });
+      // 兜底：任何层都不能既亮着又没有底层数据 → 保留基础骨架
+      legendState.bi = true;
+    } else {
+      // 方案4~11：按 PLAN_CHART 默认（未声明项保持关闭）
+      const d = planLegendDefaults(id);
+      Object.keys(legendState).forEach(k => { legendState[k] = !!d[k]; });
+    }
+    syncLegendMirrors();
+    if (!bsTypeSel.size && (showBiBS || showSegBS)) bsTypeSel = new Set(['b1', 'b2', 'b3', 's1', 's2', 's3']);
+    if (!beiTypeSel.size && (showBiBei || showSegBei)) beiTypeSel = new Set(BEI_TYPE_ALL);
+    if (typeof lgSyncClasses === 'function') lgSyncClasses();
+    if (typeof lgSyncGroups === 'function') lgSyncGroups();
+    planLegendSaved[id >= 0 ? id : 0] = Object.assign({}, legendState);
+  }
+  // 兼容旧调用点：applyPlanLegend 现在等价于强制映射
+  function applyPlanLegend(i) {
+    applyStrategyLegend(i);
+    if (typeof refreshLogState === 'function') refreshLogState();
+  }
+  // 图例点击：只反转 legendState 里对应位，保存进当前方案，再交给统一重绘入口
+  function lgToggleByUser(k) {
+    if (!LG_TOGGLES[k]) return;
+    const forceOn = origOnly;
+    origRelease();
+    lgApply(k, forceOn ? true : !lgOn(k));
+    savePlanLegend(planLegendKey());
+    if (typeof drawSoon === 'function') drawSoon(); else if (typeof draw === 'function') draw();
+  }
+  function lgApply(k, on) {
+    const t = LG_TOGGLES[k];
+    if (!t) {
+      // 键名不存在时原来直接静默 return，代价极大：老代码里「动力」的键写成了 'power'
+      // （真名是 'dyn'），于是在快照/全关/均线让位等所有列表里都成了空操作，
+      // 表现就是「总开关已经清屏，动力按钮还亮着」（用户 m02129）。宁可吵一声。
+      if (window.console && console.warn) console.warn('[chan] 未知图例键：' + k);
+      return;
+    }
+    if (on && !bsTypeSel.size && (k === 'bibs' || k === 'segbs')) bsTypeSel = new Set(['b1', 'b2', 'b3', 's1', 's2', 's3']);
+    if (on && !beiTypeSel.size && (k === 'bei' || k === 'segbei')) beiTypeSel = new Set(BEI_TYPE_ALL);
+    t[1](on);
+    LG_TOUCHED.add(k);       // 用户显式操作过：窄屏也按这个设置绘制
+    // 高亮只由 legendState 决定：这里不再直接改按钮 class，统一由 lgSyncClasses 反映
+    if (typeof lgSyncClasses === 'function') lgSyncClasses();
+    // 清屏状态下用户又点亮了某一项：总开关跟着亮，否则按钮不亮却画出来了
+    if (on && !showInd) { showInd = true; if (typeof indSync === 'function') indSync(); }
+    // 均线（三吻 / 八线）与缠论图层互斥：点亮任何一个缠论图元，均线自动收起。
+    // 否则会出现「三吻的折线旁边还堆着笔、段、中枢」——两套体系量的不是一回事。
+    const isChan = CHAN_LAYERS.indexOf(k) >= 0 || ZS_ALG_KEYS.indexOf(k) >= 0;
+    if (on && isChan && showMA) {
+      showMA = false;
+      if (subIndicator === 'band') subIndicator = 'macd';
+      if (typeof maBtnSync === 'function') maBtnSync();
+      if (typeof maLogOn !== 'undefined' && maLogOn && typeof setLogView === 'function') setLogView('');
+    }
+  }
+  // 「中枢状态」三套算法是单选：点哪个就切到哪套，另外两个自动关掉。
+  // 它们是三种「怎么划分中枢」的算法，画的是三套不同的中枢，同时开会叠在一起。
+  const ZS_ALG_KEYS = ['zsplain', 'zsup9', 'zsexpand'];
+  function zsAlgSelect(k) {
+    origRelease();
+    ZS_ALG_KEYS.forEach(x => { legendState[x] = (x === k); if (LG_TOGGLES[x]) LG_TOGGLES[x][1](legendState[x]); LG_TOUCHED.add(x); });
+    savePlanLegend(planLegendKey());
+    if (typeof lgSyncClasses === 'function') lgSyncClasses();
+    if (!showInd) { showInd = true; if (typeof indSync === 'function') indSync(); }
+    // 买卖点/背驰/走势跟着这套中枢一起换（三套各算好一份，这里只切指针）
+    try { applyTierAnalysis(true); } catch (e) { if (window.__chanReport) window.__chanReport('切换中枢算法后重算失败', e); }
+    try { notifySyncServer(); } catch (e) {}
+  }
+  // 按钮的亮/灭必须跟真实开关一致：个别项（如「无效」分型）默认是关的，HTML 里却没带 off，
+  // 于是快照记录的是 false、恢复后按钮才补上 off——看起来像「恢复得不对」。
+  function bsLayerOn() { return !!(showBiBS || showSegBS); }
+  function beiLayerOn() { return !!(showBiBei || showSegBei); }
+  function bsSync() {
+    const box = document.getElementById('bsBlock');
+    if (!box) return;
+    const on = bsLayerOn() && bsTypeSel.size > 0;
+    showBsAll = on;
+    const head = document.getElementById('bsToggle');
+    if (head) {
+      head.classList.toggle('on', on);
+      head.classList.toggle('off-all', !on);
+      head.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    box.querySelectorAll('.bs-sub').forEach(el => {
+      const active = on && bsTypeSel.has(el.dataset.bsType);
+      el.classList.toggle('on', active);
+      el.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+  function beiSync() {
+    const box = document.getElementById('beiBlock');
+    if (!box) return;
+    const on = beiLayerOn() && beiTypeSel.size > 0;
+    const head = document.getElementById('beiToggle');
+    if (head) {
+      head.classList.toggle('on', on);
+      head.classList.toggle('off-all', !on);
+      head.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    box.querySelectorAll('.bei-sub').forEach(el => {
+      const active = on && beiTypeSel.has(el.dataset.beiType);
+      el.classList.toggle('on', active);
+      el.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+  function lgSyncClasses() {
+    document.querySelectorAll('.lg[data-toggle]').forEach(el => {
+      const k = el.dataset.toggle;
+      if (!LG_TOGGLES[k]) return;
+      const on = !!legendState[k];
+      // v180：on/off 两个类都由状态写死，任何“历史遗留的 on”都会被摘掉
+      el.classList.toggle('on', on);
+      el.classList.toggle('off', !on);
+      el.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    bsSync();
+    beiSync();
+  }
+  // 日志视图 ↔ 主图图层的联动：三个视图各有一套固定的图元组合，切过去就连主图一起换，
+  // 否则会出现「日志在讲均线，主图上还堆着中枢和买卖点」的错位。
+  const CHAN_LAYERS = ['inc', 'merge', 'frac', 'bad', 'pend', 'bi', 'feat', 'bizs', 'bibs', 'bei',
+    'seg', 'segzs', 'trends', 'segbs', 'segbei', 'num', 'dyn'];
+  function applyChartPreset(v) {
+    const set = (k, on) => { if (LG_TOGGLES[k]) lgApply(k, on); };
+    if (v === 'nest') {
+      // 区间套：包含 / 合并 / 分型 / 待确认 / 笔 / 线段 / 序号 / 动力
+      CHAN_LAYERS.forEach(k => set(k, false));
+      ['op', 'zsplain', 'zsup9', 'zsexpand'].forEach(k => set(k, false));
+      ['inc', 'merge', 'frac', 'pend', 'bi', 'seg', 'num', 'dyn'].forEach(k => set(k, true));
+      showMA = false; showInd = true;
+    } else if (v === 'plan') {
+      // 只有「方案一 · 同级别分解」按分解级别给最小集；方案二~十各自的图层由 PLAN_CHART 决定，
+      // 这里不能覆盖，否则选方案二时它要的段买卖/段中枢会被一起关掉。
+      // 还没选过方案时看「按当下推荐」那一套；推荐是懒算的，这里补算一次再取
+      if (!planRecCache && typeof planRecommend === 'function') {
+        try { const r = planRecommend(currentPeriod); if (r) planRecCache = r; } catch (e) {}
+      }
+      const shown = (planIdx >= 0) ? planIdx : ((recLogOn && logView === 'plan' && planRecCache) ? planRecCache.i : -1);
+      if (shown >= 0) applyPlanLegend(shown);   // 恢复该方案上次的手工状态（首次=方案默认值）
+      showMA = false; showInd = true;
+    } else if (v === 'ma') {
+      // 均线系统：缠论图元全让位，只留均线
+      CHAN_LAYERS.forEach(k => set(k, false));
+      showMA = true; showInd = true;
+    } else if (v === 'fcast') {
+      // 后续推测：按「推演级别」给最小集（2026-11-18 m06976）——
+      //   笔级别  = 笔 + 笔中枢 + 笔买卖 + 笔背驰
+      //   线段级别 = 笔 + 线段 + 段中枢 + 段买卖 + 段背驰
+      // 换级别时主图的图元跟着换，否则日志在讲线段、图上还是笔级别那套。
+      CHAN_LAYERS.forEach(k => set(k, false));
+      set('op', false);            // 同级别分解标注是方案一的叠层，推演视图里让位
+      set('bi', true);
+      set('num', true);
+      if (typeof fcastLv !== 'undefined' && fcastLv === 'bi') {
+        set('bizs', true); set('bibs', true); set('bei', true);
+      } else {
+        set('seg', true); set('segzs', true); set('segbs', true); set('segbei', true);
+      }
+      set('zsplain', true); set('zsup9', false); set('zsexpand', false);
+      showMA = false; showInd = true;
+    } else if (!v || v === 'six' || v === 'proc') {
+      // 都不看（或只看六问/推演）时回到「全套」默认，避免上一步的裁剪残留
+      CHAN_LAYERS.forEach(k => set(k, true));
+      set('bad', false);
+      set('op', true);
+      set('zsplain', true); set('zsup9', false); set('zsexpand', false);
+      showInd = true;
+    }
+    lgSyncGroups();
+    if (typeof lgSyncClasses === 'function') lgSyncClasses();
+    if (typeof indSync === 'function') indSync();
+    if (typeof maBtnSync === 'function') maBtnSync();
+    if (typeof draw === 'function') draw();
+    if (typeof refreshLogState === 'function') refreshLogState();
+  }
+
+  // 组名 = 该组的总开关：组内只要有一颗亮着，组名就点亮；全关才变暗。
+  // 原来分成「部分开启半亮 / 全部开启不亮」，半亮和全亮肉眼分不出，
+  // 反而看不出这组到底开没开。现在只有两种状态：有亮 → 亮，全灭 → 暗。
+  function lgGroupKeys(b) {
+    const keys = [...b.querySelectorAll('.lg[data-toggle]')].map(x => x.dataset.toggle);
+    if (b.classList.contains('g-zs')) ['bizs', 'segzs'].forEach(k => { if (keys.indexOf(k) < 0) keys.push(k); });
+    return keys;
+  }
+  function lgSyncGroups() {
+    document.querySelectorAll('.lg-block').forEach(b => {
+      if (b.classList.contains('g-bs') || b.classList.contains('g-bei')) return;   // 买卖点/背驰组由各自 sync 维护高亮
+      const g = b.querySelector('.lg-grp');
+      if (!g) return;
+      const keys = lgGroupKeys(b);
+      const on = keys.filter(k => lgOn(k)).length;
+      if (g.dataset.tip == null) g.dataset.tip = g.getAttribute('title') || '';
+      const algOnly = keys.length > 0 && keys.every(k => ZS_ALG_KEYS.indexOf(k) >= 0);
+      g.classList.toggle('on', on > 0);
+      g.classList.toggle('off-all', on === 0);
+      g.classList.remove('part');
+      g.setAttribute('title', algOnly
+        ? g.dataset.tip + '（单选：三套算法各画各自的全套中枢，点哪个切哪套）'
+        : g.dataset.tip + '（点击整组' + (on ? '隐藏' : '显示') + '）');
+    });
+  }
+  // 整组切换要一次画完，不能每个开关各调一次 draw（日线 5000 根时一次就几十毫秒）
+  function refreshLogState() {
+    if (lastResult) {
+      try {
+        curState = stateOf(lastResult);
+        curState.src = lastSrcName || '';
+        periodStates[currentPeriod] = curState;
+      } catch (e) {}
+    }
+    renderLog();
+  }
+  function lgRedraw(keys) {
+    origRelease();
+    if (keys.indexOf('bibs') >= 0 || keys.indexOf('segbs') >= 0) refreshLogState();
+    else if (keys.indexOf('bad') >= 0 || keys.indexOf('pend') >= 0) renderLog();
+    draw();
+  }
+  // 「笔中枢 / 段中枢」与「中枢状态」联动：三套算法一个都没选时画面上一个中枢框都没有，
+  // 这时点亮笔/段中枢看起来毫无反应，所以顺手切回默认的「不升级」。
+  document.querySelectorAll('.lg[data-toggle]').forEach(el => {
+    el.addEventListener('click', () => {
+      const k = el.dataset.toggle;
+      // 中枢状态三选一：单选切换，不走开关逻辑
+      if (ZS_ALG_KEYS.indexOf(k) >= 0) {
+        if (!lgOn('bizs') && !lgOn('segzs')) { lgApply('bizs', true); lgApply('segzs', true); }
+        zsAlgSelect(k);
+        lgSyncGroups();
+        draw();
+        // 监视器卡片读的是当前档的中枢区间：切档后立刻重渲染，别让日志停在旧数值上。
+        try { if (typeof showPlan !== 'undefined' && showPlan) renderLog(); } catch (e) {}
+        return;
+      }
+      const turningOn = !lgOn(k);
+      const touched = [k];
+      lgToggleByUser(k);
+      if ((k === 'bizs' || k === 'segzs') && turningOn && !lgOn('zsplain') && !lgOn('zsup9') && !lgOn('zsexpand')) {
+        zsAlgSelect('zsplain');
+        touched.push('zsplain', 'zsup9', 'zsexpand');
+      }
+      lgSyncGroups();
+      lgRedraw(touched);
+    });
+  });
+  // 组名本身就是整组开关：组里还有开着的就全部关掉，已经全关就全部打开。
+  // 「全关 → 全开」而不是简单取反，是为了单个关掉几个后点组名能一键恢复。
+  document.querySelectorAll('.lg-block').forEach(b => {
+    if (b.classList.contains('g-bs') || b.classList.contains('g-bei')) return;   // 买卖点/背驰按钮负责组内状态，不整组关层
+    const g = b.querySelector('.lg-grp');
+    if (!g) return;
+    g.addEventListener('click', () => {
+      const keys = lgGroupKeys(b);
+      const anyOn = keys.some(k => lgOn(k));
+      const forceOn = origOnly;
+      origRelease();
+      if (forceOn || !anyOn) {
+        const hasZs = keys.some(k => ZS_ALG_KEYS.indexOf(k) >= 0);
+        keys.forEach(k => { if (ZS_ALG_KEYS.indexOf(k) < 0) lgApply(k, true); });
+        if (hasZs) zsAlgSelect('zsplain');
+      } else {
+        keys.forEach(k => lgApply(k, false));
+      }
+      savePlanLegend(planLegendKey());
+      lgSyncGroups();
+      lgRedraw(keys);
+    });
+  });
+  // 买卖点：总开关控制主图显隐，六个分类子钮各自独立多选
+  const bsBlockEl = document.getElementById('bsBlock');
+  const bsToggleEl = document.getElementById('bsToggle');
+  if (bsToggleEl && bsBlockEl) {
+    bsToggleEl.addEventListener('click', () => {
+      const forceOn = origOnly;
+      const wasOn = bsLayerOn() && bsTypeSel.size > 0;
+      origRelease();
+      if (forceOn || !wasOn) {
+        if (!bsLayerOn()) { lgApply('bibs', true); lgApply('segbs', true); }
+        if (forceOn || !bsTypeSel.size) bsTypeSel = new Set(['b1', 'b2', 'b3', 's1', 's2', 's3']);
+      } else {
+        bsTypeSel.clear();
+        lgApply('bibs', false); lgApply('segbs', false);
+      }
+      bsSync();
+      lgSyncGroups();
+      draw();
+      refreshLogState();
+    });
+  }
+  const bsSubrowEl = document.getElementById('bsSubrow');
+  if (bsSubrowEl) {
+    bsSubrowEl.addEventListener('click', e => {
+      const b = e.target.closest('.bs-sub');
+      if (!b) return;
+      const forceOn = origOnly;
+      const t = b.dataset.bsType || '';
+      const wasLayerOn = bsLayerOn();
+      const wasOn = wasLayerOn && bsTypeSel.has(t);
+      origRelease();
+      if (!wasLayerOn) {
+        bsTypeSel = new Set([t]);
+        lgApply('bibs', true); lgApply('segbs', true);
+      } else if (forceOn || !wasOn) bsTypeSel.add(t);
+      else {
+        bsTypeSel.delete(t);
+        if (!bsTypeSel.size) { lgApply('bibs', false); lgApply('segbs', false); }
+      }
+      bsSync();
+      lgSyncGroups();
+      draw();
+      refreshLogState();
+    });
+  }
+  // 背驰：总开关控制主图背驰标记显隐，四个分类子钮各自独立多选
+  const beiBlockEl = document.getElementById('beiBlock');
+  const beiToggleEl = document.getElementById('beiToggle');
+  if (beiToggleEl && beiBlockEl) {
+    beiToggleEl.addEventListener('click', () => {
+      const forceOn = origOnly;
+      const wasOn = beiLayerOn() && beiTypeSel.size > 0;
+      origRelease();
+      if (forceOn || !wasOn) {
+        if (!beiLayerOn()) { lgApply('bei', true); lgApply('segbei', true); }
+        if (forceOn || !beiTypeSel.size) beiTypeSel = new Set(BEI_TYPE_ALL);
+      } else {
+        beiTypeSel.clear();
+        lgApply('bei', false); lgApply('segbei', false);
+      }
+      beiSync();
+      lgSyncGroups();
+      draw();
+      refreshLogState();
+    });
+  }
+  const beiSubrowEl = document.getElementById('beiSubrow');
+  if (beiSubrowEl) {
+    beiSubrowEl.addEventListener('click', e => {
+      const b = e.target.closest('.bei-sub');
+      if (!b) return;
+      const forceOn = origOnly;
+      const t = b.dataset.beiType || '';
+      const wasLayerOn = beiLayerOn();
+      const wasOn = wasLayerOn && beiTypeSel.has(t);
+      origRelease();
+      if (!wasLayerOn) {
+        beiTypeSel = new Set([t]);
+        lgApply('bei', true); lgApply('segbei', true);
+      } else if (forceOn || !wasOn) beiTypeSel.add(t);
+      else {
+        beiTypeSel.delete(t);
+        if (!beiTypeSel.size) { lgApply('bei', false); lgApply('segbei', false); }
+      }
+      beiSync();
+      lgSyncGroups();
+      draw();
+      refreshLogState();
+    });
+  }
+  // 初始态用变量统一刷一遍 class：胶囊的 on 态（蓝底蓝框）比旧的纯透明度更显眼，
+  // 不能让 HTML 里写死的 on/off 与变量值错配。直接改 class，不走 lgApply，
+  // 避免把 22 个开关都记成「用户点过」而让窄屏默认隐藏逻辑失效。
+  lgSyncClasses();
+  lgSyncGroups();
+  bsSync();
+  beiSync();
+
+  // 指标区三个开关：总开关（指标）+ 三个独立单项（MACD / BOLL / 成交额）。
+  // 以前「指标」是在 MACD ↔ BOLL 之间轮换的切换键，单项也是互斥的；现在都做成开关：
+  //   总开关只管「显示/隐藏全部指标」，单项各管自己（MACD 与 BOLL 共用一块副图，所以互斥只发生在两者之间）。
+  // 指标组里是否还有任意一项处于开启状态（副图 MACD / BOLL、成交额、主图均线）。
+  // 「指标」按钮是总指示 + 总开关：组内各项全关时它必须跟着熄灭，
+  // ---------- 总开关：指标按钮 = 「上次画了什么」的快照开关 ----------
+  // 关：把所有图元（含笔/段/中枢/买卖/背驰/分型/序号/力度）与副图、均线一起熄掉，并记住熄之前的状态；
+  // 开：按快照原样恢复。这样它既是「一键清屏」，又不会像普通 toggle 那样把配置冲掉。
+  const LAYER_KEYS = ['inc', 'merge', 'frac', 'bad', 'pend', 'bi', 'feat', 'bizs', 'bibs', 'bei',
+    'seg', 'segzs', 'trends', 'segbs', 'segbei', 'num', 'dyn', 'op'];
+  let layerSnap = null;
+  // 清屏时被顺手收起的三个容器（图例 / 操作 / 日志）的展开状态。
+  // 必须一起记一起还：hideBoxes() 只负责收，收完不还的话「图例」「操作」就只剩表头点开这一条路，
+  // 用户按指标按钮再点一次看到的是裸 K 回来了、容器却没回来，会以为按钮坏了（用户 m02061）。
+  let indBoxSnap = null;
+  function layersSnapshot() {
+    const o = { _zs: ZS_ALG_KEYS.find(k => lgOn(k)) || '', _ma: showMA, _sub: subIndicator, _amt: showAmt,
+      _bs: [...bsTypeSel], _bei: [...beiTypeSel] };
+    LAYER_KEYS.forEach(k => o[k] = lgOn(k));
+    return o;
+  }
+  function layersRestore(s) {
+    if (s._bs) bsTypeSel = new Set(s._bs);
+    if (s._bei) beiTypeSel = new Set(s._bei);
+    LAYER_KEYS.forEach(k => lgApply(k, s[k] !== false));
+    const zs = s._zs === undefined ? 'zsplain' : s._zs;
+    ZS_ALG_KEYS.forEach(k => lgApply(k, k === zs));
+    showMA = !!s._ma; subIndicator = s._sub || 'macd'; showAmt = !!s._amt;
+    bsSync(); beiSync();
+  }
+  function layersAllOff() {
+    LAYER_KEYS.forEach(k => lgApply(k, false));
+    ZS_ALG_KEYS.forEach(k => lgApply(k, false));
+    showMA = false; subIndicator = 'none'; showAmt = false;
+  }
+  function indSync() {
+    const active = indActive();
+    const ib = $('indBtn');
+    if (ib) {
+      // 「指标」是这一组的总开关：右边的 MACD / BOLL / 三吻 / 八线 / 成交量
+      // 只要有一颗亮着它就亮，全关（或已清屏）才灭。原来只看清屏标记 showInd，
+      // 副图明明开着它却是灰的，看起来像总开关没开。
+      const anyInd = !!active;
+      ib.classList.toggle('on', !!showInd && anyInd);
+      ib.title = (showInd ? (anyInd
+        ? '指标总开关：当前显示「' + ({ macd: 'MACD', boll: 'BOLL', amt: '成交量', kiss: '三吻', cls: '八线' }[active] || '') + '」（点一下清屏，状态会被记住）'
+        : '指标总开关：组内指标全部关掉了（点一下清屏）')
+        : '指标总开关：已清屏（点一下按上次显示的状态原样恢复）');
+    }
+    if (typeof lgSyncClasses === 'function') lgSyncClasses();
+    document.querySelectorAll('.subbtns button[data-sub]').forEach(x => {
+      const k = x.dataset.sub;
+      const own = (k === active);
+      x.classList.toggle('on', !!showInd && own);
+      const desc = k === 'amt' ? '成交量副图 + 量能日志'
+        : (k === 'macd' ? 'MACD(12,26,9) 副图 + 用法日志' : 'BOLL(20,2) 副图 + 用法日志');
+      x.title = desc + (own && showInd
+        ? '：显示中（再点一下连同其它四颗一起收起）'
+        : '：点一下显示它、同时收起其它四颗指标');
+    });
+    const mb = $('maBtn');
+    if (mb && showMA && !showInd) mb.classList.add('dim'); else if (mb) mb.classList.remove('dim');
+  }
+  // 五颗指标按钮共用一个「当前项」：MACD / BOLL / 三吻 / 八线 / 成交量互斥。
+  // 之前 MACD 与 BOLL 共用副图天然互斥，但三吻/八线（主图均线）和成交量（独立副图）
+  // 可以叠着开，按钮看着像多选；现在统一成单选，点当前项则五个一起收起。
+  function indActive() {
+    if (!showInd) return '';
+    if (showMA) return maMode === 'cls' ? 'cls' : 'kiss';
+    if (showAmt) return 'amt';
+    if (subIndicator === 'macd' || subIndicator === 'boll') return subIndicator;
+    return '';
+  }
+  const IND_LOG = { macd: 'macd', boll: 'boll', amt: 'vol', kiss: 'ma', cls: 'ma' };
+  function setIndicator(v) {
+    origRelease();
+    const off = indActive() === v;         // 再点当前项 = 五个一起收起
+    showMA = false; showAmt = false; subIndicator = 'none';
+    if (!off) {
+      showInd = true;
+      if (v === 'macd' || v === 'boll') subIndicator = v;
+      else if (v === 'amt') showAmt = true;
+      else if (v === 'kiss') { showMA = true; maMode = 'kiss'; subIndicator = 'band'; }
+      else if (v === 'cls')  { showMA = true; maMode = 'cls';  subIndicator = 'none'; }
+    }
+    // 五颗都只展开自己的日志，不滚页面：主图留在首屏（用户 2026-11-21 要求）
+    try { setLogView(off ? '' : (IND_LOG[v] || ''), { keepView: true }); } catch (e) {}
+    try { indSync(); } catch (e) {}
+    try { maBtnSync(); } catch (e) {}
+    try { lgSyncGroups(); } catch (e) {}
+    try { renderLog(); } catch (e) {}
+    try { draw(); } catch (e) {}
+  }
+  function setSub(v) {
+    if (v === 'macd' || v === 'boll' || v === 'amt') { setIndicator(v); return; }
+    if (subIndicator === v) subIndicator = 'none';
+    else subIndicator = v;
+    if (!showInd) showInd = true;
+    try { indSync(); } catch (e) {}
+    try { draw(); } catch (e) {}
+  }
+  document.querySelectorAll('.subbtns button[data-sub]').forEach(b =>
+    b.addEventListener('click', () => setSub(b.dataset.sub)));
+  // MACD 倍数芯片：改参数 → 存 localStorage → 整份重算（副图与背驰共用同一条序列）
+  document.addEventListener('click', e => {
+    const c = e.target && e.target.closest ? e.target.closest('.mm-chip[data-mm]') : null;
+    if (!c) return;
+    const kk = +c.dataset.mm;
+    if (kk !== 1 && kk !== 2 && kk !== 3) return;
+    if (kk === macdMult) return;
+    macdMult = kk;
+    try { localStorage.setItem('chan.macdm', String(kk)); } catch (err) {}
+    try { load(lastCode); } catch (err) {}
+    try { notifySyncServer(); } catch (err) {}
+  });
+  $('indBtn').addEventListener('click', () => {
+    origRelease();
+    if (showInd) {                      // 关：先记快照，再清屏
+      layerSnap = layersSnapshot();
+      indBoxSnap = boxStates();
+      layersAllOff();
+      showInd = false;
+      try { hideBoxes(); } catch (e) {} // 清屏时把图例 / 日志一起收起（m07031）
+    } else {                            // 开：按上次的快照原样恢复；没有快照就给一套默认
+      layersRestore(layerSnap || { _zs: 'zsplain', _ma: false, _sub: 'macd', _amt: false, bad: false });
+      showInd = true;
+      // 容器也按快照还原：清屏前是展开的，点回来就重新展开；本来收着的保持收着。
+      if (indBoxSnap) { restoreBoxes(indBoxSnap); indBoxSnap = null; }
+    }
+    indSync(); lgSyncGroups(); maBtnSync(); draw();
+  });
+  indSync();
+
+  // ---------- 均线系统（《教你炒股票》11/12/14 课） ----------
+  const KISS_NAME = { fly: '飞吻', lip: '唇吻', wet: '湿吻' };
+  function maBtnSync() {
+    const active = indActive();
+    const kiss = $('maBtn'), cls = $('ma8Btn');
+    if (kiss) {
+      kiss.classList.toggle('on', showInd && active === 'kiss');
+      kiss.title = (showInd && active === 'kiss')
+        ? '三吻：显示中（均线 + 体位带副图 + 日志读数）。再点一下连同其它四颗一起收起'
+        : '三吻（11 / 12 / 14 课）：点一下显示均线、体位带副图与读数（同时收起其它指标）';
+    }
+    if (cls) {
+      cls.classList.toggle('on', showInd && active === 'cls');
+      cls.title = (showInd && active === 'cls')
+        ? '八线分类：显示中（8 条均价线 + 强弱档位）。再点一下连同其它四颗一起收起'
+        : '八线分类（106 课）：点一下显示 8 条均价线与档位（同时收起其它指标）';
+    }
+  }
+  // 12 课的两条经验规则，只在面板里做文字提示、不进图形：
+  //   ①「第 1 次缠绕时，5 日均线要十分有力，不能是疲软的玩意」——疲软的多半是中继；
+  //   ②「缠绕前的成交量如果过大，基本会形成骗线」——突然放量又快速萎缩，缠绕时间还会拉长。
+  // 力度用吻前 10 根 MA5 的位移（相对 MA10 的百分比）衡量；量能用成交额近似（比例不受价格影响）。
+  function maKissQuality(S, k) {
+    if (!k || k.i < 26 || !bars.length) return '';
+    const i = k.i;
+    const slope = (S.m5[i] - S.m5[Math.max(0, i - 10)]) / (S.m10[i] || 1) * 100;
+    let v5 = 0, v20 = 0;
+    for (let q = i - 5; q < i; q++) v5 += (+bars[q].a || 0);
+    for (let q = i - 25; q < i - 5; q++) v20 += (+bars[q].a || 0);
+    const vr = v20 > 0 ? (v5 / 5) / (v20 / 20) : 1;
+    const notes = [];
+    if (Math.abs(slope) < 0.5) notes.push('吻前 5 日线偏疲软，多属中继');
+    if (vr > 2.2) notes.push('吻前放量过猛（' + vr.toFixed(1) + '×），警惕骗线');
+    return notes.length ? '　·　' + notes.join('；') : '';
+  }
+  // 把原文的判定翻译成一句当下提示。措辞只描述结构含义，不给买卖建议：
+  //   「第一次湿吻不成立」（14 课）——趋势刚形成，第一次缠绕基本是中继；
+  //   「第三、四次出现，转折的可能性就会加大」（12 课）；
+  //   「男上位长期持续后出现湿吻，其后的下跌往往是空头陷阱」（11 课）。
+  function maAdvice(last, up) {
+    if (!last) return '这一段还没出现吻，趋势仍在延伸。';
+    const seq = last.kind === 'wet' ? (last.seq || 1) : 0;
+    if (!seq) return '最近一次是' + KISS_NAME[last.kind] + '，力度有限，通常只是趋势中的停顿。';
+    if (seq === 1) return up
+      ? '女上位第 1 次湿吻：趋势刚形成，按「第一次湿吻不成立」当它中继看。'
+      : '男上位第 1 次湿吻：长期男上位后的第一个缠绕要留意，但「趋势形成的第一次湿吻不成立」。';
+    if (seq >= 3) return (up ? '女上位' : '男上位') + '第 ' + seq + ' 次湿吻：按原文，第三、四次出现转折的可能性已明显加大，'
+      + (up ? '注意随后的多头陷阱。' : '注意随后的空头陷阱，那往往就是一类买点。');
+    return (up ? '女上位' : '男上位') + '第 ' + seq + ' 次湿吻：二次缠绕多在构筑中枢，等中枢走完看背驰。';
+  }
+  function maNowText() {
+    if (!bars.length) return '';
+    const S = maSysOf(bars);
+    if (!S) return '';
+    const gi = Math.max(0, Math.min(bars.length - 1, Math.floor(view.start + view.count) - 1));
+    const up = S.band[gi] === 1;
+    let last = null, wet = 0;
+    for (const k of S.kisses) {
+      if (k.i > gi) break;
+      last = k;
+      if (k.kind === 'wet') wet++;
+    }
+    const inView = last && last.i >= view.start && last.i <= view.start + view.count;
+    const lw = last
+      ? ('最近一次 <b>' + KISS_NAME[last.kind]
+         + (last.kind === 'wet' && last.seq ? '（本段第 ' + last.seq + ' 次）' : '')
+         + '</b>在 ' + (gi - last.i) + ' 根前'
+         + (inView ? '' : ' <span class="ma-jump" data-ma="jump">定位</span>'))
+      : '这一段还没出现吻';
+    // 三吻口径也把两条均线的当下价格列出来（用户 2026-11-11 要求与八线一致）
+    const v5 = S.m5[gi], v10 = S.m10[gi];
+    const maRow = (v5 === v5 && v10 === v10)
+      ? '<div class="ma-lns"><span class="ma-ln' + (bars[gi].c > v5 ? ' on' : '') + '">MA5 <b>' + fmt(v5) + '</b></span>'
+        + '<span class="ma-ln' + (bars[gi].c > v10 ? ' on' : '') + '">MA10 <b>' + fmt(v10) + '</b></span>'
+        + '<span class="ma-ln">差 <b>' + fmt(v5 - v10) + '</b></span></div>'
+      : '';
+    // 体位带的面积只在主图底缘标（见 draw 的体位带段），日志里不重复
+    return '<div class="ma-now">当下：<b>' + (up ? '女上位（多头）' : '男上位（空头）') + '</b><br>'
+      + lw + maKissQuality(S, last) + '<br>'
+      + '</div>' + maRow
+      + maForceHtml(S, gi)
+      + '<div class="ma-tip">' + maAdvice(last, up) + '</div>';
+  }
+  // 体位带面积：当前这一段（连续同体位）里 Σ(MA5−MA10)。女上位为正、男上位为负，
+  // 绝对值就是「两条均线张开多少 × 持续多少根」，与面积的含义一致。
+  function maBandArea(S, i, a0) {    if (!S || !S.band || !S.m5 || !S.m10) return { area: 0, n: 0, from: '—' };
+    const v = S.band[i];
+    let a = (a0 != null) ? a0 : i;
+    if (a0 == null) while (a > 0 && S.band[a - 1] === v) a--;
+    const b = i;
+    let s = 0;
+    for (let k = a; k <= b; k++) {
+      const d = S.m5[k] - S.m10[k];
+      if (d === d) s += d;
+    }
+    const bd = bars[a];
+    return { area: s, n: Math.max(1, b - a + 1), from: bd ? String(bd.d || '').slice(0, 10) : '—' };
+  }
+
+  // 「均线力度」逐根序列，口径照通达信公式：
+  //   M5:=MA(C,5); M10:=MA(C,10);
+  //   时间:=IF(M5>M10, BARSLAST(M5<=M10), BARSLAST(M5>M10));   // 本段体位已走的根数
+  //   面积:=SUM(M5-M10, 时间);                                   // 本段内 (M5−M10) 的累加
+  //   均线力度:=面积*100/时间;
+  // 增量维护 run，避免长段退化成 O(n²)（日线 8700 根时最坏要有几十万次加法）。
+  function maForceSeries(S) {
+    const n = S.m5.length, f = new Float64Array(n), beg = new Int32Array(n);
+    let run = 0, a0 = 0;
+    for (let i = 0; i < n; i++) {
+      if (i > 0 && S.band[i] !== S.band[i - 1]) { a0 = i; run = 0; }
+      const d = S.m5[i] - S.m10[i];
+      if (d === d) run += d;
+      beg[i] = a0;
+      f[i] = run * 100 / Math.max(1, i - a0 + 1);
+    }
+    return { f, beg };
+  }
+
+  // 体位带副图：力度折线（升红降绿，照 TDX 的 REF 比较）+ 零轴 + 底缘体位色带 + 每段的面积/根数
+  function drawBandSub(g, top, h, plotW, start, end, xAt, cw) {
+    const S = maSysOf(bars);
+    if (!S) return;
+    const ser = maForceSeries(S);
+    const i0 = start, i1 = Math.min(end, S.band.length - 1);
+    let mn = 0, mx = 0;
+    for (let i = i0; i <= i1; i++) { const v = ser.f[i]; if (v === v) { if (v < mn) mn = v; if (v > mx) mx = v; } }
+    if (mx === mn) { mx = 1; mn = -1; }
+    const pad = (mx - mn) * 0.12; mn -= pad; mx += pad;
+    const bandH = 6;                                  // 底缘体位色带高度
+    const plotH = Math.max(8, h - bandH - 4);
+    const y = v => top + plotH - ((v - mn) / (mx - mn)) * (plotH - 6) - 3;
+
+    g.strokeStyle = '#161c25'; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(0, top + 0.5); g.lineTo(plotW, top + 0.5); g.stroke();
+
+    g.save();
+    g.beginPath(); g.rect(0, top, plotW, h); g.clip();
+    // 零轴：比曲线和其它虚线更亮一点，并在右端标个 0（用户 2026-11-18 要求显式画出）
+    const y0 = y(0) + 0.5;
+    g.strokeStyle = 'rgba(168,184,206,.62)'; g.lineWidth = 1; g.setLineDash([]);
+    g.beginPath(); g.moveTo(0, y0); g.lineTo(plotW, y0); g.stroke();
+    g.fillStyle = 'rgba(168,184,206,.78)'; g.font = '9px system-ui,sans-serif';
+    g.textAlign = 'right'; g.textBaseline = 'bottom';
+    g.fillText('0', plotW - 3, y0 - 2);
+    g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    // 折线：逐段判「这一根比上一根低就绿」，与公式里 IF(力度<=REF(力度,1),…,DRAWNULL) 等价
+    g.lineWidth = 1.4; g.lineJoin = 'round';
+    for (let i = Math.max(i0, 1); i <= i1; i++) {
+      const a = ser.f[i - 1], b = ser.f[i];
+      if (a !== a || b !== b) continue;
+      const x1 = xAt(i - 1) + cw / 2, x2 = xAt(i) + cw / 2;
+      g.strokeStyle = b <= a ? '#12b76a' : '#f04438';
+      g.beginPath(); g.moveTo(x1, y(a)); g.lineTo(x2, y(b)); g.stroke();
+    }
+    // 背驰警示：价格新高/新低但力度不跟 —— 已完成段实心点，进行中那段用空心点 + 「?」
+    let dvs = [];
+    try { dvs = maDivergence(S); } catch (e) { dvs = []; }
+    if (dvs.length) {
+      g.font = '600 9.5px system-ui,sans-serif';
+      g.textAlign = 'center'; g.textBaseline = 'bottom';
+      let dn = 0;
+      for (const dv of dvs) {
+        if (dv.i < i0 || dv.i > i1) continue;
+        if (++dn > 48) break;
+        const up = dv.type === '顶背驰';
+        const cx = xAt(dv.i) + cw / 2;
+        const fv = ser.f[dv.i], fy = y(fv === fv ? fv : dv.f);
+        g.strokeStyle = up ? 'rgba(240,68,56,.95)' : 'rgba(18,183,106,.95)';
+        g.fillStyle = up ? 'rgba(240,68,56,.95)' : 'rgba(18,183,106,.95)';
+        g.lineWidth = 1.2;
+        g.beginPath(); g.arc(cx, fy, 2.8, 0, Math.PI * 2);
+        if (dv.pending) { g.stroke(); } else { g.fill(); }
+        g.textBaseline = up ? 'bottom' : 'top';
+        g.fillText(dv.type + (dv.pending ? '?' : ''), cx, up ? fy - 5 : fy + 5);
+      }
+      g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    }
+    // 底缘体位色带
+    for (let i = i0; i <= i1; i++) {
+      const x = xAt(i), w = Math.max(0.6, cw);
+      g.fillStyle = S.band[i] ? 'rgba(240,68,56,.85)' : 'rgba(18,183,106,.85)';
+      g.fillRect(x, top + h - bandH, w, bandH);
+    }
+    // 每段标「面积 ±x · n根」：面积口径是 Σ(M5−M10)，与力度同源，不是绝对值
+    g.font = '9px system-ui,sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'bottom';
+    let a = i0, si = 0;
+    while (a <= i1) {
+      const v = S.band[a];
+      let b = a;
+      while (b + 1 <= i1 && S.band[b + 1] === v) b++;
+      const xa = xAt(a), xb = xAt(b) + cw, wid = xb - xa;
+      if (wid > 20) {
+        const seg = maBandArea(S, b, a);
+        const t = wid > 78
+          ? (v ? '+' : '−') + Math.abs(seg.area).toFixed(1) + ' · ' + seg.n + '根'
+          : seg.n + '根';
+        g.fillStyle = '#63728a';
+        g.font = (wid > 78 ? '9px' : '8.5px') + ' system-ui,sans-serif';
+        g.fillText(t, (xa + xb) / 2, top + h - bandH - 3 - (si % 2) * 10);   // 相邻段错行，避免挤在一起
+      }
+      si++; a = b + 1;
+    }
+    g.restore();
+    g.textAlign = 'left';
+    subLabel('均线力度 Σ(M5−M10)×100÷时间 · 0 轴上下 · ●＝价创新极而力度不跟（背驰）', 6, top + 9);
+  }
+
+  // ---------- 11 课：缠中说禅趋势力度 / 趋势平均力度 ----------
+  // 原文（2006-12-08）：
+  //   「缠中说禅趋势力度：前一『吻』的结束与后一『吻』开始由短线均线与长期均线相交
+  //     所形成的面积。在前后两个同向趋势中，当缠中说禅趋势力度比上一次要弱，就形成背驰。」
+  //   「缠中说禅趋势平均力度：当下与前一『吻』的结束时短线均线与长期均线形成的面积
+  //     除以时间。……一旦这次比上次弱，就可以判断背驰即将形成，然后再根据短线均线与
+  //     长期均线的距离，一旦延伸长度缩短，就意味着真正的底部马上形成。」
+  // 所以：力度＝两次吻之间那段「无吻区」的面积；平均力度＝面积÷根数（可即时算）。
+  function maTrendForce(S) {
+    const K = (S && S.kisses) || [];
+    const out = [];
+    for (let k = 0; k + 1 < K.length; k++) {
+      const a = K[k].e, b = K[k + 1].s;
+      if (!(b > a)) continue;
+      let area = 0, cnt = 0;
+      for (let i = a; i <= b; i++) {
+        const v = Math.abs(S.m5[i] - S.m10[i]);
+        if (v === v) { area += v; cnt++; }
+      }
+      if (!cnt) continue;
+      // 方向：这段的体位（女上位＝向上趋势段，男上位＝向下趋势段）
+      const dir = S.band[Math.floor((a + b) / 2)] === 1 ? 1 : -1;
+      // 延伸长度：这段里两线距离的最大值（原文「短线均线与长期均线的距离」）
+      let ext = 0;
+      for (let i = a; i <= b; i++) {
+        const v = Math.abs(S.d[i]);
+        if (v === v && v > ext) ext = v;
+      }
+      out.push({ a, b, len: cnt, area, avg: area / cnt, dir, ext, k0: k });
+    }
+    return out;
+  }
+  // 均线视角的背驰（用户 2026-11-18 口径）：股价创新高/新低，但力度没有跟着新高/新低。
+  //   力度＝maForceSeries 的逐根值（M5−M10 的段内累加 ×100 ÷ 根数，带符号：女上位为正、男上位为负）。
+  //   拐点取「笔」的端点（笔就是价格的摆动极值），力度取该端点那一根的值。
+  //   向上笔：价创新高 且 力度 < 上一向上笔高点力度  → 顶背驰
+  //   向下笔：价创新低 且 力度 > 上一向下笔低点力度  → 底背驰（负得不够深）
+  function maDivergence(S) {
+    const RR = lastResult, bis0 = (RR && RR.bis) || [], mg = RR && RR.merged;
+    const F = maForceSeries(S), out = [];
+    const pxAt = (s0, e0, up) => {
+      let v = up ? -Infinity : Infinity, at = s0;
+      for (let i = s0; i <= e0; i++) {
+        const B = bars[i]; if (!B) continue;
+        if (up ? B.h > v : B.l < v) { v = up ? B.h : B.l; at = i; }
+      }
+      return { v: v, at: at };
+    };
+    let pu = null, pd = null;
+    for (let k = 0; k < bis0.length; k++) {
+      const b = bis0[k];
+      const m0 = mg && mg[b.s], m1 = mg && mg[b.e];
+      if (!m0 || !m1) continue;
+      const up = b.dir === 'up';
+      const e = pxAt(m0.s, m1.e, up);
+      const fv = F.f[e.at];
+      if (!(fv === fv)) continue;
+      const item = {
+        type: up ? '顶背驰' : '底背驰', i: e.at, px: e.v, f: fv,
+        pf: up ? (pu ? pu.f : NaN) : (pd ? pd.f : NaN),
+        a: m0.s, b: m1.e, bi: k, pending: !!b.pending
+      };
+      if (up) {
+        if (pu && !b.pending && e.v > pu.v + 1e-9 && fv < pu.f - 1e-9) out.push(item);
+        pu = { v: e.v, at: e.at, f: fv };
+      } else {
+        if (pd && !b.pending && e.v < pd.v - 1e-9 && fv > pd.f + 1e-9) out.push(item);
+        pd = { v: e.v, at: e.at, f: fv };
+      }
+    }
+    // 末笔还在走：满足条件也先记成「预警」
+    const lastB = bis0.length ? bis0[bis0.length - 1] : null;
+    if (lastB && lastB.pending) {
+      const m0 = mg && mg[lastB.s], m1 = mg && mg[lastB.e];
+      if (m0 && m1) {
+        const up = lastB.dir === 'up';
+        const e = pxAt(m0.s, m1.e, up);
+        const fv = F.f[e.at];
+        const pr = up ? pu : pd;
+        if (fv === fv && pr) {
+          const hit = up ? (e.v > pr.v + 1e-9 && fv < pr.f - 1e-9) : (e.v < pr.v - 1e-9 && fv > pr.f + 1e-9);
+          if (hit) out.push({ type: up ? '顶背驰' : '底背驰', i: e.at, px: e.v, f: fv, pf: pr.f, a: m0.s, b: m1.e, bi: bis0.length - 1, pending: true });
+        }
+      }
+    }
+    return out;
+  }
+
+  // 均线视角的背驰：拿当下（进行中的无吻区）与「上一次同向」那段比。
+  //   ① 趋势平均力度 弱于上一次 → 背驰即将形成（原文「马上就可以判断」）
+  //   ② 延伸长度（两线距离）也缩短 → 原文说「真正的底部马上形成」
+  //   ③ 若上一段是「已完成的同向趋势」，再比趋势力度（面积）给一句确认
+  function maForceNow(S, gi) {
+    const segs = maTrendForce(S);
+    const up = S.band[gi] === 1;
+    const dir = up ? 1 : -1;
+    // 进行中的无吻区：从最近一次吻的结束到现在
+    let st = 0;
+    for (const k of S.kisses) { if (k.e <= gi) st = k.e; else break; }
+    if (!st) return null;
+    let area = 0, cnt = 0, ext = 0;
+    for (let i = st; i <= gi; i++) {
+      const v = Math.abs(S.m5[i] - S.m10[i]);
+      if (v === v) { area += v; cnt++; }
+      const dv = Math.abs(S.d[i]);
+      if (dv === dv && dv > ext) ext = dv;
+    }
+    if (!cnt) return null;
+    const cur = { a: st, b: gi, len: cnt, area, avg: area / cnt, dir, ext };
+    // 上一次同向的已完成段
+    let prev = null;
+    for (let i = segs.length - 1; i >= 0; i--) {
+      if (segs[i].dir === dir && segs[i].b < st) { prev = segs[i]; break; }
+    }
+    // 同根数对比：当前段还没走完，拿它的全长（如 9 根）去比上段的全长（如 180 根）不公平，
+    // 只截上段同样多根来比，才是「这一段和上一段同时点谁更强」。
+    let prevSame = null;
+    if (prev) {
+      const e2 = Math.min(prev.b, prev.a + cur.len - 1);
+      let ar = 0, cn = 0, ex = 0;
+      for (let i = prev.a; i <= e2; i++) {
+        const v = Math.abs(S.m5[i] - S.m10[i]);
+        if (v === v) { ar += v; cn++; }
+        const dv = Math.abs(S.d[i]);
+        if (dv === dv && dv > ex) ex = dv;
+      }
+      prevSame = { a: prev.a, b: e2, len: cn, area: ar, avg: cn ? ar / cn : 0, ext: ex };
+    }
+    // 浮点相等不算「弱/短」：两段延伸长度可能只差 1e-12，显示成同一个数却判「缩短」会误导
+    const weakAvg = prevSame ? (cur.avg < prevSame.avg - 1e-9) : null;
+    const shortExt = prevSame ? (cur.ext < prevSame.ext - 1e-9) : null;
+    return { cur, prev, prevSame, weakAvg, shortExt, dir };
+  }
+  function maForceHtml(S, gi) {
+    const F = maForceNow(S, gi);
+    if (!F) return '';
+    const { cur, prev, prevSame, weakAvg, shortExt } = F;
+    const dd = v => String((bars[v] || {}).d || '').slice(0, 10);
+    const num = v => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2));
+    let h = '<div class="ma-force"><div class="ma-fh">趋势力度 / 趋势平均力度（11 课 · 均线视角）</div>';
+    h += '<div class="ma-fl">进行中：力度 <b>' + num(cur.area) + '</b> · 平均 <b>' + num(cur.avg)
+      + '</b>（' + cur.len + ' 根，自 ' + dd(cur.a) + '）</div>';
+    if (prev) {
+      h += '<div class="ma-fl">上一次同向：全段力度 ' + num(prev.area) + ' · 平均 ' + num(prev.avg)
+        + ' · 延伸 ' + prev.ext.toFixed(3) + '%（' + dd(prev.a) + '~' + dd(prev.b) + '，' + prev.len + ' 根）</div>'
+        + '<div class="ma-fl">同根数对比（只截上段前 ' + cur.len + ' 根）：力度 ' + num(prevSame.area)
+        + ' · 平均 ' + num(prevSame.avg) + ' · 延伸 ' + prevSame.ext.toFixed(3) + '%</div>'
+        + '<div class="ma-fl">① 平均力度 ' + (weakAvg
+          ? '<b class="dn">弱于</b>上一次（' + num(cur.avg) + ' < ' + num(prevSame.avg) + '）→ 背驰即将形成'
+          : '不弱于上一次（' + num(cur.avg) + ' ≥ ' + num(prevSame.avg) + '）→ 暂无均线背驰') + '</div>'
+        + '<div class="ma-fl">② 延伸长度 ' + (shortExt
+          ? '<b class="dn">缩短</b>（' + cur.ext.toFixed(3) + '% < ' + prevSame.ext.toFixed(3) + '%）→ 原文「就意味着真正的底部马上形成」'
+          : '未缩短（' + cur.ext.toFixed(3) + '% ≥ ' + prevSame.ext.toFixed(3) + '%）→ 尚未确认') + '</div>'
+        + '<div class="ma-fl">③ 趋势力度（面积）' + (cur.area < prevSame.area ? '<b class="dn">小于</b>' : '不小于')
+        + '同根数处（' + num(cur.area) + ' vs ' + num(prevSame.area) + '）——此项按原文要等下一次吻出现才算定论</div>';
+    } else {
+      h += '<div class="ma-fl">还没有上一次同向的完成段，暂无对比</div>';
+    }
+    try {
+      const dvs = maDivergence(S);
+      if (dvs.length) {
+        const d = dvs[dvs.length - 1];
+        h += '<div class="ma-fl">背离警示：最近一次 <b>' + d.type + '</b>（' + (d.pending ? '本段还在走，属预警' : '已完成段') + '）'
+          + ' @' + dd(d.i) + ' 价 <b>' + fmt(d.px) + '</b> · 力度 ' + num(d.f) + ' vs 上一次同向 ' + num(d.pf) + '</div>';
+      } else {
+        h += '<div class="ma-fl">背离警示：暂无「价格新高/新低而力度不跟」的段</div>';
+      }
+    } catch (e) { }
+    h += '</div>';
+    return h;
+  }
+  // 106 课开篇那句「一笔必须至少延伸 6 个基本 K 线单位」——顺手当自检：
+  // 若出现不足 6 根的笔，多半是数据缺口或合并K线边界算错，先别信后面的分类。
+  function maStrokeCheck() {
+    const R = lastResult, bis = R && R.bis, mm = R && R.merged;
+    if (!bis || !bis.length || !mm) return '';
+    const lens = [];
+    for (const b of bis) {
+      const a = mm[b.s], z = mm[b.e];
+      if (!a || !z) continue;
+      lens.push(z.e - a.s + 1);
+    }
+    if (!lens.length) return '';
+    lens.sort((x, y) => x - y);
+    const mn = lens[0], mid = lens[Math.floor(lens.length / 2)];
+    return '<div class="ma-chk">笔延伸：' + lens.length + ' 笔 · 最短 <b>' + mn + '</b> 根 · 中位 <b>'
+      + mid + '</b> 根（原文「一笔至少延伸 6 个基本 K 线单位」，5 根的多是停牌复牌或一字板接续）</div>';
+  }
+  // ---------- 106 课面板文案 ----------
+  // 全部用原文术语：类别、压制、强弱指标（类别均值）。不给买卖建议，只说结构含义。
+  function maNowText8() {
+    if (!bars.length) return '';
+    const S = ma8Of(bars);
+    if (!S) return '';
+    const gi = Math.max(0, Math.min(bars.length - 1, Math.floor(view.start + view.count) - 1));
+    const lv = S.lvl[gi], c = bars[gi].c;
+    const got = MA8.slice(0, Math.max(0, lv - 1));
+    const sup = lv <= 8 ? MA8[lv - 1] : 0;
+    const supV = sup ? S.ms[lv - 1][gi] : NaN;
+    const gap = sup && supV === supV && c > 0 ? (supV / c - 1) * 100 : NaN;
+    const supTxt = sup
+      ? '<b>MA' + sup + (supV === supV ? ' · ' + fmt(supV) : '') + '</b>'
+        + (gap === gap ? '（' + (gap >= 0 ? '还差 ' : '已越过 ') + Math.abs(gap).toFixed(1) + '%）' : '')
+      : '<b>无</b>（8 条全部攻克）';
+    // 本轮从哪天起算：最近一次收盘跌回全部均线之下（lvl 重置为 1）的那根
+    let base = gi;
+    for (let q = gi; q >= Math.max(0, gi - 2000); q--) { if (S.lvl[q] === 1) { base = q; break; } }
+    // 现价此刻实际站着几条（与「本轮攻克」分开：类别的口径是曾攻克，这里看当下）
+    let onNow = 0;
+    for (let m = 0; m < 8; m++) {
+      const v = S.ms[m][gi];
+      if (v === v && bars[gi].c > v) onNow++;
+    }
+    const avg = S.avg20[gi], prev = gi >= 20 ? S.avg20[gi - 20] : NaN;
+    const d = prev === prev ? avg - prev : NaN;
+    const w = d === d ? (d > 0.3 ? '走强' : d < -0.3 ? '走弱' : '持平') : '';
+    // 最近三个中枢各自被哪条均线压着（106 课「N 个中枢对应同一压制均线」的核对）
+    // 用未合并档：106 课说的「一个趋势中 N 个中枢」是同级别中枢，扩展合并后的大中枢会把几段行情糊成一块。
+    // 笔、段两列并排——笔中枢看小级别压制，段中枢看操作级别的压制（用户 2026-11-18 要求）。
+    const bis = (lastResult && lastResult.bis) || [];
+    const segs0 = (lastResult && lastResult.segments) || [];
+    const mm = (lastResult && lastResult.merged) || [];
+    const startKOf = it => {
+      if (!it) return null;
+      const bi = (it.s != null) ? it : (it.start != null ? bis[it.start] : null);
+      return bi && mm[bi.s] ? mm[bi.s].s : null;
+    };
+    const endKOf = it => {
+      if (!it) return gi;
+      const bi = (it.e != null) ? it : (it.end != null ? bis[it.end] : null);
+      return bi && mm[bi.e] ? mm[bi.e].s : gi;
+    };
+    const zsSupRows = (zsArr, items, lvl) => {
+      const tail = [];
+      for (let zi = 0; zi < zsArr.length; zi++) {
+        const z = zsArr[zi];
+        const k0 = startKOf(items[z.idxStart]);
+        if (k0 == null || k0 > gi) continue;          // 只算已经开始的中枢
+        let p = zsSupLine(z, S);
+        if (!p) {
+          const eK = endKOf(items[z.idxEnd]);
+          for (let m = 0; m < MA8.length; m++) {
+            const v = S.ms[m][eK];
+            if (v === v && v > z.ZG) { p = MA8[m]; break; }
+          }
+        }
+        tail.push({ z: z, p: p, no: zi + 1, lvl: lvl });
+        if (tail.length > 3) tail.shift();
+      }
+      return tail;
+    };
+    const zsColHtml = (title, tail) => {
+      const same = {};
+      for (const t of tail) if (t.p) same[t.p] = (same[t.p] || 0) + 1;
+      let sameP = 0;
+      for (const k in same) if (same[k] >= 2 && (+k > sameP || !sameP)) sameP = +k;
+      return '<div class="ma-zs"><b class="ma-zs-h">' + title + '</b>'
+        + (tail.length
+          ? tail.map(t => '<span>Z' + t.no + ' · ' + t.lvl + ' ' + fmt(t.z.ZG) + '–' + fmt(t.z.ZD)
+            + ' <i>' + (t.p ? '压 MA' + t.p : '无压制') + '</i></span>').join('')
+          : '<span class="muted">还没有已开始的中枢</span>')
+        + (sameP ? '<div class="ma-zs-tip">连续 ' + same[sameP] + ' 个中枢都被 MA' + sameP
+          + ' 压着，符合原文「一个趋势中 N 个中枢对应的压制均线大致相同」——这条线就是该趋势级别的分界。</div>' : '')
+        + '</div>';
+    };
+    const zsBiArr = zsLayerOf((lastResult && lastResult.biZsPlain) || [], (lastResult && lastResult.biZsUp9) || [], (lastResult && lastResult.biZsExpand) || []);
+    const zsSegArr2 = zsLayerOf((lastResult && lastResult.segZsPlain) || [], (lastResult && lastResult.segZsUp9) || [], (lastResult && lastResult.segZsExpand) || []);
+    const zsHtml = '<div class="ma-zs2">'
+      + zsColHtml('笔中枢', zsSupRows(zsBiArr, bis, '笔中枢'))
+      + zsColHtml('线段中枢', zsSupRows(zsSegArr2, segs0, '段中枢'))
+      + '</div>';
+    let tip;
+    if (lv === 9) tip = '8 条全部攻克，第 9 类。原文留的思考题：最厉害的不一定完全在所有均线之上——「攻克」是这轮打到过，现在完全可以已经跌破 MA5；反过来，233 还在高位下行时能站上它，往往已是行情后段。';
+    else if (sup <= 13) tip = '连 MA' + sup + ' 都没过，最弱的一档，按下跌中继看。';
+    else if (sup <= 34) tip = '压 MA' + sup + '：原文「反弹只能达到 34 日线，那么和前面第一中枢同级别的概率就很小」——这波级别不够，别当成趋势反转。';
+    else if (sup <= 89) tip = '压 MA' + sup + '：55/89 是这波走势的试金石。不能突破甚至不能触及，说明反弹级别依然不够大，多半回试后再组一个同级别。';
+    else tip = '压 MA' + sup + '：还在长期均线之下，先按大级别下跌后的修复看，站上它才谈得上趋势级别的转折。';
+    return '<div class="ma-now">当下：<b>第 ' + lv + ' 类</b>'
+      + (got.length ? '　本轮已攻克 ' + got.join(' / ') : '　一条均线都没站上') + '<br>'
+      + '压制：' + supTxt + '　现价站上 <b>' + onNow + '/8</b><br>'
+      + '强弱值 <b>' + avg.toFixed(1) + '</b>'
+      + (prev === prev ? '（20 日前 ' + prev.toFixed(1) + '，' + w + '）' : '')
+      + '　本轮第 <b>' + (gi - base + 1) + '</b> 根</div>'
+      + maLinesHtml(S, gi)
+      + zsHtml
+      + '<div class="ma-tip">' + tip + '</div>'
+      + maStrokeCheck();
+  }
+  // 八线分类：把 8 条均线当前的价格逐条列出来（106 课的分类全靠「现价 vs 这条线」）。
+  // 已攻克的线路画成实心、未攻克的用灰字，压制那条单独标出来。
+  function maLinesHtml(S, gi) {
+    if (!S || !S.ms) return '';
+    const c = bars[gi] ? +bars[gi].c : NaN;
+    const cells = MA8.map((p, m) => {
+      const v = S.ms[m][gi];
+      if (!(v === v)) return '';
+      const above = c > v;
+      return '<span class="ma-ln' + (above ? ' on' : '') + '">MA' + p + ' <b>' + fmt(v) + '</b></span>';
+    }).join('');
+    return '<div class="ma-lns">' + cells + '</div>';
+  }
+  // 均线系统的输出（读数 + 开关 + 出处/口径），直接拼成缠论日志里的一段 HTML
+  // ---------- MACD 鐢ㄦ硶锛堟妸銆婃暀浣犵倰鑲＄エ銆嬮噷鏁ｈ惤鐨?MACD 鍙ｅ緞闆嗕腑鎴愪竴娈垫棩蹇楋級 ----------
+  // 鍑哄锛?006-12-05 绛旈棶銆屾湰ID鐢ㄧ殑MACD鍛ㄦ湡姣旀櫘閫氱殑瑕侀暱涓€鍊嶃€嶁啋 榛樿 1脳锛屽彲鍒?2脳锛堝師鏂囧彛寰勶級/3脳锛?  //       2006-12-12 绛旈棶銆屾渶鏈夋晥鐨勮儗绂伙細榛勭櫧绾垮洖鍒?杞撮檮杩戝啀涓婂幓锛岃偂浠锋柊楂樿€屼袱绾夸互鍙婃煴瀛愰兘涓嶆柊楂樸€嶏紱
+  // ---------- MACD 用法（把《教你炒股票》里散落的 MACD 口径集中成一段日志） ----------
+  // 出处：2006-12-05 答问「本ID用的MACD周期比普通的要长一倍」→ 默认 1×，可切 2×（原文口径）/ 3×；
+  //       2006-12-12 答问「最有效的背离：黄白线回到0轴附近再上去，股价新高而两线以及柱子都不新高」；
+  //       茅台例「MACD的绿柱子明显比前面的要缩短，这就构成了日线上的第一类买点」。
+  //
+  // 「当下」读数抽成一份：日志的「MACD 用法 → 当下」和副图左下角那张卡都调用它。
+  // BOLL 那边已经踩过一次（日志一套、副图一套，同一根K线读出不两个字），这里不再各算一遍。
+  function macdNowState(lk) {
+    const n = (typeof macd !== 'undefined' && macd && macd.length) ? macd.length : 0;
+    const i = (lk == null) ? n - 1 : Math.min(n - 1, lk);
+    if (n <= 0 || i < 0) return null;
+    const m = macd[i] || { dif: 0, dea: 0, hist: 0 };
+    const pv = (i > 0 && macd[i - 1]) || m;
+    const up3 = m.hist > pv.hist && m.dea > pv.dea && m.dif > pv.dif;      // 柱线齐涨
+    const dn3 = m.hist <= pv.hist && m.dea <= pv.dea && m.dif <= pv.dif;   // 柱线齐跌
+    const bull = m.dea > 0 && m.dif > 0, bear = m.dea < 0 && m.dif < 0;
+    const goldX = pv.dif <= pv.dea && m.dif > m.dea;
+    const deadX = pv.dif >= pv.dea && m.dif < m.dea;
+    const shrink = (m.hist > 0 && m.hist <= pv.hist) || (m.hist < 0 && m.hist >= pv.hist);
+    const marketShort = bull ? '多头市场' : bear ? '空头市场' : '混沌阶段';
+    const marketTiny = bull ? '多头' : bear ? '空头' : '混沌';
+    const marketLong = bull ? '多头：黄白线都在 0 轴上方' : bear ? '空头：黄白线都在 0 轴下方' : '混沌：黄白线分居 0 轴两侧';
+    const bar = up3 ? '柱线齐涨' : dn3 ? '柱线齐跌' : '柱线盘整';
+    const barTiny = up3 ? '柱齐涨' : dn3 ? '柱齐跌' : '柱盘整';
+    const crossShort = goldX ? (bull ? '水上金叉' : bear ? '水下金叉' : '金叉')
+      : deadX ? (bull ? '水上死叉' : bear ? '水下死叉' : '死叉') : '';
+    const crossLong = goldX
+      ? (bull ? '水上金叉（多头市场里的金叉）' : bear ? '水下金叉（空头市场里的金叉）' : '金叉（还没站上 0 轴）')
+      : deadX
+        ? (bull ? '水上死叉（多头市场里的死叉）' : bear ? '水下死叉（空头市场里的死叉）' : '死叉（还没跌破 0 轴）')
+        : '无交叉';
+    return {
+      i: i, dif: m.dif, dea: m.dea, hist: m.hist, prevHist: pv.hist,
+      up3: up3, dn3: dn3, bull: bull, bear: bear, goldX: goldX, deadX: deadX, shrink: shrink,
+      wolf: bear ? 'bear' : (bull ? 'bull' : 'edge'),
+      marketShort: marketShort, marketTiny: marketTiny, marketLong: marketLong,
+      bar: bar, barTiny: barTiny, crossShort: crossShort, crossLong: crossLong,
+      // 日志那一整句（原文口径），副图只取前半段
+      stateLong: marketLong + '；柱子' + (shrink ? '在缩短（缩柱是背驰的第一眼信号）' : '在放大') + '；' + crossLong
+    };
+  }
+  function macdUsageHtml() {
+    const k = macdMult, S = 12 * k, L = 26 * k, M = 9 * k;
+    const st = (typeof macdNowState === 'function') ? macdNowState() : null;
+    const bull = st ? st.bull : false, bear = st ? st.bear : false;
+    const chips = [1, 2, 3].map(x =>
+      '<span class="mm-chip' + (x === k ? ' on' : '') + '" data-mm="' + x + '">' + x + '×</span>').join('');
+    const row = (kk, vv) => '<div class="ma-row2"><span class="k">' + kk + '</span><span class="v">' + vv + '</span></div>';
+    return '<div class="ma-tt"><b>MACD 用法</b><span class="muted">参数 ' + S + ' / ' + L + ' / ' + M
+      + (k > 1 ? '（原文口径：比普通长一倍）' : '（默认口径）') + '</span></div>'
+      + '<div class="ma-swbar">' + chips + '<span class="mm-hint">倍数同时改副图与背驰判定，两者必须同一套</span></div>'
+      + row('当下', st ? st.stateLong : '样本不足（还没算出 MACD）')
+      + row('黄白线', 'DIF（短）与 DEA（长）。DIF 上穿 DEA＝金叉，下穿＝死叉；两线全在 0 轴上方才是多头市场，全在下方是空头市场，分居两侧是混沌阶段——原文口径下混沌期不接单。')
+      + row('红绿柱', '柱＝（DIF − DEA）×2，柱面积就是这一段的多空力度。「绿柱明显比前面的缩短」＝日线第一类买点（茅台 2004-06-18 那例），红柱缩短同理对应卖点。')
+      + row('最有效背离', '原文：「黄白线回到 0 轴附近再上去，股价新高而两线以及柱子都不新高」——三条同时不新高才算最有效的背离；只有一条不新高，多半只是盘整背驰。')
+      + row('双头与回抽', '原文 2006-12-05：「按普通指标，4月13日的背驰构成的是 MACD 双头走势，一般到零轴后都有双次拉回，这次才是构成最终的背弛」——第一次回 0 轴不算，回轴后再拉回才算。')
+      + row('防狼术', '103 课：' + (bear ? '黄白线都在 0 轴下方＝空头主导。' : bull ? '黄白线都在 0 轴上方＝多头主导。' : '黄白线分居 0 轴两侧＝正在穿越。')
+          + '原文：「回避所有 MACD 黄白线在 0 轴下面的市场或股票，这就是最基本的防狼术」——'
+          + (bear ? '当下正是要回避的那一类，直到重新站住 0 轴再看。' : bull ? '当下不在禁入区，可按级别正常做。' : '没站住 0 轴之前不算多头主导，按回避处理更稳妥。')
+          + ' 周期自己定一个最低档（原文举例 30 或 60 分钟），该周期跌破 0 轴就彻底离开；'
+          + '技术不够就别用「背驰抄底」给自己找理由（原文说那是最高段位的做法）。')
+      + row('本页口径', '背驰判定用的是同一条 MACD 序列（computeSummary 里的 macdArr）：面积比 rMacd 与归一化 DIF 一起看。只改副图不改判定会自相矛盾，所以倍数这一处切换、两处同时生效。');
+  }
+  // ---------- 量能用法（《缠中说禅大全》里散落的「量」口径集中成一段日志） ----------
+  // 原文对量的态度很明确：「量当然有意义，但更多是辅助的，图形的结构才是第一位的」（2007-03-06）。
+  // 全书 180 万字里「成交量」只出现四十来次，缠师一直在说「以后会说到」，从没单开一课——
+  // 所以这里不发明指标，只把他散落各处的几句话落成可读的当下：量档（跟自己近 5 日比）、
+  // 价量配合、以及原文那条「放量→缩量确认→再放量」的启动序列。量永远排在结构、中枢、MACD 之后。
+  //
+  // 与 BOLL / MACD 一样，「当下」只算一份：日志的「量能用法 → 当下」和副图左上角那张牌共用它。
+  function volNowState(endIdx) {
+    const B = ((typeof bars !== 'undefined' && bars && bars.length) ? bars
+      : ((typeof rawBars !== 'undefined' && rawBars) ? rawBars : []));
+    const n = B.length;
+    if (!n) return null;
+    const end = (endIdx == null) ? n - 1 : Math.min(n - 1, endIdx);
+    if (end < 5) return null;
+    const vAt = i => (+((B[i] || {}).v) > 0 ? +B[i].v : 0);
+    const avg = (from, to) => {
+      let s = 0, c = 0;
+      for (let i = Math.max(0, from); i <= to; i++) { const v = vAt(i); if (v > 0) { s += v; c++; } }
+      return c ? s / c : 0;
+    };
+    const q = vAt(end);
+    if (q <= 0) return null;   // 数据源没给量：牌子不画，副图自己会退到成交额
+    const ma5 = avg(end - 4, end), ma20 = avg(end - 19, end);
+    const r5 = ma5 > 0 ? q / ma5 : 0;
+    // 五档：原文没给死数字，这里用「当日量 ÷ 自己近 5 日均量」，跨股可比、跨时间也可比。
+    let grade, gcol;
+    if (r5 >= 2.5) { grade = '天量'; gcol = '#f04438'; }
+    else if (r5 >= 1.5) { grade = '放量'; gcol = '#e9b95f'; }
+    else if (r5 >= 0.8) { grade = '常量'; gcol = '#93a0b3'; }
+    else if (r5 >= 0.5) { grade = '缩量'; gcol = '#5aa9e6'; }
+    else { grade = '地量'; gcol = '#6f7d90'; }
+    // 价量配合看 5 根的价格方向（收 vs 5 根前收），配今日量档：
+    // 原文「成交量萎缩下来就可以找短线买点介入，成交量一急剧放大就找位置走人」（2007-01-12）。
+    const c1 = +((B[end] || {}).c) || 0, c0 = +((B[Math.max(0, end - 5)] || {}).c) || 0;
+    const dp5 = c0 > 0 ? (c1 / c0 - 1) * 100 : 0;
+    let quad, quadShort;
+    if (dp5 >= 1.5) {
+      quad = r5 >= 1.2 ? '价升量增（量价配合，原文「放量突破」的标准样子）'
+        : r5 <= 0.8 ? '价升量缩（价在涨量不跟，上攻乏力）' : '价升量平（温和上行，没有新资金痕迹）';
+      quadShort = r5 >= 1.2 ? '价升量增' : r5 <= 0.8 ? '价升量缩' : '价升量平';
+    } else if (dp5 <= -1.5) {
+      quad = r5 >= 1.2 ? '价跌量增（抛压重，原文「一急剧放大就找位置走人」）'
+        : r5 <= 0.8 ? '价跌量缩（缩量阴跌／惜售，下跌没量配合）' : '价跌量平（温和回落）';
+      quadShort = r5 >= 1.2 ? '价跌量增' : r5 <= 0.8 ? '价跌量缩' : '价跌量平';
+    } else {
+      quad = r5 >= 1.2 ? '横盘放量（多空在打，原文「量突然放大就是至少有一方先出手了」）'
+        : r5 <= 0.8 ? '横盘缩量（观望，等方向自己走出来）' : '横盘常量（无聊区，不接单）';
+      quadShort = r5 >= 1.2 ? '横盘放量' : r5 <= 0.8 ? '横盘缩量' : '横盘常量';
+    }
+    // 三日结构：原文「短线放量过急，需要缩量确认突破后再放量」（2006-11-27）。
+    // 往回 8 根里找最近一次放量（≥1.5×），看它之后有没有缩量确认，再看今天是不是又放出来。
+    const rAt = i => { const a = avg(i - 4, i); return a > 0 ? vAt(i) / a : 0; };
+    let A = -1;
+    for (let i = end - 1; i >= Math.max(5, end - 8); i--) { if (rAt(i) >= 1.5) { A = i; break; } }
+    let shrinkAfter = false;
+    if (A >= 0) { for (let i = A + 1; i < end; i++) if (rAt(i) <= 0.8) shrinkAfter = true; }
+    const rPrev = rAt(end - 1);
+    let phase, phaseShort;
+    if (A >= 0 && shrinkAfter && r5 >= 1.3) {
+      phase = '放量→缩量确认→今日再放量（原文的标准启动序列，第二段放量才是真突破）';
+      phaseShort = '三日：放量→缩量→再放量';
+    } else if (r5 >= 2.0 && rPrev >= 2.0) {
+      phase = '连续两根巨量，放量过急，按原文要先等缩量确认，别在第二根巨量上追';
+      phaseShort = '三日：连续巨量·放量过急';
+    } else if (A >= 0 && shrinkAfter) {
+      phase = '放量之后已缩量整理，等再一次放量才谈启动（缩量确认期不追高）';
+      phaseShort = '三日：放量后缩量整理';
+    } else if (r5 >= 1.5) {
+      phase = '今日是这轮第一根放量，后面要有缩量不破的动作才算确认（原文「需要缩量确认突破后再放量」）';
+      phaseShort = '三日：首根放量·待缩量确认';
+    } else if (r5 <= 0.5) {
+      phase = '地量，无量的多空鏖战（原文：周围 N 万人围观，等一方取对方首级）';
+      phaseShort = '三日：地量·无量鏖战';
+    } else if (r5 <= 0.8) {
+      phase = '缩量，原文「成交量萎缩下来就可以找短线买点介入」——但买点仍要按结构找，不是见缩量就买';
+      phaseShort = '三日：缩量（找次级别买点）';
+    } else {
+      phase = '量能平稳，没有新资金进出的痕迹，走势按中枢自己的节奏走';
+      phaseShort = '';
+    }
+    // 5 日 / 20 日均量的相对位置：走低＝原文说的「以时间换空间」那种磨法
+    const tr = ma20 > 0 ? ma5 / ma20 : 0;
+    const trTxt = !(tr > 0) ? '20 日均量样本不足'
+      : tr >= 1.2 ? '5 日均量 ' + fmtLots(ma5) + ' / 20 日 ' + fmtLots(ma20)
+        + '，量能走高 ' + Math.round((tr - 1) * 100) + '%'
+      : tr <= 0.83 ? '5 日均量 ' + fmtLots(ma5) + ' / 20 日 ' + fmtLots(ma20)
+        + '，量能走低 ' + Math.round((1 - tr) * 100) + '%'
+      : '5 日均量 ' + fmtLots(ma5) + ' / 20 日 ' + fmtLots(ma20) + '，量能平稳';
+    // 本笔 vs 前一同向笔的量能比：这是「量」唯一被原文允许的用法——给力度做旁证，
+    // 不能顶替 MACD 面积与结构（2007-03-01「MACD 是 MACD，和成交量没什么关系」）。
+    let biCmp = null;
+    try {
+      const R = (typeof lastResult !== 'undefined' && lastResult) ? lastResult : null;
+      const BS = (R && R.bis) || ((typeof bis !== 'undefined' && bis) ? bis : []);
+      const M = (R && R.merged) || ((typeof merged !== 'undefined' && merged) ? merged : []);
+      const biVol = bi => {
+        if (!bi) return 0;
+        const m0 = M[bi.s], m1 = M[bi.e];
+        if (!m0 || !m1) return 0;
+        const a = m0.s, b = (m1.e != null ? m1.e : m1.s);
+        let s = 0;
+        for (let k = a; k <= b && B[k]; k++) if (+B[k].v > 0) s += +B[k].v;
+        return s;
+      };
+      const L = BS.length - 1;
+      // 只拿「已确认」的末笔跟它前一同向笔比：正在走的那一笔没走完，量还在累加，
+      // 拿半截去比会得出「量能大减」的假结论。笔间隔多远都照比，但日期要一起报出来。
+      const dOf = bi => {
+        const m = M[bi.e];
+        if (!m) return '';
+        const r = (m.e != null ? m.e : m.s);
+        return (B[r] && B[r].d) ? String(B[r].d).slice(5, 10) : '';
+      };
+      if (L >= 2) {
+        const cur = BS[L], prv = BS[L - 2];
+        if (cur && prv && cur.dir === prv.dir) {
+          const v1 = biVol(cur), v0 = biVol(prv);
+          if (v0 > 0 && v1 > 0) biCmp = { v1: v1, v0: v0, r: v1 / v0, dir: cur.dir, d1: dOf(cur), d0: dOf(prv) };
+        }
+      }
+    } catch (e) { biCmp = null; }
+    const biTxt = !biCmp ? ''
+      : '末笔（' + (biCmp.dir === 'up' ? '向上' : '向下') + (biCmp.d1 ? '，至 ' + biCmp.d1 : '') + '）走 '
+        + fmtLots(biCmp.v1) + '，前一同向笔' + (biCmp.d0 ? '（至 ' + biCmp.d0 + '）' : '') + '走 '
+        + fmtLots(biCmp.v0) + '，量能比 ' + biCmp.r.toFixed(2);
+    const date = (B[end] && B[end].d) ? String(B[end].d) : '';
+    const last = end >= n - 1;
+    return {
+      end: end, last: last, date: date,
+      q: q, ma5: ma5, ma20: ma20, r5: r5, grade: grade, gcol: gcol,
+      quad: quad, quadShort: quadShort, phase: phase, phaseShort: phaseShort,
+      tr: tr, trTxt: trTxt, biCmp: biCmp, biTxt: biTxt,
+      // 牌子上第一行：名字（或历史那根的日期）+ 量档倍数 + 价量配合
+      line1: (last ? '量能' : (date.slice(5, 10) || '当期'))
+        + ' · ' + grade + ' ' + r5.toFixed(2) + '× · ' + quadShort,
+      // 第二行：有可见的三日结构就报结构，否则报 5/20 日均量的相对位置
+      line2: phaseShort ? phaseShort : trTxt
+    };
+  }
+  function volUsageHtml() {
+    const row = (kk, vv) => '<div class="ma-row2"><span class="k">' + kk + '</span><span class="v">' + vv + '</span></div>';
+    const st = (typeof volNowState === 'function') ? volNowState() : null;
+    let now = '';
+    if (st) {
+      now = fmtVolLots(st.q) + '，为 5 日均量（' + fmtLots(st.ma5) + '）的 ' + st.r5.toFixed(2)
+        + ' 倍 → ' + st.grade + '；' + st.quad + '；' + st.phase + '；' + st.trTxt + '。';
+    } else {
+      now = '暂无成交量数据（数据源只给了成交额时，副图会自动改画成交额，量能读数不成立）。';
+    }
+    return '<div class="ma-tt"><b>量能用法</b><span class="muted">成交量 · 与走势结构配合，不做主判据</span></div>'
+      + row('当下', now)
+      + row('量的地位', '原文 2007-03-06：「量当然有意义，但更多是辅助的，图形的结构才是第一位的。」全书说「成交量以后会说到」说了四五次，始终没单开一课——所以这里的量永远排在走势、中枢、MACD 之后，只当旁证。')
+      + row('量是什么', '第 30 课：「对于交易来说，除了价格，一无所有（成交量可以看成是在一个最低的时间段内按该价格重复成交了成交数量个交易单位）。」——价格是唯一，量只是同一个价格被重复成交的次数。')
+      + row('五档口径', '当日量 ÷ 它自己近 5 日均量：天量 ≥2.5／放量 1.5–2.5／常量 0.8–1.5／缩量 0.5–0.8／地量 <0.5。原文没给数字，按「跟自己比」定档，所以能跨股、跨牛熊比。')
+      + row('启动序列', '原文 2006-11-27：「短线放量过急，需要缩量确认突破后再放量。」→ 第一根放量只是「有人动手」，缩量回抽不破关键位才算确认，第二次放量才是真突破。牌子上的「三日」就是在报当下走到哪一段。')
+      + row('突破形态', '原文第 7 课：「放量突破上市首日最高价的新股」与「放量突破年线然后缩量回调年线的老股」，都是以后的黑马。要点不是放量本身，而是「放量突破＋缩量回抽不破」这一对动作。')
+      + row('骗线', '原文第 9 课：「缠绕出现前的成交量不能放得过大，一旦过大，骗线出现的几率就会大大增加；如果量突然放太大而又萎缩过快，一般即使没有骗线，缠绕的时间也会增加，而且成交量会出现两次收缩的情况。」——天量后急速缩量，先按磨人处理。')
+      + row('中枢震荡', '原文 2007-01-12：「成交量萎缩下来就可以找短线买点介入，成交量一急剧放大就找位置走人。因为成交量突然放大，就是至少有一方先出手了。」震荡里的量是「谁先沉不住气」的显影。')
+      + row('调整方式', '原文 2008-01-15：调整只有两种——「跳一次大水，用空间换时间」或「上下震荡继续磨，让成交量慢慢萎缩下来，以时间换空间」。所以缩量横盘不是坏事，但重新放量之前不算启动。')
+      + row('资金痕迹', '原文 2007-07-16：「年线附近有新资金进去迹象的，这从成交量不难发现」；2008-04：「强力站稳而成交量一直保持一定数量的股票，有明显的吸纳迹象」。量是资金留下的脚印，看得见，但读不出方向。')
+      + row('与背驰', '原文 2007-03-01：「MACD 是 MACD，和成交量没什么关系」；2007-01-26 有人问「单纯根据走势和成交量看背驰」，答「这样很难准确」。背驰仍按 MACD 面积＋中枢结构判，量只能做旁证：' + (st && st.biTxt ? st.biTxt + '——量能衰减要和柱面积一起缩才算数。' : '末笔与前一同向笔的量能比暂时算不出（笔数不足或数据源没给量）。'))
+      + row('本页口径', '副图柱＝成交量（手，1 手 = 100 股），量程按可视区最大量自适应；成交量副图与「量能」日志共用一颗按钮，牌子上标的是可视线最后一根，往回翻历史时会换成那一根的日期。');
+  }
+  // 布林「当下」读数：90 课口径——现在落在三条轨的哪一区、带宽比 20 根前是收口还是开口。
+  // 日志里的「BOLL 用法」和副图右上角那块牌子共用这一份，避免两处各算一套、同一根K线读出两个数
+  // （中枢卡就是这么翻的车：两条通道各自编号，同一个中枢显示成 Z52 和 ZS2）。
+  // endIdx 默认取最后一根；副图传可视区最后一根，牌子上的数字才和右端线段终点对得上。
+  function bollNowState(arrIn, N, K, endIdx) {
+    const arr = arrIn || ((typeof bars !== 'undefined' && bars && bars.length) ? bars
+      : ((typeof rawBars !== 'undefined' && rawBars) ? rawBars : []));
+    const NN = N || 20, KK = (K == null ? 2 : K);
+    const n = arr.length;
+    // 不做「往上夹到第 20 根」这种兜底：可视区还没攒够 20 根时，宁可返回 null 让调用方
+    // 退回原始读数，也不能拿 20 根前那根的价格冒充右端这根。
+    const end = (endIdx == null) ? n - 1 : Math.min(n - 1, endIdx);
+    if (n < NN || end < NN - 1) return null;
+    const calc = e => {
+      let s1 = 0, s2 = 0;
+      for (let k = e - NN + 1; k <= e; k++) {
+        const c = +(arr[k] && arr[k].c);
+        if (!Number.isFinite(c)) return null;
+        s1 += c; s2 += c * c;
+      }
+      const mu = s1 / NN, sd = Math.sqrt(Math.max(0, s2 / NN - mu * mu));
+      return { mu: mu, up: mu + KK * sd, dn: mu - KK * sd, w: 2 * KK * sd };
+    };
+    const cur = calc(end);
+    if (!cur) return null;
+    const ref = end - 20 >= NN - 1 ? calc(end - 20) : null;
+    const c = +(arr[end] && arr[end].c);
+    const r = ref && ref.w > 0 ? cur.w / ref.w : null;
+    let pos, posTxt, posShort, posTiny;
+    if (c > cur.up) {
+      pos = 'over_up'; posTxt = '上轨之上（上涨超强，中枢移动时常见）';
+      posShort = '上轨之上 · 上涨超强'; posTiny = '超强↑';
+    } else if (c < cur.dn) {
+      pos = 'over_dn'; posTxt = '下轨之下（下跌超强）';
+      posShort = '下轨之下 · 下跌超强'; posTiny = '超强↓';
+    } else if (c > cur.mu) {
+      pos = 'in_up'; posTxt = '轨内偏强（中轨之上）';
+      posShort = '轨内偏强（中轨之上）'; posTiny = '偏强';
+    } else {
+      pos = 'in_dn'; posTxt = '轨内偏弱（中轨之下）';
+      posShort = '轨内偏弱（中轨之下）'; posTiny = '偏弱';
+    }
+    const bwTxt = r == null ? '历史不足 40 根，暂不比较带宽'
+      : r < 0.8 ? '收口（比 20 根前窄 ' + Math.round((1 - r) * 100) + '%）'
+      : r > 1.2 ? '开口（比 20 根前宽 ' + Math.round((r - 1) * 100) + '%）'
+      : '带宽基本没变（' + Math.round(r * 100) + '%）';
+    const bwShort = r == null ? '带宽样本不足'
+      : r < 0.8 ? '收口 ' + Math.round((1 - r) * 100) + '%'
+      : r > 1.2 ? '开口 ' + Math.round((r - 1) * 100) + '%'
+      : '带宽 ' + Math.round(r * 100) + '%';
+    return {
+      c: c, up: cur.up, mb: cur.mu, dn: cur.dn, w: cur.w, r: r,
+      pos: pos, posTxt: posTxt, posShort: posShort, posTiny: posTiny,
+      bwTxt: bwTxt, bwShort: bwShort, squeezing: r != null && r < 0.8,
+      date: (arr[end] && arr[end].d) || '',
+      last: end >= n - 1
+    };
+  }
+  // 布林通道用法：90 课《中阴阶段结束时间的辅助判断》原文口径
+  function bollUsageHtml() {
+    const N = 20, K = 2;
+    const fp = v => (Number.isFinite(+v) ? formatPrice(v) : '—');
+    const row = (kk, vv) => '<div class="ma-row2"><span class="k">' + kk + '</span><span class="v">' + vv + '</span></div>';
+    const st = (typeof bollNowState === 'function') ? bollNowState(null, N, K) : null;
+    let now = '';
+    if (st) {
+      now = '收 ' + fp(st.c) + '；上轨 ' + fp(st.up) + '／中轨 ' + fp(st.mb) + '／下轨 ' + fp(st.dn)
+        + '；' + st.posTxt + '；' + st.bwTxt;
+    } else {
+      now = '样本不足（不足 ' + (N + 1) + ' 根）';
+    }
+    return '<div class="ma-tt"><b>BOLL 用法</b><span class="muted">布林通道 · 中轨 MA20 ± 2σ</span></div>'
+      + row('当下', now)
+      + row('出处', '教你炒股票 90 课《中阴阶段结束时间的辅助判断》——布林通道只用于「辅助判断中阴结束时间」，原文开篇即声明不是绝对判断，与用 MACD 判背驰同一定位。')
+      + row('三轨口径', '上轨＝中轨＋2σ、下轨＝中轨−2σ；中轨按当前周期 20 根收盘价计算（日线下即 20 日均线）。σ 用总体标准差，窗口固定 20 根；不足 20 根不计算。')
+      + row('超强状态', '原文：「在上轨以上和下轨以下运行是超强状态，一般中枢移动时肯定会出现，唯一区别是前者是上涨超强，后者是下跌超强」——看到贴轨运行先当中枢移动，别急着判背驰。')
+      + row('一类买卖点', '原文：「从上轨上跌回其下或从下轨下涨回其上，都是从超强区域转向一般性区域，这时候，如果再次的上涨或回跌创出新高或新低但不能重新有效回到超强区域，那么就意味着进入中阴状态了，也就是第一类买卖点出现了」。')
+      + row('二类买卖点', '原文：「在进入中阴状态，上轨和下轨都会滞后反应…这时候转向的上轨和下轨，往往成为最大的阻力和支持，使得第二类买卖点在其下或其上被构造出来」。这一条比判一类更有效。')
+      + row('中阴与三类点', '原文：「布林通道的收口，就是对中阴结束时间的最好提示」；「某一级别的布林通道收口，就意味着比这低级别的某个中阴过程要级别扩展或结束了，一般都对应着有相应的第三类买卖点」。级别错位看：5 分钟的中阴看 30 分钟的布林。')
+      + row('本页口径', '中轨与 20 日线重合时是强支撑（原文解盘：日线布林中轨和 20 天线都在 3351 点，实际低点 3358 点）。副图叠的是 K 线 + 三轨，别把「轨道被压扁」当成形态变化。')
+      + row('与 MACD 分工', '背驰看 MACD 同向柱面积（24 课），中阴结束看布林收口（90 课）；两者都只是辅助，主判据仍是中枢是否结束、三类点是否成立。')
+  }
+  function maPanelHtml() {
+    const kiss = maMode !== 'cls';
+    // 「显示均线系统」不再单独占一格：三吻 / 八线 两颗按钮本身就是显示开关
+    // （点当前这颗＝收起主图均线，点另一颗＝切口径并显示）。用户 2026-11-11 要求。
+    const rows = kiss ? [
+      ['aux', '辅助均线', '再叠 MA20 / MA60，用来看大方向', maAux],
+      ['kiss', '标注「吻」', '飞吻 · 唇吻 · 湿吻（金色菱形，标第几次缠绕）', maKiss],
+      ['band', '体位带', '主图底缘：女上位暖色 / 男上位冷色，带子上标这段的面积', maBand]
+    ] : [
+      ['all', '八线全开', '关掉只留 5 / 21 / 55 / 233 四条主线', ma8All],
+      ['clsband', '类别带', '主图底缘 9 档：绿到红 = 第 1 类到第 9 类', maClsBand],
+      ['sup', '压制线高亮', '当前未攻克的那条均线画成亮青色并加光晕', maSupHi],
+      ['bilv', '笔级别', '叠加显示 笔 + 笔中枢（和八线一起看小级别的压制）', lgOn('bi') && lgOn('bizs')],
+      ['seglv', '线段级别', '叠加显示 线段 + 线段中枢（操作级别）', lgOn('seg') && lgOn('segzs')]
+    ];
+    const src = kiss
+      ? '《教你炒股票》11 不会吻，无以高潮 · 12 一吻何能消魂 · 14 喝茅台的高潮程序'
+      : '《教你炒股票》106 均线、轮动与缠中说禅板块强弱指标';
+    const note = kiss
+      ? '第一次缠绕基本是中继，第三、四次出现转折的可能性才大；湿吻之后必有高潮，判断关键是体位（多/空）而不是高潮的有无。趋势形成的第一次湿吻不成立。'
+      : '分类原则是「本次反弹目前为止未曾攻克的最小周期均线」，8 条线分成 9 类：一条没攻克是第 1 类，8 条全攻克是第 9 类。「攻克」是这一轮打到过，不看当天站不站上。原文据此打横比较个股得板块强弱指标，再按类别升降看轮动。';
+    // 输出到缠论日志：不再弹窗，所以不带右上角的 ×（关它靠「均线系统」按钮本身）
+    return '<div class="ma-tt"><b>均线系统 · ' + (kiss ? '三吻' : '八线分类') + '</b><span class="muted">'
+      + (kiss ? '11 / 12 / 14 课口径' : '106 课口径')
+      + (showMA ? ' · 主图已显示（点当前这颗收起）' : ' · 主图已收起（点一颗显示）') + '</span></div>'
+      + '<div class="ma-src">' + src + '</div>'
+      // 读数放在开关上面：先让人看到「现在第几类、压哪条线」，再往下才是开哪个图层
+      + '<div class="ma-swbar">'
+      + rows.map(([k, t, sub, on]) =>
+        '<span class="ma-sw' + (on ? ' on' : '') + '" data-ma="' + k + '" title="' + sub + '"><i class="sw"></i>' + t + '</span>').join('')
+      + '</div>'
+      // 读数在开关下面（原文口径：先看当下第几类、压哪条线）
+      + (kiss ? maNowText() : maNowText8())
+      + '<div class="ma-note">' + note + '</div>';
+  }
+  // 均线系统面板一开，主图上的缠论标注全部让位（分型/笔/段/中枢/走势/买卖点/背驰/分解结论/序号/动力），
+  // 只留 K 线 + 均线（三吻、体位带）。关面板时按快照恢复，不改变用户原来的图例选择。
+  const MA_HIDE_KEYS = ['frac', 'bi', 'seg', 'bizs', 'segzs', 'trends', 'bibs', 'segbs', 'bei', 'segbei', 'op', 'dyn', 'num'];
+  let maPrev = null;
+  function maChartHide() {
+    if (!maPrev) {
+      maPrev = {};
+      for (const k of MA_HIDE_KEYS) maPrev[k] = !!lgOn(k);
+    }
+    for (const k of MA_HIDE_KEYS) if (LG_TOGGLES[k]) lgApply(k, false);
+    lgSyncGroups();
+  }
+  function maChartRestore() {
+    if (maPrev) for (const k of MA_HIDE_KEYS) if (LG_TOGGLES[k]) lgApply(k, !!maPrev[k]);
+    maPrev = null;
+    lgSyncGroups();
+  }
+  // 指标组里的「三吻 / 八线」= 两个独立开关：点开哪颗就切到哪套口径并显示，
+  // 再点同一颗 = 收起（均线、副图一起关）。三吻固定用「体位带副图」，不再压在主图上。
+  function maSwitch(mode) { setIndicator(mode); }
+  const mkBtn = $('maBtn'); if (mkBtn) mkBtn.addEventListener('click', () => maSwitch('kiss'));
+  const mcBtn = $('ma8Btn'); if (mcBtn) mcBtn.addEventListener('click', () => maSwitch('cls'));
+  // 日志里那些均线开关的点击（面板没了，事件挂到日志容器上）
+  function maClick(k) {
+    if (k === 'm-kiss' || k === 'm-cls') {
+      setIndicator(k === 'm-cls' ? 'cls' : 'kiss');
+      return;
+    }
+    if (k === 'jump') {
+      const S = maSysOf(bars);
+      if (S && S.kisses.length) {
+        const gi = Math.max(0, Math.min(bars.length - 1, Math.floor(view.start + view.count) - 1));
+        let last = null;
+        for (const kk of S.kisses) { if (kk.i <= gi) last = kk; else break; }
+        if (!last) last = S.kisses[S.kisses.length - 1];
+        const cnt = Math.max(60, Math.min(view.count || 120, 140));
+        view.count = cnt;
+        view.start = Math.max(0, last.i - Math.round(cnt / 2));
+        if (typeof clampView === 'function') clampView();
+        draw();
+      }
+      return;
+    }
+    if (k === 'show') showMA = !showMA;
+    else if (k === 'aux') maAux = !maAux;
+    else if (k === 'kiss') maKiss = !maKiss;
+    else if (k === 'band') maBand = !maBand;
+    else if (k === 'all') ma8All = !ma8All;
+    else if (k === 'clsband') maClsBand = !maClsBand;
+    else if (k === 'sup') maSupHi = !maSupHi;
+    else if (k === 'bilv' || k === 'seglv') {
+      // 一颗按钮管两层：笔级别＝笔 + 笔中枢；线段级别＝线段 + 段中枢。
+      // 两层一起开、一起关，免得出现「有笔没中枢」这种半套显示。
+      const keys = k === 'bilv' ? ['bi', 'bizs'] : ['seg', 'segzs'];
+      const on = keys.every(x => lgOn(x));
+      for (const x of keys) if (LG_TOGGLES[x]) lgApply(x, !on);
+      lgSyncGroups();
+    }
+    maBtnSync(); indSync(); renderLog(); draw();
+  }
+  // 日志里一段 HTML 的点击分发：均线开关 / 六问面板入口 / 图上的买卖点标注开关 / 换方案
+  $('logBody').addEventListener('click', e => {
+    const el = e.target.closest('[data-ma],[data-opensix],[data-optoggle],[data-plan],[data-olv]');
+    if (!el) return;
+    if (el.dataset.olv) {
+      // 单选：点哪一级就选哪一级；点已选中的保持不动（按钮 = 当前状态，不再当开关反弹）
+      const want = el.dataset.olv === 'bi' ? 'bi' : 'seg';
+      if (opLv === want) return;
+      const keep = {};
+      ['zsplain', 'zsup9', 'zsexpand', 'num', 'dyn'].forEach(k => { keep[k] = lgOn(k); });
+      opLv = want;
+      // 级别按钮联动主图：笔级别＝笔+笔背驰，线段级别＝笔+线段+段背驰，其余图元一律收起
+      if (typeof applyChartPreset === 'function') applyChartPreset('plan'); else draw();
+      ['zsplain', 'zsup9', 'zsexpand', 'num', 'dyn'].forEach(k => {
+        if (LG_TOGGLES[k] && keep[k] !== lgOn(k)) lgApply(k, keep[k]);
+      });
+      savePlanLegend(planLegendKey());
+      try { applyTierAnalysis(false); } catch (e) {}
+      if (typeof lgSyncGroups === 'function') lgSyncGroups();
+      renderLog(); draw(); return;
+    }
+    if (el.dataset.ma) { maClick(el.dataset.ma); return; }
+    if (el.dataset.opensix) {
+      $('opPanel').classList.add('show');
+      renderOp();
+      return;
+    }
+    if (el.dataset.optoggle) {
+      showOp = !showOp;
+      draw();
+      renderLog();
+      return;
+    }
+    if (el.dataset.plan) {
+      planApply(+el.dataset.plan);
+      try { legendAutoCollapse(); } catch (e) {}
+    }
+  });
+  maBtnSync();
+  $('favBtn').addEventListener('click', toggleFav);
+
+  // 三个表头并排后，点各自的表头只折叠自己的 body（2026-11-18 m06834）。
+  // 逻辑集中在这里，点击处理器只做转发，无头测试可以直接调 headToggle 验状态。
+  function headToggle(which) {
+    if (which === 'tb') {
+      const box = $('tbBox');
+      const collapsed = !(box && box.classList.contains('collapsed'));
+      legendCollapseState(collapsed);
+      return collapsed;
+    }
+    if (which === 'op') {
+      const box = $('opBox');
+      const collapsed = !(box && box.classList.contains('collapsed'));
+      opCollapseState(collapsed);
+      return collapsed;
+    }
+    if (which === 'pos') {
+      const box = $('posBox');
+      const collapsed = !(box && box.classList.contains('collapsed'));
+      posCollapseState(collapsed);
+      // 手机上展开后卡片从屏幕底部长出来，K线区又吃掉触摸手势（canvas touch-action:none），
+      // 手指在图上滑不动页面，用户以为「不能滚动」。展开时先按最新布局补齐页尾空间，
+      // 再把卡片顶送到视口 42% 处——正好是「容器停在屏幕中间」，下方紧接内容，不留空档。
+      if (!collapsed && box && window.innerWidth <= 859) {
+        setTimeout(() => {
+          try {
+            posPadApply();
+            const r = box.getBoundingClientRect();
+            const want = Math.round(window.innerHeight * 0.42);
+            if (r.top > want) {
+              window.scrollTo({ top: Math.max(0, window.scrollY + r.top - want), behavior: 'smooth' });
+            }
+          } catch (e) {}
+        }, 90);
+      }
+      return collapsed;
+    }
+    if (which === 'pick') {
+      const box = $('pickBox');
+      const collapsed = !(box && box.classList.contains('collapsed'));
+      if (box) box.classList.toggle('collapsed', collapsed);
+      const hd = $('pickBoxHead');
+      if (hd) hd.classList.toggle('collapsed', collapsed);
+      return collapsed;
+    }
+    if (which === 'log') {
+      const lb = $('logbar');
+      const willOpen = !(lb && lb.classList.contains('open'));
+      if (!willOpen) {
+        // 日志被折叠：按收起当前视图处理，清掉视图标志和日线视图的临时状态
+        setLogView('');
+        return true;
+      }
+      if (lb) lb.classList.add('open');
+      const lh = $('logbarHead');
+      if (lh) lh.classList.remove('collapsed');
+      return false;
+    }
+  }
+﻿  // ---------- 四容器外壳：总开关只管外壳显隐，单块折叠各自独立 ----------
+  // 图例 / 操作 / 缠论日志 / 持仓 已并入 #boxShell；四块各有标题条与箭头，可单独收起。
+  // 总开关（顶部细条）收起时只藏整块 #boxGrid，不动四块各自状态；
+  // 再展开时原样还原——只有「四块本来全都收着」才顺手把它们一起摊开，否则会只剩四条标题。
+  function boxShellSet(open) {
+    const sh = $('boxShell');
+    if (!sh) return;
+    sh.classList.toggle('open', !!open);
+    sh.classList.toggle('collapsed', !open);
+    if (open) {
+      const tb = $('tbBox'), ob = $('opBox'), pb = $('posBox'), lb = $('logbar'), pk = $('pickBox');
+      const allShut = [tb, ob, pb].filter(Boolean).every(b => b.classList.contains('collapsed'))
+        && !(lb && lb.classList.contains('open'))
+        && !(pk && !pk.classList.contains('collapsed'));
+      if (allShut) {
+        try { legendCollapseState(false); } catch (e) {}
+        try { opCollapseState(false); } catch (e) {}
+        // 日志 / 持仓 / 选股 互斥：总开关展开时只留「图例 + 日志」，另外两块保持收起
+        try { posCollapseState(true); } catch (e) {}
+        if (lb) lb.classList.add('open');
+        const lh = $('logbarHead');
+        if (lh) lh.classList.remove('collapsed');
+        if (pk) { pk.classList.remove('collapsed'); const ph = $('pickBoxHead'); if (ph) ph.classList.remove('collapsed'); }
+      }
+    }
+    try { resize(); } catch (e) {}
+  }
+  function boxShellToggle() {
+    const sh = $('boxShell');
+    if (!sh) return;
+    boxShellSet(sh.classList.contains('collapsed'));
+  }
+  // ---------- 持仓容器（第四个容器） ----------  // 数据来自「汇总持仓.xlsx」的「持仓数据」表：导入时把文件原样 POST 给本机服务解析（不依赖第三方库），
+  // 解析结果整份存 localStorage，所以云端/离线也能看上次导入的持仓，只是不能再导入。
+  function posCollapseState(on) {
+    const bx = $('posBox');
+    if (bx) bx.classList.toggle('collapsed', !!on);
+    const hd = $('posBoxHead');
+    if (hd) {
+      hd.classList.toggle('collapsed', !!on);
+      hd.title = on ? '持仓：点击展开' : '持仓：点这里收起 / 展开；点「导入」选汇总持仓.xlsx';
+    }
+    try { posPadSync(); } catch (e) {}
+    try { dockApply(); } catch (e) {}
+  }
+  // 持仓卡片是整页最后一块（再往下没有内容）。
+  // 内容短时，滚到底会让卡片顶压在视口下沿，用户想把它推到屏幕中间却「滑不动」；
+  // 内容长（历史交易记录展开几百行）时，又不该在页面尾部平白多出一截空白。
+  // 所以页尾空间按需计算：只补「把卡片顶送到视口 45% 处」所差的那一点。
+  // 先把自己的 padding 清掉再量，否则会把上一次补的空白算进自然高度里。
+  let _posPadPending = false;
+  function posPadSync() {
+    if (_posPadPending) return;
+    _posPadPending = true;
+    requestAnimationFrame(() => { _posPadPending = false; posPadApply(); });
+  }
+  function posPadApply() {
+    const app = $('app'), box = $('posBox');
+    if (!app || !box) return;
+    if (window.innerWidth > 859 || box.classList.contains('collapsed')) {
+      app.style.paddingBottom = '';
+      return;
+    }
+    const vh = window.innerHeight;
+    const r = box.getBoundingClientRect();
+    // 卡片底边就是「内容底」，它不受 .app 自己 padding 的影响，
+    // 所以不必先清空 padding 再量 —— 那样会让文档瞬间变矮，浏览器把 scrollY 钳回 0，
+    // 用户就感觉「切个页签整页跳回顶部」。
+    const posTopDoc = window.scrollY + r.top;
+    const contentBottom = window.scrollY + r.bottom;
+    const need = Math.round((posTopDoc - vh * 0.42) - (contentBottom - vh));
+    app.style.paddingBottom = need > 8 ? need + 'px' : '';
+  }
+  window.addEventListener('resize', () => { try { posPadSync(); } catch (e) {} });
+  // 数据异步到达、某层折叠/展开都会改变持仓卡片高度，但不会触发 window.resize。
+  // 观察卡片本身，高度一变就重算页尾空间（posPadSync 有 rAF 合并，不会抖）。
+  if (window.ResizeObserver) {
+    try {
+      new ResizeObserver(() => { try { posPadSync(); } catch (e) {} }).observe($('posBox'));
+    } catch (e) {}
+  }
+  const HOLD_KEY = 'chan.holdings';
+  let holdings = null;
+  // 合并持仓明细的排序状态（重绘不丢）
+  let mhdSort = { key: 'amount', dir: -1 };
+  // ---------- 投资账本历史交易记录（三个账户的资金流水） ----------
+  // 流水由 TZZB MCP 拉取 → tools/tzzb_trades.py 合并同日多笔 → holdings/trades.json：
+  // 本机走 /api/trades，单文件版从 #embed-trades 读，两份都落地后缓存到 localStorage。
+  // 入口在「持仓」面板里的「历史交易记录」，按账户 → 股票名分层展开。
+  const TRADES_KEY = 'chan.ledgerTrades';
+  let ledgerTrades = null, ledgerIndex = {};
+  // 从「历史交易记录」点标的定位过来后，在主图上标出账本成交；focus 是刚点的那一笔
+  let ledgerMarkOn = false, ledgerFocusDate = '', ledgerFocusTime = '';
+  // 持仓面板里「历史交易记录」的展开状态：renderHoldings 重画后要原样还回来
+  // view: 'hold' = 账户持仓（含「全部账户」总览）；'trades' = 历史交易记录。二者互斥。
+  const posTradesState = { view: 'hold', open: false, accs: {}, stocks: {} };
+  // 历史交易记录的表格按需渲染：不改这里的话，87 只票 × 十几行会一次性建出
+  // 两万多节点（实测 shell 内 23488 个），手机滑动明显发涩。等用户展开某只票时再塞表格。
+  const PT_LAZY = new Map();
+  function ledgerApply(d) {
+    if (!d || !Array.isArray(d.codes) || !d.codes.length) return false;
+    const idx = {};
+    for (const c of d.codes) {
+      const byDate = {};
+      for (const t of (c.days || [])) {
+        const k = String(t.d || '').slice(0, 10);
+        (byDate[k] || (byDate[k] = [])).push(t);
+      }
+      idx[c.code] = { name: c.name, byDate: byDate, list: c.days || [],
+                      n: c.n, buys: c.buys, sells: c.sells };
+    }
+    ledgerTrades = d;
+    ledgerIndex = idx;
+    return true;
+  }
+  function ledgerLoad() {
+    try {
+      const s = localStorage.getItem(TRADES_KEY);
+      if (s) ledgerApply(JSON.parse(s));
+    } catch (e) {}
+    // 单文件离线版：构建时把快照内联进 #embed-trades，本机版的占位是 {}
+    try {
+      const el = document.getElementById('embed-trades');
+      const txt = el && el.textContent ? el.textContent.trim() : '';
+      if (txt && txt !== '{}') ledgerApply(JSON.parse(txt));
+    } catch (e) {}
+  }
+  async function ledgerSync() {
+    try {
+      const r = await fetch('/api/trades', { cache: 'no-store' });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (j && ledgerApply(j)) {
+        try { localStorage.setItem(TRADES_KEY, JSON.stringify(j)); } catch (e) {}
+        try { renderHoldings(); } catch (e) {}
+      }
+    } catch (e) { /* 没有本机服务：用 localStorage / 内联快照，不报错 */ }
+  }
+  // ---------- 投资账本自动同步 ----------
+  // 「投资账本」没有对外的持仓接口，官方给的落地方式是：网页端 tzzb.10jqka.com.cn
+  // 选中账户 →「导出数据文件」（xlsx / csv，里面就是「持仓数据」表）。
+  // 所以这里把「连接」做成一个目录：本机服务扫 holdings 目录里最新的那个文件，
+  // 页面每 30 秒来问一次 —— 导出一次、把文件放进目录，持仓自动更新，不必再点「导入」。
+  // 「导入」按钮保留，作为没开本机服务（或临时换一份文件）时的兜底。
+  const holdSrc = { at: '', file: '', dir: '', err: '', source: '', accounts: [], syncAt: '' };
+  // 四块容器现在统一在首屏收起（见 collapseBoxesOnBoot），同步到账本数据后也不再自动摊开——
+  // 想看持仓自己点表头，别让一次后台同步把布局顶掉。
+  // 实时行情覆盖层：{ 代码: {price, preClose, dayPct} }。
+  // 账本快照里的价格是「最后一次同步」那一刻的（多在开盘前），持仓的当日盈亏账本本身不给，
+  // 所以这里用页面已有的腾讯行情把 4~12 只票逐个标一次，市值/盈亏/当日盈亏都跟着动。
+  let holdQ = {}, holdQAt = 0, holdQLastTry = 0, holdQLoading = false;
+  let holdMovedAt = 0;                      // 最近一次见到「价格跳动」的时刻（判源日期滞后的交易日）
+  let holdLiveFail = 0, holdLiveRetry = 0;       // 行情失败计数/退避定时器（前移，供 holdSub 读取）
+  let holdLivePending = false, holdLiveForcePending = false;
+  // ===== 持仓实时刷新调度（稳定化）=====
+  // 刷新有三个来源：30s 定时、页面回前台、账本文件变化。统一收敛到下面几个锁/序号：
+  //  - holdSyncing：同一时刻只跑一轮账本同步，避免定时与回前台撞车重复请求；
+  //  - holdSeq：账本每轮 +1，行情拉取期间若账本换了就丢弃旧行情，防止新旧数据串台；
+  //  - holdFail + 退避：失败后按 1/2/4/8/16/30s 重试，成功清零，不再静默失败；
+  //  - 变更后比对「文件@时间@行数@账户数@首末金额」指纹，at 没变但内容变了也能发现。
+  let holdSyncing = false, holdFail = 0, holdSeq = 0, holdRetryTimer = 0;
+  const holdRetryDelay = n => Math.min(30000, 1000 * Math.pow(2, Math.min(n, 5)));
+  const HOLD_MAX_FAIL = 3;                          // 连续失败 N 次后进入持续重试状态
+  const HOLD_OFFLINE = /^file:/i.test(location.protocol); // 单文件离线版没有本机服务，不启动轮询
+  // 账本暂不可读（快照为空）时保留上次表格，但必须降级状态，不能继续显示「实时」
+  holdSrc.rowsEmpty = false;
+  // 合并持仓明细的展开状态：整表重绘（实时刷新每次都会重画）后仍保留用户展开的行。
+  const posMhdOpen = Object.create(null);
+  // ===== 看板体验层（从独立资产看板整合而来）=====
+  //  - holdFlashPrev：上一轮渲染的数值快照；重绘时只给「真变了」的格子加 .pos-flash，
+  //    0.5s 金色高亮后自动退场。没有它每次重绘全表都会闪，反而看不清哪个数变了。
+  //  - holdUpdatedAt：最近一次拿到实时行情的时间，表头的呼吸灯 + 「更新 HH:MM:SS」用它。
+  //  - holdErrToastAt：失败 toast 去重，连续失败只在状态切换/间隔够长时提示一次。
+  const holdFlashPrev = Object.create(null);
+  let holdUpdatedAt = 0, holdErrToastAt = 0;
+  let holdClosedSnapshotLoaded = false;   // 休市时进页面只拉一次最近收盘价，之后定时器不再更新
+  const HOLD_TOAST_GAP = 60000;
+  // 整表重绘会重建 innerHTML，展开态存了但滚动位置没存：按容器选择器存/还 scrollTop。
+  const HOLD_SCROLL_SEL = ['.pos-accs', '.mhd-wrap', '.pos-wrap'];
+  function holdScrollSave() {
+    const b = $('posBoxBody'), out = {};
+    if (!b) return out;
+    HOLD_SCROLL_SEL.forEach(s => { const el = b.querySelector(s); if (el) out[s] = el.scrollTop; });
+    return out;
+  }
+  function holdScrollRestore(m) {
+    const b = $('posBoxBody');
+    if (!b || !m || !Object.keys(m).length) return;
+    requestAnimationFrame(() => {
+      HOLD_SCROLL_SEL.forEach(s => {
+        const el = b.querySelector(s);
+        if (el && m[s] != null) el.scrollTop = m[s];
+      });
+    });
+  }
+  // 行情实际交易日：优先腾讯 q.date（昨日/周末不会错标成今天），没有行情时为空。
+  function holdQuoteDate() {
+    let best = '';
+    Object.keys(holdQ).forEach(c => {
+      const d = String((holdQ[c] || {}).date || '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > best) best = d;
+    });
+    return best;
+  }
+  const holdYmd = d => d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  // 实时更新只在 A 股开盘时段跑：周一至周五 9:30-11:30 / 13:00-15:00。
+  // 节假日本地日历判不出来，补一道「行情交易日必须是今天」：今天还没成功拉过就放行一次，
+  // 拉回来仍是上一交易日（节假日腾讯不会更新 q.date）就按休市处理，之后不再轮询。
+  function holdMarketOpen() {
+    if (!isTradingTime()) return false;
+    const today = holdYmd(new Date());
+    const qd = holdQuoteDate();
+    if (qd >= today) return true;
+    // 行情源没给交易日（本机通达信盘口只回 server_time，没有 date）：不能凭「今天已拉过一次」
+    // 就判休市——否则开盘后第一次成功刷新会把闸门锁死一整天，表现为「已开市却显示休市、当日盈亏不刷新」。
+    if (!qd) return true;
+    const lastOk = holdQAt ? holdYmd(new Date(holdQAt)) : '';
+    if (lastOk < today) return true;
+    // 行情日期还停在上一交易日：只要十分钟内见过价格跳动，就是在交易（源的 date 慢一拍），不能锁成休市；
+    // 节假日价格不动，十分钟后自然回到「休市」。
+    return Date.now() - holdMovedAt < 600000;
+  }
+  function holdLoad() {
+    try { holdings = JSON.parse(localStorage.getItem(HOLD_KEY) || 'null'); } catch (e) { holdings = null; }
+    if (!holdings || !Array.isArray(holdings.rows)) holdings = null;
+  }
+  // 金额统一带千分位：账户头的「总资产 112,688.10」比 112688.10 好读一档
+  const money2 = v => {
+    if (v === null || v === undefined || v === '' || !Number.isFinite(+v)) return '—';
+    const n = +v, f = Math.abs(n).toFixed(2).split('.');
+    return (n < 0 ? '-' : '') + f[0].replace(/\B(?=(\d{3})+$)/g, ',') + '.' + f[1];
+  };
+  const pct2 = v => (v === null || v === undefined || v === '' || !Number.isFinite(+v) ? '—' : ((+v) * 100).toFixed(2) + '%');
+  const pnlCls = v => (!Number.isFinite(+v) ? '' : (+v > 0 ? 'pos-up' : (+v < 0 ? 'pos-dn' : '')));
+  function holdSub() {
+    const sub = $('posBoxSub'), box = $('posBox');
+    if (!sub) return;
+    if (!holdings) {
+      sub.textContent = holdSrc.err ? ('同步失败：' + holdSrc.err)
+        : '还没有持仓 · 把「投资账本」导出文件放进 holdings 自动同步';
+      if (box) box.classList.remove('has-hold');
+      return;
+    }
+    const v = holdView();
+    const t = v.total || {};
+    if (box) box.classList.add('has-hold');
+    const live = (holdSrc.source === 'tzzb');
+    if (box) box.classList.toggle('pos-live', live);
+    let line = v.rows.length + ' 只 · 市值 ' + money2(t.amount)
+      + ' · 现金 ' + money2(t.cash)
+      + ' · 盈亏 ' + money2(t.holdPnl);
+    if (live && !holdSrc.rowsEmpty) {
+      line += ' · 账本' + (holdSrc.accounts.length ? ' ' + holdSrc.accounts.length + ' 账户' : '');
+      const sync = holdSrc.syncAt ? holdSrc.syncAt.slice(11, 16) : '';
+      if (sync) line += ' 同步 ' + sync;
+      const qd = holdQuoteDate().slice(5);
+      if (holdQAt) line += ' · 行情' + (qd ? ' ' + qd : '') + ' ' + new Date(holdQAt).toTimeString().slice(0, 5);
+    } else if (!live && holdings.at) {
+      line += ' · ' + (holdings.file ? holdings.file + ' ' : '') + holdings.at;
+    }
+    // 分级状态：账本不可读 > 同步失败/停止 > 行情失败 > 正常实时。
+    // 行情失败必须显式提示——否则断网时价格/市值/盈亏停在旧值却显示「实时」，会误导判断。
+    if (holdSrc.rowsEmpty) {
+      line += ' · 账本暂不可读' + (holdings.at ? ' · 显示上次数据 ' + holdings.at : '');
+    } else if (holdFail >= HOLD_MAX_FAIL) {
+      line += ' · 同步不可用 · 点「立即同步」重试';
+    } else if (holdFail > 0) {
+      line += ' · 同步重试中(' + holdFail + ')';
+    } else if (holdLiveFail > 0) {
+      line += ' · 行情重试中(' + holdLiveFail + ')';
+      if (holdQAt) line += ' · 最后 ' + new Date(holdQAt).toTimeString().slice(0, 5);
+      if (holdLiveFail >= HOLD_MAX_FAIL && !holdQAt) line += ' · 当前快照价';
+    } else if (holdSrc.source === 'tzzb') {
+      line += holdMarketOpen() ? ' · 实时' : ' · 休市(不自动更新)';
+    }
+    sub.textContent = line;
+    if (box) box.classList.toggle('pos-stale', holdFail > 0 || holdLiveFail > 0 || !!holdSrc.rowsEmpty);
+  }
+  // 拉一次持仓目录：解析由本机服务做（xlsx/csv 都吃，表头按同义词匹配）
+  let holdSyncAt = 0;
+  // 账本内容指纹：文件名 + 导出时间之外再带行数/账户数/总金额，
+  // 避免同一天微调了持仓（at 没变）却被判重跳过、数据半天不刷新的不一致。
+  function holdFingerprint(j) {
+    const rows = Array.isArray(j.rows) ? j.rows : [];
+    const accs = Array.isArray(j.accounts) ? j.accounts : [];
+    let amt = 0;
+    for (const r of rows) { const a = +r.amount; if (isFinite(a)) amt += a; }
+    return [j.file || '', j.at || '', rows.length, accs.length, amt.toFixed(2)].join('@');
+  }
+  async function holdSync(force) {
+    if (holdSyncing) return;                 // 并发锁：定时 / 回前台 / 手动撞一起时只跑一轮
+    if (force) { holdFail = 0; clearTimeout(holdRetryTimer); } // 手动「立即同步」重置退避
+    holdSyncing = true;
+    const seq = ++holdSeq;                   // 本轮序号：过期响应一律丢弃
+    try {
+      const r = await fetch('/api/holdings' + (force ? '?force=1' : ''), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      if (seq !== holdSeq) return;           // 已有更新的同步在跑，放弃这份旧结果
+      if (j.dir) holdSrc.dir = j.dir;
+      if (!j.ok) throw new Error(j.error || '解析失败');
+      holdSrc.err = '';
+      holdSrc.rowsEmpty = false;
+      holdSrc.source = j.source || '';
+      holdSrc.accounts = Array.isArray(j.accounts) ? j.accounts : [];
+      holdSrc.syncAt = j.syncAt || '';
+      if (!j.rows || !j.rows.length) {
+        // 账本快照暂时读不到：保留上次表格，但状态必须降级，不能继续标「实时」。
+        holdSrc.rowsEmpty = true;
+        holdFail = 0;
+        clearTimeout(holdRetryTimer);
+        renderHoldings();
+        return;
+      }
+      const stamp = holdFingerprint(j);
+      holdSrc.at = j.at || ''; holdSrc.file = j.file || '';
+      // 指纹没变就不重建表格：避免每 30 秒重画一次、胀闪和滚动跳动。
+      // 但要照常刷一次实时行情（下面 holdLive），价格照旧实时更新。
+      const unchanged = !!(holdings && holdings.src === stamp);
+      if (!unchanged) {
+        holdings = { v: 3, at: j.at || '', file: j.file || '', rows: j.rows,
+                     total: j.total || null, src: stamp,
+                     from: j.source === 'tzzb' ? '同花顺投资账本' : '投资账本',
+                     accounts: holdSrc.accounts };
+        try { localStorage.setItem(HOLD_KEY, JSON.stringify(holdings)); } catch (e) {}
+      }
+      holdSyncAt = Date.now();
+      const wasFailing = holdFail > 0;
+      holdFail = 0;                          // 成功即清零退避
+      clearTimeout(holdRetryTimer);
+      // 后台同步到持仓时不再自动摊开容器：首屏四块统一收起，布局由用户自己决定。
+      // unchanged 时通常不重绘（避免 30s 闪一下）；但刚从失败恢复必须重画掉「重试中」。
+      if (!unchanged || wasFailing) renderHoldings();
+      if (holdMarketOpen()) holdLive(unchanged ? false : true);
+      else if (!holdClosedSnapshotLoaded) {                    // 休市只取一次最近收盘价，之后不轮询
+        holdClosedSnapshotLoaded = true;
+        holdLive(true, true);
+      }
+    } catch (e) {
+      if (seq !== holdSeq) return;
+      const wasOk = holdFail === 0;
+      holdFail++;
+      holdSrc.err = (e && e.message) ? e.message : '同步失败';
+      // 看板体验：失败明确 toast，不清空现有数据；连续失败做去重，避免每轮都弹。
+      const nowT = Date.now();
+      if ((wasOk || holdFail >= HOLD_MAX_FAIL) && nowT - holdErrToastAt > HOLD_TOAST_GAP) {
+        holdErrToastAt = nowT;
+        toast(holdFail >= HOLD_MAX_FAIL ? '刷新失败，将自动重试 · 也可点「立即同步」' : '刷新失败，将在 20 秒后重试');
+      }
+      renderHoldings();                      // 让状态栏显示「重试中」
+      clearTimeout(holdRetryTimer);
+      // 可见的交易时段内持续退避重试，网络恢复后自动回到正常轮询；手动同步仍可立即触发。
+      holdRetryTimer = setTimeout(() => holdSync(false), holdRetryDelay(holdFail));
+    } finally {
+      holdSyncing = false;
+    }
+  }
+  // 统一 20s 心跳，但只在 A 股开盘时段敲门：休市时账本和行情都不更新。
+  // 账本仍按 30s 节流（文件变化才重建表格），行情 20s 节流；
+  // 这一层只负责「按时敲门」，真正的请求节流在 holdSync / holdLive 内，避免两路叠加。
+  const HOLD_TICK_MS = 20000;
+  let holdClosedNotified = false;
+  function holdTick() {
+    if (!holdMarketOpen()) {
+      // 「休市」可能是源的交易日字段滞后造成的（2026-12-14 上午就显示成了休市）。每分钟显式探一次：
+      // 看到价格跳动就由 holdMovedAt 把闸门打开，节假日价格不动则维持休市，成本只有每分钟 6 次报价。
+      if (Date.now() - holdQAt >= 60000) holdLive(true, true);
+      if (!holdClosedNotified) { holdClosedNotified = true; renderHoldings(); }
+      return;
+    }
+    if (holdClosedNotified) { holdClosedNotified = false; renderHoldings(); }
+    if (holdFail < HOLD_MAX_FAIL && Date.now() - holdSyncAt >= 30000) holdSync(false);
+    else holdLive(false);
+  }
+  // 回到前台或重新打开持仓页：不等退避，立即试一次；成功后沿用原来的 20s/30s 自动轮询。
+  function holdResume() {
+    if (document.hidden || !holdMarketOpen()) return;
+    if (holdFail > 0 || Date.now() - holdSyncAt > 5000) holdSync(true);
+    holdLive(true);
+  }
+  function holdWatch() {
+    if (HOLD_OFFLINE) return;                // file:// 单文件离线版没有本机服务，不启动轮询
+    holdSync(false);
+    setInterval(holdTick, HOLD_TICK_MS);
+    // 手机切回前台：账本超过 5s 没问过才重拉；行情走锁定+节流，不重复发请求。
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      holdResume();
+    });
+  }
+  // 快照 + 实时行情 = 页面看到的持仓。
+  // 账本 MCP 给的 price 是「最后一次同步」那一刻的价（通常在开盘前），
+  // 这里按腾讯最新价重算 市值 / 浮动盈亏 / 当日盈亏 / 仓位，合计跟着变；
+  // 取不到行情的票原样保留快照值（不会因为一只票没行情就整表变空）。
+  // 单行叠实时行情：市值 / 浮动盈亏 / 当日盈亏按最新价重算；
+  // 取不到行情的票原样返回（不会因为一只票没行情就让整行变空）。
+  function holdLiveRow(r) {
+    const q = holdQ[String(r.code)];
+    if (!q || !Number.isFinite(+q.price) || +q.price <= 0) return r;
+    const qty = +r.qty, cost = +r.cost;
+    const amount = q.price * qty;
+    const o = Object.assign({}, r, { price: q.price, amount: amount, live: true });
+    if (Number.isFinite(qty) && Number.isFinite(cost) && cost > 0) {
+      o.holdPnl = amount - qty * cost;
+      o.holdPct = o.holdPnl / (qty * cost);
+      o.cost = cost;
+    }
+    if (Number.isFinite(+q.preClose) && q.preClose > 0) {
+      o.dayPnl = (q.price - q.preClose) * qty;
+      o.dayPct = q.price / q.preClose - 1;
+    }
+    return o;
+  }
+  const sumBy = (list, k) => list.reduce((a, r) => a + (r[k] != null && r[k] !== '' && Number.isFinite(+r[k]) ? +r[k] : 0), 0);
+  const allBy = (list, k) => list.length > 0 && list.every(r => r[k] != null && r[k] !== '' && Number.isFinite(+r[k]));
+  function holdView() {
+    if (!holdings || !holdings.rows.length) return { rows: [], total: null, accounts: [] };
+    const rows = holdings.rows.map(holdLiveRow);
+    const has = k => allBy(rows, k);
+    const sum = k => sumBy(rows, k);
+    const amount = sum('amount'), holdPnl = sum('holdPnl'), dayPnl = sum('dayPnl');
+    const base = amount - holdPnl;
+    const total = Object.assign({}, holdings.total || {}, {
+      amount: amount,
+      holdPnl: holdPnl,
+      holdPct: base > 0 ? holdPnl / base : null,
+      dayPnl: has('dayPnl') ? dayPnl : null,
+      // 当日盈亏率的分母用「昨日市值」= 今日市值 − 当日盈亏
+      dayPct: (has('dayPnl') && (amount - dayPnl) > 0) ? dayPnl / (amount - dayPnl) : null,
+    });
+    if (total.amount > 0) {
+      rows.forEach(r => { if (Number.isFinite(+r.amount)) r.weight = r.amount / total.amount; });
+    }
+    // 账户分区：同花顺快照里每个账户都带自己的 rows（数量 / 成本 / 盈亏都是本账户口径）。
+    // 手工导入的汇总 xlsx 没有这一层，accounts 为空 → 页面退回一张合并表。
+    const accounts = (Array.isArray(holdings.accounts) ? holdings.accounts : [])
+      .filter(a => a && Array.isArray(a.rows) && a.rows.length)
+      .map(a => {
+        const ar = a.rows.map(holdLiveRow);
+        const mv = sumBy(ar, 'amount');
+        const pnl = sumBy(ar, 'holdPnl');
+        const cash = Number.isFinite(+a.cash) ? +a.cash : 0;
+        const liab = Number.isFinite(+a.liability) ? +a.liability : 0;
+        const asset = mv + cash - liab;      // 账本口径：总资产 = 持仓市值 + 可用资金 − 负债
+        const o = {
+          id: a.id || a.name, name: a.name || a.id || '',
+          rows: ar, marketValue: mv, holdPnl: pnl, cash: cash, liability: liab, asset: asset,
+          positionRatio: asset > 0 ? mv / asset : (Number.isFinite(+a.positionRatio) ? +a.positionRatio : null),
+          holdPct: (mv - pnl) > 0 ? pnl / (mv - pnl) : null,
+          dayPnl: allBy(ar, 'dayPnl') ? sumBy(ar, 'dayPnl') : null,
+          dayPct: null,
+        };
+        const dBase = mv - (o.dayPnl || 0);
+        o.dayPct = (o.dayPnl != null && dBase > 0) ? o.dayPnl / dBase : null;
+        return o;
+      });
+    if (accounts.length) {
+      // 合计的资产 / 现金按账户相加：快照里的 total 是同步那一刻的，市值一变就对不上。
+      // 市值 / 持有盈亏 / 当日盈亏也必须按账户行合计——下方「合并持仓明细」正是账户行按 code
+      // 合并而来，同源才能保证「总账户当日盈亏 == 明细逐行之和」，不会因两份快照不同步而对不上。
+      total.cash = accounts.reduce((s, a) => s + a.cash, 0);
+      total.liability = accounts.reduce((s, a) => s + a.liability, 0);
+      total.asset = accounts.reduce((s, a) => s + a.asset, 0);
+      total.amount = accounts.reduce((s, a) => s + a.marketValue, 0);
+      total.holdPnl = accounts.reduce((s, a) => s + a.holdPnl, 0);
+      total.dayPnl = accounts.every(a => a.dayPnl != null)
+        ? accounts.reduce((s, a) => s + a.dayPnl, 0) : null;
+      const costBase = total.amount - total.holdPnl;
+      total.holdPct = costBase > 0 ? total.holdPnl / costBase : null;
+      const dBase = total.amount - (total.dayPnl || 0);
+      total.dayPct = (total.dayPnl != null && dBase > 0) ? total.dayPnl / dBase : null;
+      total.nAcc = accounts.length;
+    }
+    return { rows: rows, total: total, accounts: accounts };
+  }
+
+  // 逐只标最新价：与主图共用 fetchQuote 出口（本机盘口优先、腾讯兜底），两者价格不会分叉。
+  // q.date 是行情真实交易日（腾讯 qt[30]）；周末/节假日不会把旧收盘价标成今天。
+  // allowWhenClosed：仅「首次进页面 / 手动点刷新」传 true，用来取一次最近收盘价；
+  // 定时器、回前台、失败退避一律走 holdMarketOpen() 闸门，休市绝不自动更新。
+  async function holdLive(force, allowWhenClosed) {
+    if (!holdings || !holdings.rows.length) return;
+    if (!holdMarketOpen() && !allowWhenClosed) return;
+    if (holdQLoading) {                       // 竞态：正在拉时账本换了，记下来，锁释放后补拉
+      holdLivePending = true;
+      if (force) holdLiveForcePending = true;
+      return;
+    }
+    // 只在开盘时段走到这里：固定 20s 节流；休市分支已在入口拦掉，不再有 5min 空拉。
+    const minGap = 20000;
+    if (!force && Date.now() - (holdQLastTry || 0) < minGap) return; // 失败后也按上次尝试节流，避免每 5s 重试风暴
+    holdQLastTry = Date.now();
+    holdQLoading = true;
+    const seq = holdSeq;                      // 记录发起时的账本版本
+    try {
+      const codes = holdings.rows.map(r => String(r.code)).filter(Boolean);  // 不再截 30 只
+      const out = {};
+      let okn = 0;
+      // 分批并发：一次几十只会触发腾讯限流，8 只一批稳。
+      for (let i = 0; i < codes.length; i += 8) {
+        await Promise.all(codes.slice(i, i + 8).map(async (code) => {
+          try {
+            const hr = holdings.rows.find(x => String(x.code) === String(code));
+            const q = await fetchQuote(code, hr && hr.market, hr && (hr.cat || 'stock'));
+            if (q && q.last > 0) {
+              let date = String(q.date || (q.time || '')).slice(0, 10).replace(/\//g, '-');
+              // 有的源给 20261214（通达信口径），统一成 2026-12-14 再判，免得被当成「没有交易日」
+              if (/^\d{8}$/.test(date)) date = date.slice(0, 4) + '-' + date.slice(4, 6) + '-' + date.slice(6, 8);
+              out[code] = { price: q.last, preClose: q.preClose,
+                            dayPct: Number.isFinite(+q.changePct) ? q.changePct / 100 : 0,
+                            date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '' };
+              okn++;
+            }
+          } catch (e) { /* 停牌 / 退市 / 外围：保留快照价 */ }
+        }));
+        if (seq !== holdSeq) return;          // 拉取期间账本已换：丢弃旧行情，等新一轮对齐
+      }
+      if (seq !== holdSeq) return;
+      if (okn) {
+        // 价格跳动 = 正在交易：给 holdMarketOpen 判「行情日期滞后但确实开盘」用
+        Object.keys(out).forEach(c => {
+          const prev = holdQ[c];
+          if (prev && Number.isFinite(+prev.price) && Math.abs(+prev.price - +out[c].price) > 1e-9) holdMovedAt = Date.now();
+        });
+        // 只剔除「已清仓」票；本次没拿到的票保留上一次行情，避免跳回 11-21 快照价。
+        const alive = Object.create(null);
+        codes.forEach(c => { alive[c] = 1; });
+        const next = Object.create(null);
+        Object.keys(holdQ).forEach(c => { if (alive[c]) next[c] = holdQ[c]; });
+        holdQ = Object.assign(next, out);
+        holdQAt = Date.now();
+        holdUpdatedAt = holdQAt;             // 心跳灯 + 「更新 HH:MM:SS」取最新行情时刻
+        holdLiveFail = 0;
+        clearTimeout(holdLiveRetry);
+        renderHoldings();
+      } else if (codes.length) {
+        // 一只都没拿到：保留现有行情，退避重试；到阈值后状态栏持续提示，但不再锁死自动恢复。
+        const wasOk = holdLiveFail === 0;
+        holdLiveFail++;
+        const nowT = Date.now();
+        if ((wasOk || holdLiveFail >= HOLD_MAX_FAIL) && nowT - holdErrToastAt > HOLD_TOAST_GAP) {
+          holdErrToastAt = nowT;
+          toast(holdLiveFail >= HOLD_MAX_FAIL ? '行情刷新失败 · 将自动重试 · 暂无行情的票保留快照价' : '行情刷新失败，将在 20 秒后重试');
+        }
+        clearTimeout(holdLiveRetry);
+        renderHoldings();
+        if (holdLiveFail < HOLD_MAX_FAIL) holdLiveRetry = setTimeout(() => holdLive(true), holdRetryDelay(holdLiveFail));
+      }
+    } finally {
+      holdQLoading = false;
+      // 补跑被锁挡掉的那轮（账本换新时旧行情还在途中）
+      if (holdLivePending) {
+        holdLivePending = false;
+        const f = holdLiveForcePending;
+        holdLiveForcePending = false;
+        setTimeout(() => holdLive(f), 0);
+      }
+    }
+  }
+
+  // ---------- 持仓面板：账户持仓 / 历史交易记录 互斥切换 ----------
+  function posViewTabsHTML() {
+    const v = posTradesState.view;
+    return '<div class="pos-tabs">'
+      + '<button type="button" data-pos-view="hold"' + (v === 'hold' ? ' class="on"' : '') + '>全部账户</button>'
+      + '<button type="button" data-pos-view="trades"' + (v === 'trades' ? ' class="on"' : '') + '>历史交易记录</button>'
+      + '</div>';
+  }
+  // 点账本里的标的/某笔成交 → 切到那只票的日线，并把视图移到那根 K 线附近。
+  // load() 是异步的（首次要拉取数据），所以等 bars 真的换成这只票再定位，
+  // 否则会拿上一只票的日期算出错误的下标。
+  async function jumpToTrade(code, date, time) {
+    code = String(code || '').replace(/^(sh|sz|bj)/i, '');
+    date = String(date || '').slice(0, 10);
+    time = String(time || '').slice(0, 8);
+    if (!code || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    // 交割单东吴 / 安信带秒级成交时刻，银河只有交收日（无时刻）。
+    // 有时刻 + 当前是分钟图 → 精确落到成交那一根；否则落到当日最后一根分钟线 / 日线。
+    // 分时(fs)没有 K 线序列，周/月/季/年也退回日线。
+    const keepMin = ['7', '0', '1', '2', '3', '12'].indexOf(currentPeriod) >= 0;
+    let periodChanged = false;
+    if (!keepMin && currentPeriod !== '4') {
+      currentPeriod = '4'; periodChanged = true;
+      try { renderPeriods(); } catch (e) {}
+    }
+    try {
+      if (periodChanged || lastCode !== code || !current || current.code !== code) await load(code);
+    } catch (e) {}
+    const findIdx = () => {
+      if (!current || current.code !== code || !Array.isArray(bars)) return -1;
+      let lastOfDay = -1, firstOfDay = -1, hit = -1;
+      const hm = time.slice(0, 5);
+      for (let i = bars.length - 1; i >= 0; i--) {
+        const d = String(bars[i].d || '');
+        if (d.slice(0, 10) !== date) continue;
+        if (lastOfDay < 0) lastOfDay = i;
+        firstOfDay = i;
+        if (hit < 0 && isMinPeriod() && hm && d.length >= 16 && d.slice(11, 16) <= hm) hit = i;
+      }
+      if (hit >= 0) return hit;
+      if (isMinPeriod() && time) return firstOfDay >= 0 ? firstOfDay : lastOfDay;
+      return lastOfDay;
+    };
+    let idx = -1;
+    for (let k = 0; k < 50 && idx < 0; k++) {
+      idx = findIdx();
+      if (idx < 0) await new Promise(r => setTimeout(r, 100));
+    }
+    // 分钟数据拿不到（老日期常没有分钟历史）→ 自动退回日线再试一次
+    if (idx < 0 && keepMin) {
+      currentPeriod = '4';
+      try { renderPeriods(); await load(code); } catch (e) {}
+      for (let k = 0; k < 40 && idx < 0; k++) {
+        idx = findIdx();
+        if (idx < 0) await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    if (idx < 0) { toast('没找到 ' + code + ' 在 ' + date + ' 的K线'); return; }
+    const cnt = Math.max(40, Math.min(view.count || 120, 160));
+    view.count = cnt;
+    view.start = Math.max(0, Math.min(Math.max(0, bars.length - cnt), idx - Math.floor(cnt / 2)));
+    try { clampView(); } catch (e) {}
+    // 定位过来就把账本成交画在主图上，刚点的那一笔加一圈高亮
+    ledgerMarkOn = true;
+    ledgerFocusDate = date;
+    ledgerFocusTime = time;
+    draw();
+    try { renderHoldings(); } catch (e) {}
+    const at = time ? (' ' + time.slice(0, 5)) : '';
+    const pn = periodName() + 'K';
+    toast(isMinPeriod()
+      ? ('已定位 ' + code + ' · ' + date + at + ' 的' + pn + '，买卖点已标在主图')
+      : ('已定位 ' + code + ' · ' + date + at + ' 的日K，账本买卖点已标在主图'));
+  }
+
+  // ---------- 持仓面板：历史交易记录（账户 → 股票 → 每笔成交） ----------
+  // 账本流水只有日期没有分钟，同一天同账户同方向的多笔委托已经在 tzzb_trades.py
+  // 合并成一行（成交价 = 金额÷股数）；这里把「合并了几笔」保留在日期后面。
+  function posTradesHTML() {
+    const st = (ledgerTrades && ledgerTrades.stats) || null;
+    const head = '<div class="pos-trades-h" id="posTradesHead">'
+      + '<span class="tb-title">历史交易记录</span>'
+      + '<span class="tb-sub">' + (st
+          ? (st.codes + ' 只 · ' + st.days + ' 个交易日 · 买 ' + st.buy + ' / 卖 ' + st.sell)
+          : '还没有账本成交流水') + '</span>'
+      + '<button class="pt-clear" type="button" data-tc-recon="1" title="用同花顺投资账本流水与本地历史交易记录做只读对账">同花顺对账</button>'
+      + '<button class="pt-clear" id="ptClear" type="button"' + (ledgerMarkOn ? '' : ' hidden') + '>清除图上标注</button>'
+      + '<span class="tb-arrow">▸</span></div>'
+      + '<div class="tc-recon" id="tcReconBox" hidden></div>';
+    if (!ledgerTrades || !ledgerTrades.codes || !ledgerTrades.codes.length) {
+      return '<div class="pos-trades" id="posTrades">' + head
+        + '<div class="pos-trades-body" id="posTradesBody" hidden>'
+        + '<div class="pos-empty">还没有账本成交流水。让 Agent 拉一次三个账户的资金流水，'
+        + '生成 holdings/trades.json 后这里会自动列出。</div></div></div>';
+    }
+    const accName = {};
+    (ledgerTrades.accounts || []).forEach(a => { accName[a.id] = a.name; });
+    const byAcc = {};
+    for (const c of ledgerTrades.codes) {
+      for (const t of (c.days || [])) {
+        const g = byAcc[t.a] || (byAcc[t.a] = { id: t.a, name: accName[t.a] || t.an || t.a,
+                                                n: 0, b: 0, s: 0, pnl: 0, stocks: {} });
+        g.n++; if (t.s === 'B') g.b++; else g.s++;
+        const s = g.stocks[c.code] || (g.stocks[c.code] = { code: c.code, name: c.name || t.n || '',
+                                                            n: 0, b: 0, s: 0, days: [],
+                                                            adj: (c.adj || []).filter(x => x.a === t.a) });
+        s.n++; if (t.s === 'B') s.b++; else s.s++;
+        s.days.push(t);
+      }
+    }
+    const accs = Object.keys(byAcc).map(k => byAcc[k]).sort((a, b) => b.n - a.n);
+    const qty = v => (Number.isFinite(+v) ? Math.round(+v).toLocaleString('zh-CN') : '—');
+    let body = '';
+    for (const g of accs) {
+      const stocks = Object.keys(g.stocks).map(k => g.stocks[k]).sort((a, b) => b.n - a.n);
+      let sh = '';
+      for (const s of stocks) {
+        const sorted = s.days.slice().sort((a, b) =>
+          (String(b.d) + ' ' + String(b.tm || '')).localeCompare(String(a.d) + ' ' + String(a.tm || '')));
+        // ---------- 已实现盈亏（移动加权平均成本，逐笔回放） ----------
+        // 必须按 fills 一笔一笔算，不能拿「同一天同一方向的合计」当一次买卖：
+        // 可转债是 T+0，同一天里买→卖→买→卖来回好几轮（博杰转债 2025-02-21 一天 17 笔），
+        // 先按日合并再算会把当天的卖全排到买之前，成本链直接错位（实测该票 +183 → +12,706）。
+        // 逐笔口径：买入 posCost += 金额+手续费；卖出按当时均价结转成本，盈亏 =（金额-手续费）-结转成本。
+        const pnlOf = new Map();
+        let realized = 0, pnlMiss = 0;
+        {
+          const events = [];
+          for (const t of s.days) {
+            const fs = (t.fills && t.fills.length) ? t.fills : [{ p: t.p, q: t.q, m: t.m, f: t.f, t: t.tm }];
+            for (let i = 0; i < fs.length; i++) {
+              const f = fs[i];
+              events.push({ t, f, i, key: String(t.d) + ' ' + String(f.t || t.tm || '') });
+            }
+          }
+          // 公司行为（送股 / 配售中签 / 转债转股 / 转入转出 / 分红 / 股息税）夹在成交之间一起推演：
+          // 只改持仓数量与成本，不生成表格行。漏掉它们，卖出成本与盈亏都会偏。
+          for (const x of (s.adj || [])) {
+            events.push({ adj: x, i: -1, key: String(x.d) + ' ' + String(x.t || '00:00:00') });
+          }
+          events.sort((a, b) => a.key.localeCompare(b.key) || (a.i - b.i));
+          let posQty = 0, posCost = 0, adjCash = 0;
+          for (const ev of events) {
+            if (ev.adj) {
+              const x = ev.adj, q = +x.q || 0, c = +x.cost || 0, cash = +x.cash || 0;
+              if (x.k === 'A') {                         // 送股 / 中签 / 转入：加数量，成本按中签缴款或债券面值
+                posQty += q; posCost += c;
+              } else if (x.k === 'P') {                  // 缴中签款：只计成本（股份由转入行加）
+                posCost += c;
+              } else if (x.k === 'D') {                  // 转出：按当时均价减数量，不产⽣盈亏
+                const take = Math.min(q, posQty);
+                if (take > 1e-9) {
+                  const oc = (posCost / posQty) * take;
+                  posQty -= take; posCost -= oc;
+                  if (posQty <= 1e-9) { posQty = 0; posCost = 0; }
+                }
+              } else {                                   // 现金分红 / 股息税：冲减（或回加）成本
+                if (posQty > 1e-9) posCost -= cash;
+                else adjCash += cash;
+              }
+              continue;
+            }
+            const t = ev.t, f = ev.f;
+            const q = +f.q || 0, m = +f.m || 0, fee = +f.f || 0;
+            if (t.s === 'B') {
+              posQty += q; posCost += m + fee;
+              continue;
+            }
+            const take = Math.min(q, posQty);
+            let pnl = null, outCost = 0;
+            if (take > 1e-9 && posCost > 1e-9 && take >= q - 1e-6) {
+              const avg = posCost / posQty;
+              outCost = avg * take;
+              pnl = (m - fee) - outCost;
+              posQty -= take; posCost -= outCost;
+              if (posQty <= 1e-9) { posQty = 0; posCost = 0; }
+            } else if (take > 1e-9) {
+              // 卖出量大于已知持仓：成本链断裂（早期买入不在表里），这部分不猜盈亏
+              outCost = (posCost / posQty) * take;
+              posQty -= take; posCost -= outCost;
+              if (posQty <= 1e-9) { posQty = 0; posCost = 0; }
+            }
+            const rec = pnlOf.get(t) || { pnl: 0, cost: 0, qty: 0, miss: 0 };
+            if (pnl === null) rec.miss++;
+            else { rec.pnl += pnl; rec.cost += outCost; rec.qty += q; }
+            pnlOf.set(t, rec);
+          }
+          // 没有底仓时收到的分红 / 扣税，直接计入已实现
+          if (adjCash) realized += adjCash;
+        }
+        // 汇总：整只票的已实现盈亏 = 各卖出行的盈亏之和 + 空仓期分红
+        for (const rec of pnlOf.values()) realized += rec.pnl;
+        pnlMiss = Array.from(pnlOf.values()).reduce((n, r) => n + (r.miss || 0), 0);
+        g.pnl += realized;
+        const latest = sorted.length ? String(sorted[0].d).slice(0, 10) : '';
+        const latestTm = sorted.length ? String(sorted[0].tm || '') : '';
+        // 日期显示成「20XX年X月X日」，时间保留到秒（账本 tm 本来就是 HH:MM:SS）。
+        // 旧版只取 slice(5)+slice(0,5)，所以截图里是「12-19 13:41」又缺秒。
+        const cnDate = d => {
+          const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(d || ''));
+          return m ? (m[1] + '年' + (+m[2]) + '月' + (+m[3]) + '日') : String(d || '');
+        };
+        const buildRows = () => sorted.map(t => {
+          const fills = (t.fills || []).map(f => formatPrice(f.p, s.code) + '×' + qty(f.q)
+            + (f.t ? ' @' + f.t : '')).join('、');
+          const tm = String(t.tm || '');          // 完整到秒，不再截成 HH:MM
+          const day = String(t.d).slice(0, 10);
+          // 盈亏三列：买入无已实现盈亏；卖出按逐笔成本均价结算，成本缺失的部分显示「—」
+          const rec = pnlOf.get(t) || null;
+          // 同一卖出行只要有任一笔成本缺失，就不能把已知部分误显示成整行完整盈亏。
+          const hasPnl = !!rec && rec.miss === 0 && rec.qty > 0 && rec.cost > 0;
+          const pnlVal = hasPnl ? rec.pnl : 0;
+          const pnlCls = hasPnl ? (pnlVal > 0 ? 'up' : (pnlVal < 0 ? 'down' : '')) : '';
+          const costCell = hasPnl ? formatPrice(rec.cost / rec.qty, s.code) : '—';
+          const amtCell = hasPnl
+            ? '<span class="pt-pnl ' + pnlCls + '">' + (pnlVal > 0 ? '+' : pnlVal < 0 ? '-' : '')
+              + money2(Math.abs(pnlVal)) + '</span>'
+            : '—';
+          const rateCell = hasPnl
+            ? '<span class="pt-pnl ' + pnlCls + '">' + (pnlVal > 0 ? '+' : '') + (pnlVal / rec.cost * 100).toFixed(2) + '%</span>'
+            : '—';
+          return '<tr data-pt-jump="' + escapeHtml(s.code + '|' + day + '|' + tm)
+            + '" title="点这行跳到主图 ' + escapeHtml(s.code + ' ' + cnDate(day) + (tm ? ' ' + tm : '')) + '"><td>'
+            + '<span class="pt-date">' + escapeHtml(cnDate(day)) + '</span>'
+            + (tm ? ' <span class="pt-time">' + escapeHtml(tm) + '</span>' : '')
+            + (t.k > 1 ? ' <span class="pt-multi">' + t.k + '笔</span>' : '') + '</td>'
+            + '<td class="' + (t.s === 'B' ? 'lg-buy' : 'lg-sell') + '">' + (t.s === 'B' ? '买入' : '卖出') + '</td>'
+            + '<td>' + formatPrice(t.p, s.code) + '</td><td>' + qty(t.q) + '</td>'
+            + '<td>' + money2(t.m) + '</td><td>' + money2(t.f) + '</td>'
+            + '<td>' + costCell + '</td><td>' + amtCell + '</td><td>' + rateCell + '</td>'
+            + (fills ? '<td class="pt-fills" title="' + escapeHtml(fills) + '">逐笔</td>' : '<td></td>')
+            + '</tr>';
+        }).join('');
+        sh += '<div class="pt-stock"><div class="pt-stock-h" data-pt-stock="'
+          + escapeHtml(g.id + '|' + s.code) + '">'
+          + '<span class="pt-sname" data-pt-jump="' + escapeHtml(s.code + '|' + latest + '|' + latestTm)
+          + '" title="点名字跳到主图最近一次成交 ' + escapeHtml(latest + (latestTm ? ' ' + latestTm : '')) + '">'
+          + escapeHtml(s.name) + ' <i>' + escapeHtml(s.code) + '</i></span>'
+          + '<span class="pt-scnt">' + s.n + ' 笔 · 买' + s.b + ' 卖' + s.s
+          + (realized ? ' · 已实现 <b class="pt-pnl ' + (realized > 0 ? 'up' : 'down') + '">'
+              + (realized > 0 ? '+' : '-') + money2(Math.abs(realized)) + '</b>' : '')
+          + (pnlMiss ? ' · ' + pnlMiss + ' 笔成本缺失' : '') + '</span>'
+          + '<span class="tb-arrow">▸</span></div>'
+          + '<div class="pt-stock-body" hidden data-pt-body="' + escapeHtml(g.id + '|' + s.code) + '"></div></div>';
+        PT_LAZY.set(g.id + '|' + s.code, () => '<div class="pt-wrap"><table class="pt-table">'
+          + '<thead><tr><th>日期 / 时间</th><th>方向</th><th>成交价</th><th>数量(股)</th><th>金额</th><th>手续费</th>'
+          + '<th>成本价</th><th>盈亏金额</th><th>盈亏率</th><th>逐笔</th></tr></thead>'
+          + '<tbody>' + buildRows() + '</tbody></table></div>');
+      }
+      body += '<div class="pt-acc"><div class="pt-acc-h" data-pt-acc="' + escapeHtml(g.id) + '">'
+        + '<span class="pt-aname">' + escapeHtml(g.name) + '</span>'
+        + '<span class="pt-acnt">' + stocks.length + ' 只 · ' + g.n + ' 笔（买' + g.b + '/卖' + g.s + '）'
+        + (g.pnl ? ' · 已实现 <b class="pt-pnl ' + (g.pnl > 0 ? 'up' : 'down') + '">'
+            + (g.pnl > 0 ? '+' : '-') + money2(Math.abs(g.pnl)) + '</b>' : '') + '</span>'
+        + '<span class="tb-arrow">▸</span></div>'
+        + '<div class="pt-acc-body" hidden>' + sh + '</div></div>';
+    }
+    return '<div class="pos-trades" id="posTrades">' + head
+      + '<div class="pos-trades-body" id="posTradesBody" hidden>' + body + '</div></div>';
+  }
+  function posTradesRestore() {
+    // 记下切换/重画发生前的滚动位置与卡片位置：把 hidden 一翻，文档高度立刻变，
+    // 浏览器会把 scrollY 钳到 0，等到底部再判断就已经「用户没滚过」了。
+    const _y0 = window.scrollY;
+    const _pb = $('posBox');
+    const _t0 = _pb ? _pb.getBoundingClientRect().top : 0;
+    // 两页互斥：账户持仓（含「全部账户」总览）与历史交易记录只显示一块
+    const holdView = $('posHoldView'), tradesRoot = $('posTrades');
+    if (holdView) holdView.hidden = posTradesState.view === 'trades';
+    if (tradesRoot) tradesRoot.hidden = posTradesState.view === 'hold';
+    document.querySelectorAll('[data-pos-view]').forEach(b => {
+      b.classList.toggle('on', b.getAttribute('data-pos-view') === posTradesState.view);
+    });
+    const root = tradesRoot;
+    if (!root) return;
+    const all = root.querySelector('#posTradesBody');
+    if (all) all.hidden = !posTradesState.open;
+    root.classList.toggle('open', !!posTradesState.open);
+    const h0 = root.querySelector('#posTradesHead .tb-arrow');
+    if (h0) h0.textContent = posTradesState.open ? '▾' : '▸';
+    for (const h of root.querySelectorAll('[data-pt-acc]')) {
+      const b = h.nextElementSibling;
+      const on = !!posTradesState.accs[h.getAttribute('data-pt-acc')];
+      if (b) b.hidden = !on;
+      const ar = h.querySelector('.tb-arrow'); if (ar) ar.textContent = on ? '▾' : '▸';
+    }
+    for (const h of root.querySelectorAll('[data-pt-stock]')) {
+      const b = h.nextElementSibling;
+      const key = h.getAttribute('data-pt-stock');
+      const on = !!posTradesState.stocks[key];
+      // 展开时才建表格（首屏 / 收起状态下不占 DOM）
+      if (on && b && !b.firstChild) {
+        const build = PT_LAZY.get(key);
+        if (build) b.innerHTML = build();
+      }
+      if (b) b.hidden = !on;
+      const ar = h.querySelector('.tb-arrow'); if (ar) ar.textContent = on ? '▾' : '▸';
+    }
+    try { tcReconPaint(); } catch (e) {}
+    // 展开一层就多出几百行，页尾留白要跟着重算：内容一长就自动收回到 0，
+    // 不会出现「容器在上面、下面一大片空白」的错觉。
+    // 同时把卡片顶重新对回视口 42%：页签切换 / 重画会让文档高度突变，
+    // 浏览器会把滚动位置钳回去，卡片就"掉"到屏幕外，用户看到的就是「点了没反应」。
+    try { posKeepMid(_y0, _t0); } catch (e) {}
+  }
+  // 重画后让持仓卡片仍停在屏幕中部（只在用户已经滚下来看它时生效，
+  // 页面还在顶部时不擅自跳走）。同步执行，避免切换页签时再滑一段。
+  function posKeepMid(y0, top0) {
+    const box = $('posBox');
+    if (!box || window.innerWidth > 859) return;
+    if (box.classList.contains('collapsed')) return;
+    const wasDown = (typeof y0 === 'number') ? (y0 > 0 || top0 < window.innerHeight * 0.5)
+                                            : (window.scrollY > 0);
+    if (!wasDown) return;
+    posPadApply();
+    const r = box.getBoundingClientRect();
+    const want = Math.round(window.innerHeight * 0.42);
+    if (r.top > want) window.scrollTo(0, Math.max(0, window.scrollY + r.top - want));
+  }
+  // 账户卡片的折叠状态：{账户 id（总览用 "sum"）: 1 收起 / 0 展开}。
+  // 存 localStorage，重画/刷新/切页都不丢。
+  // 默认收起：四个账户全展开时，第三个账户会掉到手机屏幕外（用户反馈「国投/安信没显示」，
+  // 其实是被挤到折叠线以下）。收起后四张卡一行一张全部可见，点哪个看哪个。
+  const POS_ACC_KEY = 'chan.posAccsCollapsed';
+  function posAccMap() {
+    try {
+      const o = JSON.parse(localStorage.getItem(POS_ACC_KEY) || '{}');
+      return (o && typeof o === 'object') ? o : {};
+    } catch (e) { return {}; }
+  }
+  function posAccCls(k) {
+    if (!k) return '';
+    return (posAccMap()[k] === 0) ? '' : ' collapsed';   // 只有显式展开过（存 0）才摊开
+  }
+  function posAccSave(k, on) {
+    if (!k) return;
+    try {
+      const m = posAccMap();
+      m[k] = on ? 1 : 0;
+      localStorage.setItem(POS_ACC_KEY, JSON.stringify(m));
+    } catch (e) {}
+  }
+  // ===== 交易计算卡片（「全部账户」上方；费率按账户 × 市场独立存 localStorage）=====
+  // 默认口径：三家账户实测费率（见 TC_ACC_DEF）；印花税 0.5‰ 仅卖出、过户费 0.01‰ 双向，
+  // ETF / 可转债无印花税、无过户费。保本价＝卖出净收入等于买入实付（含卖出费用）。
+  const TCALC_KEY = 'chan.tradeCalc';
+  const TC_FEE_VER = 2;
+  const TC_MK = {
+    sh: { t: '上海A股', commRate: 0.25, minComm: 5, stampRate: 0.5, stampMode: 'sell', transferRate: 0.01, otherFee: 0 },
+    sz: { t: '深圳A股', commRate: 0.25, minComm: 5, stampRate: 0.5, stampMode: 'sell', transferRate: 0.01, otherFee: 0 },
+    etf: { t: 'ETF', commRate: 0.25, minComm: 5, stampRate: 0, stampMode: 'none', transferRate: 0, otherFee: 0 },
+    cb: { t: '可转债', commRate: 0.1, minComm: 5, stampRate: 0, stampMode: 'none', transferRate: 0, otherFee: 0 },
+  };
+  // 实测费率（按实际扣款，单位 ‰；用户报的 ‱ 除以 10）。账户 id 取自 holdings/trades.json。
+  // 银河 94907111：股票万1.0 全包免五（净佣万0.456+规费万0.544）、深市ETF万0.5免五；
+  // 国投（原安信）44862220：股票名义万0.854 但实付 5 元/笔、ETF 万1+5 元保底、转债万1.03 无保底；
+  // 东吴 34479806：股票万2.58+保底、转债万6.14+保底、ETF 5 元保底。
+  // 银河沪市 518880 黄金ETF（买入万10 / 卖出 5 元）与银河可转债（无记录）不适用单档模型，见卡片说明。
+  const TC_ACC_DEF = {
+    '94907111': { sh: { commRate: 0.1, minComm: 0 }, sz: { commRate: 0.1, minComm: 0 },
+      etf: { commRate: 0.05, minComm: 0 } },
+    '44862220': { sh: { commRate: 0.0854, minComm: 5 }, sz: { commRate: 0.0854, minComm: 5 },
+      etf: { commRate: 0.1, minComm: 5 }, cb: { commRate: 0.103, minComm: 0 } },
+    '34479806': { sh: { commRate: 0.258, minComm: 5 }, sz: { commRate: 0.258, minComm: 5 },
+      etf: { commRate: 0.258, minComm: 5 }, cb: { commRate: 0.614, minComm: 5 } },
+  };
+  const TC_STAMP_MODE = [['sell', '卖出单边'], ['both', '买卖双向'], ['none', '不收']];
+  const tcState = (() => {
+    const o = { sel: '', code: '', buyPx: '', buyQty: '', sellPx: '', sellQty: '', manual: false,
+      buyAuto: true, sellAuto: true, feeVer: TC_FEE_VER, fees: {} };
+    try {
+      const d = JSON.parse(localStorage.getItem(TCALC_KEY) || 'null');
+      if (d && typeof d === 'object') {
+        ['sel', 'buyPx', 'buyQty', 'sellPx', 'sellQty'].forEach(k => { if (typeof d[k] === 'string') o[k] = d[k]; });
+        // 每次进入默认不选标的：只在用户主动选持仓/手输代码后才带出
+        o.code = '';
+        if (typeof d.manual === 'boolean') o.manual = d.manual;
+        // 旧存档没有 auto 标记：已有手输价格按「手动」保留，不被盘口覆盖；空值则跟随盘口
+        o.buyAuto = typeof d.buyAuto === 'boolean' ? d.buyAuto : !o.buyPx;
+        o.sellAuto = typeof d.sellAuto === 'boolean' ? d.sellAuto : !o.sellPx;
+        if (d.fees && typeof d.fees === 'object') {
+          // 默认费率换成账户实测值：无明确来源的旧存档按新默认重算，手动/同花顺同步值保留
+          if (d.feeVer === TC_FEE_VER) o.fees = d.fees;
+          else Object.keys(d.fees).forEach(k => {
+            const f = d.fees[k];
+            if (f && typeof f === 'object' && (f.src === 'manual' || f.src === 'ths')) o.fees[k] = f;
+          });
+        }
+      }
+    } catch (e) {}
+    return o;
+  })();
+  function tcSave() { try { localStorage.setItem(TCALC_KEY, JSON.stringify(tcState)); } catch (e) {} }
+  let tcLastSym = String(tcState.code || '').replace(/^(sh|sz|bj)/i, '').replace(/[^0-9]/g, '');
+  let tcCodeTimer = 0;
+  const tcAccId = a => String((a && (a.id || a.name)) || 'default');
+  function tcAccFees(accId) {
+    if (!tcState.fees[accId] || typeof tcState.fees[accId] !== 'object') tcState.fees[accId] = {};
+    return tcState.fees[accId];
+  }
+  function tcDefaultMk(accId) {
+    const m = tcAccFees(accId).market;
+    return TC_MK[m] ? m : 'sh';
+  }
+  function tcConf(accId, mk) {
+    mk = TC_MK[mk] ? mk : 'sh';
+    const d = Object.assign({}, TC_MK[mk], (TC_ACC_DEF[accId] || {})[mk] || {}), raw = tcAccFees(accId)[mk] || {};
+    const num = (v, dv) => (v !== '' && v != null && Number.isFinite(+v) && +v >= 0) ? +v : dv;
+    return {
+      market: mk,
+      commRate: num(raw.commRate, d.commRate), minComm: num(raw.minComm, d.minComm),
+      stampRate: num(raw.stampRate, d.stampRate),
+      stampMode: TC_STAMP_MODE.some(x => x[0] === raw.stampMode) ? raw.stampMode : d.stampMode,
+      transferRate: num(raw.transferRate, d.transferRate), otherFee: num(raw.otherFee, d.otherFee),
+    };
+  }
+  // 代码 → 市场口径（现有 marketOf / 三位精度规则）：5xxxxx 与 15~18xxxx 归 ETF，6 开头沪 A，0/2/3 深 A
+  function tcCodeMarket(code) {
+    const c = String(code || '').replace(/[^0-9]/g, '');
+    if (!/^\d{6}$/.test(c)) return '';
+    if (/^1[12]\d{4}$/.test(c)) return 'cb';        // 沪 11xxxx / 深 12xxxx 可转债
+    if (/^5\d{5}$/.test(c) || /^1[5-8]\d{4}$/.test(c)) return 'etf';
+    if (/^[489]/.test(c)) return '';            // 北交所/沪B 不在三项常用口径内
+    return marketOf(c) === 1 ? 'sh' : 'sz';
+  }
+  function tcFees(f, amount, side) {
+    const comm = f.commRate > 0 ? Math.max(amount * f.commRate / 1000, f.minComm) : 0;
+    const stamp = (f.stampMode === 'both' || (f.stampMode === 'sell' && side === 'sell'))
+      ? amount * f.stampRate / 1000 : 0;
+    const transfer = amount * f.transferRate / 1000;
+    const other = f.otherFee;
+    return { comm, stamp, transfer, other, total: comm + stamp + transfer + other };
+  }
+  function tcBreakEven(pay, qty, f) {
+    const rs = (f.stampMode === 'sell' || f.stampMode === 'both') ? f.stampRate / 1000 : 0;
+    const rt = f.transferRate / 1000, rc = f.commRate / 1000;
+    const rest = 1 - rs - rt;
+    if (!(rest > 0) || !(qty > 0)) return null;
+    if (rc > 0) {
+      const rAll = rest - rc;
+      if (!(rAll > 0)) return null;
+      const x = (pay + f.otherFee) / rAll;
+      if (x * rc >= f.minComm) return x / qty;
+    }
+    return (pay + (rc > 0 ? f.minComm : 0) + f.otherFee) / rest / qty;
+  }
+  // 统一口径：最新成本＝(原持仓成本金额 + 本次买入实付 − 本次卖出净收入) ÷ 最新数量（摊薄成本）。
+  // 卖出盈亏、收益率、最新盈亏全部以该成本为基准，禁止一部分摊薄、一部分按买入/持仓价逐笔。
+  function tcPosition(h, hq, paid, bq, sold, net) {
+    const qty = hq + bq - sold;
+    const holdAmt = hq > 0 && h && h.cost != null ? hq * h.cost : 0;
+    const cost = (Number.isFinite(qty) && qty > 0 && !(hq > 0 && (h == null || h.cost == null)))
+      ? (holdAmt + paid - net) / qty : null;
+    return { qty, cost };
+  }
+  function tcCalc(f, inp) {
+    const px = +inp.buyPx, qty = +inp.buyQty;
+    const buyOk = Number.isFinite(px) && px > 0 && Number.isFinite(qty) && qty > 0;
+    const h = tcHoldOf(inp.code), hq = h ? h.qty : 0;
+    const out = { buy: null, sell: null, msg: '' };
+    if (buyOk) {
+      const amt = px * qty, fb = tcFees(f, amt, 'buy');
+      const pay = amt + fb.total, costPx = pay / qty;
+      out.buy = Object.assign({ amt, pay, costPx, be: tcBreakEven(pay, qty, f), qty }, fb);
+      out.pos = tcPosition(h, hq, pay, qty, 0, 0);
+    }
+    const spxRaw = String(inp.sellPx == null ? '' : inp.sellPx).trim();
+    if (spxRaw !== '' && !buyOk && hq <= 0) {
+      out.msg = '无持仓，请先填写有效的买入价格与数量';
+    } else if (spxRaw !== '') {
+      const spx = +spxRaw, sqtyRaw = String(inp.sellQty == null ? '' : inp.sellQty).trim();
+      const sqty = sqtyRaw === '' ? (buyOk ? qty : 0) : +sqtyRaw;
+      if (!(Number.isFinite(spx) && spx > 0)) out.msg = '卖出价格无效（需 > 0），卖出区不计';
+      else if (!(Number.isFinite(sqty) && sqty > 0)) out.msg = '卖出数量无效（需 > 0）';
+      else if (sqty > hq + (buyOk ? qty : 0)) out.msg = '卖出数量不能大于当前持仓＋本次买入';
+      else {
+        const samt = spx * sqty, fs = tcFees(f, samt, 'sell');
+        const net = samt - fs.total;
+        const pos = tcPosition(h, hq, out.buy ? out.buy.pay : 0, out.buy ? out.buy.qty : 0, sqty, net);
+        out.pos = pos;
+        const cost = pos.cost != null ? pos.cost * sqty : 0;
+        out.sell = Object.assign({ amt: samt, net, pnl: cost > 0 ? net - cost : null,
+          pct: cost > 0 ? (net - cost) / cost : null, qty: sqty }, fs);
+      }
+    }
+    if (!out.buy && !out.sell && !out.msg)
+      out.msg = hq > 0 ? '请输入买入或卖出数据（至少一组有效的价格与数量）'
+        : '请输入有效的买入价格与数量（均需 > 0）';
+    return out;
+  }
+  function tcKv(k, v, cls) { return '<div class="pa-kv"><i>' + k + '</i><b class="' + (cls || '') + '">' + v + '</b></div>'; }
+  function tcBuyHTML(r) {
+    if (!r.buy) return '<div class="tc-empty">—</div>';
+    const b = r.buy;
+    return tcKv('交易金额', money2(b.amt)) + tcKv('佣金', money2(b.comm)) + tcKv('印花税', money2(b.stamp))
+      + tcKv('过户费', money2(b.transfer)) + tcKv('其他费用', money2(b.other)) + tcKv('费用合计', money2(b.total))
+      + tcKv('实付金额', money2(b.pay)) + tcKv('买入成本价', priceMoney(b.costPx, tcState.code))
+      + tcKv('保本价', b.be == null ? '—' : priceMoney(b.be, tcState.code));
+  }
+  function tcSellHTML(r) {
+    if (!r.sell) return '<div class="tc-empty">' + (r.buy ? '填卖出价后计算（卖出数量留空＝买入数量）' : '—') + '</div>';
+    const s = r.sell;
+    return tcKv('交易金额', money2(s.amt)) + tcKv('佣金', money2(s.comm)) + tcKv('印花税', money2(s.stamp))
+      + tcKv('过户费', money2(s.transfer)) + tcKv('其他费用', money2(s.other)) + tcKv('费用合计', money2(s.total))
+      + tcKv('实收金额', money2(s.net)) + tcKv('盈亏金额', money2(s.pnl), pnlCls(s.pnl))
+      + tcKv('收益率', pct2(s.pct), pnlCls(s.pnl));
+  }
+  function tcEff(accId) {
+    const codeMk = tcCodeMarket(tcState.code), defMk = tcDefaultMk(accId);
+    return { defMk, codeMk, mk: codeMk || defMk };
+  }
+  const tcRuleTxt = (mk, codeMk) => '口径 ' + TC_MK[mk].t + (codeMk ? '（代码识别）' : '（账户默认）');
+  function tcAccRows(accId) {
+    try {
+      const v = holdView();
+      const a = (v.accounts || []).find(x => tcAccId(x) === accId);
+      return a && Array.isArray(a.rows) ? a.rows : [];
+    } catch (e) { return []; }
+  }
+  // 盘口联动：卖一→买入价、买一→卖出价；只在对应 auto 标记为真时覆盖（用户手改后置 false）
+  function tcQuotePrices(q) {
+    const ask = q && q.asks && q.asks[0] ? +q.asks[0].p : 0;
+    const bid = q && q.bids && q.bids[0] ? +q.bids[0].p : 0;
+    return { ask: Number.isFinite(ask) && ask > 0 ? ask : 0, bid: Number.isFinite(bid) && bid > 0 ? bid : 0 };
+  }
+  function tcApplyQuoteToState(q) {
+    if (!q) return false;
+    const pr = tcQuotePrices(q);
+    let ch = false;
+    if (tcState.buyAuto && pr.ask > 0 && tcState.buyPx !== String(pr.ask)) { tcState.buyPx = String(pr.ask); ch = true; }
+    if (tcState.sellAuto && pr.bid > 0 && tcState.sellPx !== String(pr.bid)) { tcState.sellPx = String(pr.bid); ch = true; }
+    return ch;
+  }
+  function tcPaintCalc(card) {
+    if (!card) return;
+    const bq = card.querySelector('[data-tc="buyQty"]'); if (bq) bq.value = tcState.buyQty;
+    const bp = card.querySelector('[data-tc="buyPx"]'); if (bp) bp.value = tcState.buyPx;
+    const sp = card.querySelector('[data-tc="sellPx"]'); if (sp) sp.value = tcState.sellPx;
+    const sq = card.querySelector('[data-tc="sellQty"]'); if (sq) sq.value = tcState.sellQty;
+    const ci = card.querySelector('[data-tc="code"]'); if (ci) ci.value = tcState.code;
+    tcFillSelect(card); tcFillFees(card); tcRender(card);
+  }
+  function tcOnQuote(code, q) {
+    if (!q || !tcState.code || String(code) !== String(tcState.code)) return;
+    if (!tcApplyQuoteToState(q)) return;
+    tcSave();
+    const card = typeof document !== 'undefined' ? document.getElementById('tradeCalcCard') : null;
+    if (card) tcPaintCalc(card);
+  }
+  // 选/输标的：有持仓带出数量与成本（无盘口时作买价回退），切主图沿用 load(code)
+  function tcSwitchSymbol(code, fromPick) {
+    const c = String(code == null ? '' : code).replace(/^(sh|sz|bj)/i, '').replace(/[^0-9]/g, '');
+    if (!/^\d{6}$/.test(c)) return false;
+    const prev = tcLastSym; tcLastSym = c;
+    const changed = fromPick || prev !== c;
+    tcState.code = c;
+    if (changed) {
+      // 换到新标的：买/卖价重新跟随盘口（先清旧价，持仓则用成本作无盘口回退）
+      if (fromPick) tcState.manual = false;
+      tcState.buyAuto = true; tcState.sellAuto = true;
+      tcState.buyPx = ''; tcState.sellPx = '';
+    }
+    const r = tcAccRows(tcState.sel).find(x => String(x.code) === c) || null;
+    if (r) {
+      tcState.manual = false;
+      const q = +r.qty, cpx = +r.cost, ppx = +r.price;
+      if (fromPick || (changed && tcState.buyQty === '')) tcState.buyQty = (Number.isFinite(q) && q > 0) ? String(q) : '';
+      if (fromPick || changed) {
+        const px = (Number.isFinite(cpx) && cpx > 0) ? cpx : ((Number.isFinite(ppx) && ppx > 0) ? ppx : null);
+        tcState.buyPx = px != null ? String(Math.round(px * 1e6) / 1e6) : '';
+      }
+    }
+    const qd = (typeof lastCode !== 'undefined' && String(lastCode) === c && typeof quoteData !== 'undefined') ? quoteData : null;
+    if (qd) tcApplyQuoteToState(qd);
+    tcSave();
+    const card = typeof document !== 'undefined' ? document.getElementById('tradeCalcCard') : null;
+    if (card) tcPaintCalc(card);
+    if (typeof load === 'function' && (typeof lastCode === 'undefined' || String(lastCode || '') !== c)) {
+      try { load(c); } catch (e) {}
+    }
+    return true;
+  }
+  // 清空标的：撤掉自动带出的持仓与买卖输入，回到未选择状态
+  function tcClearSymbol(card) {
+    clearTimeout(tcCodeTimer); tcLastSym = '';
+    tcState.manual = false; tcState.code = '';
+    tcState.buyQty = ''; tcState.sellQty = '';
+    tcState.buyPx = ''; tcState.sellPx = '';
+    tcState.buyAuto = true; tcState.sellAuto = true;
+    tcSave();
+    if (card) tcPaintCalc(card);
+  }
+  function tcPaintLink(card) {
+    if (!card) return;
+    const b = card.querySelector('[data-tc-act="link-buy"]'), s = card.querySelector('[data-tc-act="link-sell"]');
+    if (b && b.classList) b.classList.toggle('on', !!tcState.buyAuto);
+    if (s && s.classList) s.classList.toggle('on', !!tcState.sellAuto);
+  }
+  // 盘口关联：再点一次解除；关联时取当前盘口，失败只提示并保留手动值
+  function tcToggleLink(card, side) {
+    if (!tcState.code) { tcMsgSet(card, '请先选择或输入股票代码'); return; }
+    const key = side === 'buy' ? 'buyAuto' : 'sellAuto', pxKey = side === 'buy' ? 'buyPx' : 'sellPx';
+    const label = side === 'buy' ? '卖一' : '买一';
+    const done = msg => { tcSave(); if (card) tcPaintCalc(card); if (msg) tcMsgSet(card, msg); };
+    if (tcState[key]) { tcState[key] = false; done(''); return; }
+    tcState[key] = true;
+    const q = (typeof lastCode !== 'undefined' && String(lastCode) === String(tcState.code)
+      && typeof quoteData !== 'undefined') ? quoteData : null;
+    const apply = qq => {
+      const pr = tcQuotePrices(qq), px = side === 'buy' ? pr.ask : pr.bid;
+      if (!(px > 0)) return '盘口无有效' + label + '价，保留手动值';
+      tcState[pxKey] = String(px);
+      return '';
+    };
+    if (q) { done(apply(q)); return; }
+    done('正在取盘口…');
+    try {
+      const tcm = lastCode === tcState.code ? lastMarket : undefined;
+      const tcc = lastCode === tcState.code ? lastCat : 'stock';
+      Promise.resolve(fetchQuote(tcState.code, tcm, tcc)).then(qq => { if (tcState[key]) done(apply(qq)); })
+        .catch(() => { if (tcState[key]) done('盘口不可用，保留手动值'); });
+    } catch (e) { done('盘口不可用，保留手动值'); }
+  }
+  // 最新持仓/费用汇总（同 tcCalc 实时输入，不缓存持仓）：
+  // 最新数量＝原持仓 + 本次买入 − 本次卖出；最新成本＝(原持仓成本金额 + 本次买入实付 − 本次卖出净收入) ÷ 最新数量
+  // （摊薄成本：卖出净收入从成本金额扣减，卖出价越高成本越低），无原持仓取买入实付；数量≤0 成本显示「—」
+  function tcHoldOf(code) {
+    const r = tcAccRows(tcState.sel).find(x => String(x.code) === String(code));
+    if (!r) return null;
+    const q = +r.qty, c = +r.cost;
+    if (!(Number.isFinite(q) && q > 0)) return null;
+    return { qty: q, cost: (Number.isFinite(c) && c > 0) ? c : null };
+  }
+  // 最新盈亏的估值价：优先已填卖出价，其次当前标的买一价/现价，都没有则不算
+  function tcValPrice() {
+    const sp = +tcState.sellPx;
+    if (Number.isFinite(sp) && sp > 0) return sp;
+    const q = (typeof lastCode !== 'undefined' && typeof quoteData !== 'undefined' && String(lastCode) === String(tcState.code)) ? quoteData : null;
+    if (q) {
+      const pr = tcQuotePrices(q);
+      if (pr.bid > 0) return pr.bid;
+      if (Number.isFinite(+q.price) && +q.price > 0) return +q.price;
+    }
+    if (typeof holdQ !== 'undefined') {
+      const hq = holdQ[String(tcState.code)], p = hq ? +hq.price : 0;
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+    return null;
+  }
+  function tcLatest(r) {
+    const dash = { cost: '—', qty: '—', fees: '—', pnl: '—', pnlCls: '' };
+    if (!r || (!r.buy && !r.sell)) return dash;
+    const sold = r.sell ? (+r.sell.qty || 0) : 0;
+    const hold = tcHoldOf(tcState.code), hq = hold ? hold.qty : 0;
+    const pos = r.pos || tcPosition(hold, hq, r.buy ? r.buy.pay : 0, r.buy ? (+r.buy.qty || 0) : 0,
+      sold, r.sell ? r.sell.net : 0);
+    const newQty = pos.qty, newCost = pos.cost;
+    const fees = (r.buy ? r.buy.total : 0) + (r.sell ? r.sell.total : 0);
+    const px = tcValPrice();
+    const pnl = (px != null && Number.isFinite(newCost) && newQty > 0) ? (px - newCost) * newQty : null;
+    return {
+      cost: newCost == null || !Number.isFinite(+newCost) ? '—' : priceMoney(newCost, tcState.code),
+      qty: Number.isFinite(newQty) ? String(Math.round(newQty * 1e4) / 1e4) : '—',
+      fees: money2(fees),
+      pnl: pnl == null ? '—' : money2(pnl),
+      pnlCls: pnlCls(pnl),
+    };
+  }
+  function tcLatestHTML(r) {
+    const x = tcLatest(r);
+    return '<div class="pa-kv"><i>最新成本</i><b>' + escapeHtml(x.cost) + '</b></div>'
+      + '<div class="pa-kv"><i>最新数量</i><b>' + escapeHtml(x.qty) + '</b></div>'
+      + '<div class="pa-kv"><i>最新交易费用</i><b>' + escapeHtml(x.fees) + '</b></div>'
+      + '<div class="pa-kv"><i>最新盈亏</i><b class="' + x.pnlCls + '">' + escapeHtml(x.pnl) + '</b></div>';
+  }
+  const tcRowOpt = (r, sel) => '<option value="' + escapeHtml(String(r.code)) + '"' + (sel ? ' selected' : '') + '>'
+    + escapeHtml(String(r.code) + ' ' + (r.name || '') + ' · ' + (+r.qty || 0) + '股/成本' + priceMoney(r.cost, r.code)) + '</option>';
+  function tcPickState(rows) {
+    const hasRow = !!tcState.code && rows.some(r => String(r.code) === String(tcState.code));
+    const manual = !!tcState.code && (!!tcState.manual || !rows.length || !hasRow);
+    return { hasRow, manual, val: manual ? '__manual' : (hasRow ? String(tcState.code) : '') };
+  }
+  function tcFillSelect(card) {
+    if (!card) return;
+    const sel = card.querySelector('[data-tc="pick"]'), inp = card.querySelector('[data-tc="code"]');
+    if (!sel) return;
+    const rows = tcAccRows(tcState.sel), st = tcPickState(rows);
+    sel.innerHTML = '<option value="">请选择或输入股票代码</option>' + rows.map(r => tcRowOpt(r, false)).join('')
+      + '<option value="__manual">手动输入代码…</option>';
+    sel.hidden = !rows.length;
+    sel.value = st.val;
+    if (inp) inp.hidden = rows.length > 0 && !st.manual;
+  }
+  function tcMsgSet(card, txt) { const m = card && card.querySelector('.tc-msg'); if (m) m.textContent = txt || ''; }
+  function tcFeeSrcTxt(accId) {
+    const f = tcAccFees(accId);
+    return f.src === 'manual' ? '费率来源：手动（同步不覆盖）'
+      : (f.src === 'ths' ? '费率来源：同花顺 MCP' + (f.thsAt ? ' · ' + new Date(f.thsAt).toTimeString().slice(0, 5) : '') : '费率来源：账户实测默认');
+  }
+  function tcFillFees(card) {
+    if (!card) return;
+    const accId = tcState.sel, e = tcEff(accId), f = tcConf(accId, e.mk);
+    const mv = card.querySelector('[data-tc="fee:market"]');
+    if (mv) mv.value = e.defMk;
+    card.querySelectorAll('[data-tc^="fee:"]').forEach(el => {
+      const k = el.dataset.tc.slice(4);
+      if (k === 'market') return;
+      if (k === 'stampMode') { el.value = f.stampMode; return; }
+      el.value = String(f[k]);
+    });
+  }
+  function tcRender(card) {
+    if (!card) return;
+    const accId = tcState.sel, e = tcEff(accId), f = tcConf(accId, e.mk), r = tcCalc(f, tcState);
+    const rule = card.querySelector('.tc-rule');
+    if (rule) rule.textContent = tcRuleTxt(e.mk, e.codeMk);
+    const msg = card.querySelector('.tc-msg');
     if (msg) msg.textContent = r.msg || '';
     const cb = card.querySelector('.tc-buy');
     if (cb) cb.innerHTML = tcBuyHTML(r);
