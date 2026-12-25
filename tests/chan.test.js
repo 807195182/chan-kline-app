@@ -231,6 +231,24 @@ describe('走势（线段中枢层级）', () => {
     expect(r[0].ended).toBe(true);
   });
 
+  test('历史反向三类点 bi 无法恢复时，仅凭事件K线明确晚于走势边界仍可确认结束', () => {
+    const p = parts(9);
+    const items = p.map((item, i) => Object.assign({}, item, { eRaw: (i + 1) * 10 }));
+    const z2 = Z(4, 6, 10, 10.4, 9.8, 10.6);
+    z2.endBy = 'B3';
+    z2.stopIdx = 7;
+    const beis = [{ c: 6, dir: 'up', verdict: { kind: '趋势背驰' } }];
+    const bs = [{ type: 'S3', bi: null, k: 80 }];
+    const r = CC.buildTrends([Z(1, 3, 8.8, 9.2, 8.6, 9.4), z2], p, 3,
+      { beis, bs, items });
+    expect(r[0].ended).toBe(true);
+
+    // 事件K线没有越过边界时，不得仅因 bi 缺失就把它算作边界后的反向三类点。
+    const beforeBoundary = CC.buildTrends([Z(1, 3, 8.8, 9.2, 8.6, 9.4), z2], p, 3,
+      { beis, bs: [{ type: 'S3', bi: null, k: 60 }], items });
+    expect(beforeBoundary[0].ended).toBe(false);
+  });
+
   test('最后一个段中枢未离开：只输出一条未确认趋势走势', () => {
     const p = parts(9);
     const z2 = Z(4, 6, 11, 11.2, 10.9, 11.3);
