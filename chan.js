@@ -18,7 +18,7 @@
 (function (root) {
   // 缠论核心算法/数据结构版本：仅当判笔/线段/中枢/买卖点口径或快照、结果结构发生不兼容变化时递增；
   // 与页面 UI 版本（app.js 的 window.__CHAN_VER）解耦，避免无关 UI 更新导致历史快照全部失效。
-  const CHAN_ALGO_VER = '1';
+  const CHAN_ALGO_VER = '2';
   // 缠论K线包含处理（与后端 kline_inclusion 同规则）：
   // 向上取「高高」，向下取「低低」；方向由前两根非包含K线判定，首根默认向上。
   function chanMerge(list) {
@@ -791,9 +791,9 @@
     return arr;
   }
 
-  function appendFeatMerged(arr, e, dir) {
+  function appendFeatMerged(arr, e, dir, floor) {
     let cur = { hi: e.hi, lo: e.lo, hiBi: e.bi, loBi: e.bi, sBi: e.bi, eBi: e.bi, n: 1 };
-    while (arr.length) {
+    while (arr.length > (floor || 0)) {
       const last = arr[arr.length - 1];
       const contains = (cur.hi <= last.hi && cur.lo >= last.lo) || (cur.hi >= last.hi && cur.lo <= last.lo);
       if (!contains) break;
@@ -854,8 +854,8 @@
   //
   // 算法依据用户确认的特征序列分型法口径：
   //   ① 线段至少三笔；第一特征序列从起点后的第一根反向笔开始，隔笔取元素；
-  //   ② 第一特征序列先按原线段方向做包含处理，再检查标准特征序列的分型。
-  //      当前实现将整条第一特征序列统一处理，包含关系可以跨越假想转折点；
+  //   ② 第一特征序列按原线段方向增量做包含处理，再检查标准特征序列的分型；
+  //      第二种情况确认失败后，冻结既有 Y3 边界并从后续特征继续扫描；
   //   ③ 向上笔开始的线段只检查顶分型，向下笔开始的线段只检查底分型；
   //   ④ 第一、第二特征序列元素之间无缺口时，按第一种情况检查；
   //      有缺口时，构造第二特征序列，必须出现相应的反向分型，才满足第二种情况；
@@ -908,10 +908,11 @@
     // Y1-Y3 and switches to the reverse feature sequence; later elements must not
     // merge back through Y3. No-gap candidates retain the existing scan behavior.
     const std = [];
-    let switchedToSecond = false;
-    for (let j = start + 1; j < bis.length && !switchedToSecond; j += 2) {
-      appendFeatMerged(std, featOf(bis, j), dir);
-      for (let t = 1; t + 1 < std.length; t++) {
+    let frozen = 0;
+    let minFractal = 1;
+    for (let j = start + 1; j < bis.length; j += 2) {
+      appendFeatMerged(std, featOf(bis, j), dir, frozen);
+      for (let t = Math.max(1, minFractal); t + 1 < std.length; t++) {
         const Y1 = std[t - 1], Y2 = std[t], Y3 = std[t + 1];
         // 67 课：向上段的特征序列（向下笔）成顶分型、向下段（向上笔）成底分型。
         const fx = up ? (Y2.hi > Y1.hi && Y2.hi > Y3.hi) : (Y2.lo < Y1.lo && Y2.lo < Y3.lo);
@@ -933,7 +934,6 @@
         // ⑤ 第二种情况：冻结 Y1-Y3，只在假定转折后的反向特征序列找确认分型。
         const second = [];
         for (let j = k + 2; j < bis.length; j += 2) second.push(featOf(bis, j));
-        switchedToSecond = true;
         if (second.length >= 3) {
           const filled = up ? second.some(e => e.lo <= Y1.hi) : second.some(e => e.hi >= Y1.lo);
           const std2 = [];
@@ -950,9 +950,17 @@
             }
             if (ok2) break;
           }
-          if (ok2 && reverseOK(k)) { if (info) info.case = filled ? 'gap2' : 'gap'; return k; }
+          if (ok2 && (reverseOK(k) || !extendable(k))) {
+            if (info) info.case = filled ? 'gap2' : 'gap';
+            return k;
+          }
         }
-        if (!extendable(k)) fallback = k;
+        // Y3 is now a closed boundary and is removed from the working sequence.
+        // Resume with Y1-Y2 so later features can form a fresh Y3 without merging
+        // back into the already evaluated third element.
+        std.length = t + 1;
+        frozen = 0;
+        minFractal = t;
         break;
       }
     }
