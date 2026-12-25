@@ -2858,7 +2858,7 @@ function sanitizeBars(arr) {
     }
     return count === 1 ? found : -1;
   }
-  function freezeBSHistoryArray(arr, bars, scope, level, segmentFreezeBoundaryK) {
+  function freezeBSHistoryArray(arr, bars, scope, level, segmentFreezeBoundaryK, segmentItems) {
     const source = Array.isArray(arr) ? arr : [];
     const algoVer = chanAlgoVer();
     let saved, dirty = false;
@@ -2934,6 +2934,22 @@ function sanitizeBars(arr) {
       if (d != null) dateIndex.set(barTimeKey(d), i);
     });
     const restored = [];
+    // 历史信号可能已不再出现在本次实时 source 中；此时不能把 bi 留空，
+    // 否则 buildTrends 的 rev3 判断会漏掉这条已冻结的历史三类点。
+    // 用当前恢复后线段的原始K线覆盖区间反查段索引；只有唯一命中才映射，歧义时不猜。
+    const segmentIndexOfBar = k => {
+      if (!Number.isInteger(k) || !Array.isArray(segmentItems)) return null;
+      let found = -1;
+      for (let i = 0; i < segmentItems.length; i++) {
+        const item = segmentItems[i];
+        if (!item || !Number.isInteger(item.sRaw) || !Number.isInteger(item.eRaw)) continue;
+        const lo = Math.min(item.sRaw, item.eRaw), hi = Math.max(item.sRaw, item.eRaw);
+        if (k < lo || k > hi) continue;
+        if (found >= 0) return null;
+        found = i;
+      }
+      return found >= 0 ? found : null;
+    };
     for (const p of kept) {
       const k = dateIndex.get(p.eventDate);
       const confirmK = dateIndex.get(p.confirmDate);
@@ -2943,7 +2959,7 @@ function sanitizeBars(arr) {
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
-        bi: live && Number.isInteger(live.bi) ? live.bi : null,
+        bi: live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k),
         confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
@@ -2981,7 +2997,7 @@ function sanitizeBars(arr) {
       const t = r.tiers[tier];
       if (!t) continue;
       t.biBS = freezeBSHistoryArray(t.biBS, r.bars, bsHistoryScope(data, opts, tier, 1), 1);
-      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2, segmentFreezeBoundaryK);
+      t.segBS = freezeBSHistoryArray(t.segBS, r.bars, bsHistoryScope(data, opts, tier, 2), 2, segmentFreezeBoundaryK, r.segIt);
       // 买卖点历史快照可能恢复出本次全量重算已不再生成的旧信号。
       // 走势若继续沿用 freeze 前的 t.trends，就会出现「买卖点已恢复、走势边界仍按新结果」
       // 的不一致。用冻结后的段级买卖点重建展示走势，保证两者至少来自同一份事实。
