@@ -621,8 +621,8 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
 // 重构后若输出偏离，首先看这些断言：偏离要么是有意的改进（更新基准），要么是回归。
 describe('⑥ 真实走势黄金样本：重构前后行为保持一致', () => {
   const CASES = [
-    ['上证 000001 15F（334 笔 / 22 段）', 'sh000001-15f-golden.json'],
-    ['601808 15F（348 笔 / 15 段）', '601808-15f-golden.json'],
+    ['上证 000001 15F（334 笔 / 25 段）', 'sh000001-15f-golden.json'],
+    ['601808 15F（348 笔 / 25 段）', '601808-15f-golden.json'],
   ];
 
   CASES.forEach(([name, file]) => {
@@ -1747,26 +1747,40 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(atBoundary[0].ended).toBe(false);
   });
 
-  test('BS 冻结历史超过 3000 条仍完整保留，不静默裁剪旧信号', () => {
-    const store = makeStore();
-    const app = loadHistoryApp(store, { ver: VER });
-    const bars = [];
-    const signals = [];
-    for (let i = 0; i < 3005; i++) {
+  test('BS 快照在 2999/3000/3001 条边界保留最近记录并按日期恢复', () => {
+    const pad = n => String(n).padStart(2, '0');
+    const dateAt = i => {
       const d = new Date(Date.UTC(2026, 0, 1, 0, i));
-      const pad = n => String(n).padStart(2, '0');
-      const date = d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-'
+      return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-'
         + pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
-      bars.push({ d: date });
-      signals.push({ type: 'B3', price: 10 + i / 1000, k: i, confirmK: i });
+    };
+    for (const count of [2999, 3000, 3001]) {
+      const store = makeStore();
+      const app = loadHistoryApp(store, { ver: VER });
+      const bars = Array.from({ length: count }, (_, i) => ({ d: dateAt(i) }));
+      const signals = bars.map((_, i) => ({ type: 'B3', price: 10 + i / 1000, k: i, confirmK: i }));
+      const scope = 'test-bs-cap-' + count;
+      const result = app.freezeBSHistoryArray(signals, bars, scope, 1, -1, []);
+      const payload = JSON.parse(store.getItem('chan.bs.history.v1:' + scope));
+      const firstKept = Math.max(0, count - 3000);
+      expect(payload.records.length).toBe(Math.min(count, 3000));
+      expect(payload.records[0].eventDate).toBe(app.barTimeKey(bars[firstKept].d));
+      expect(payload.records[payload.records.length - 1].eventDate).toBe(app.barTimeKey(bars[count - 1].d));
+      expect(result.length).toBe(Math.min(count, 3000));
+      expect(result[0].k).toBe(firstKept);
+      expect(result[result.length - 1].k).toBe(count - 1);
+
+      if (count === 3001) {
+        const frozen = payload.records[0];
+        const reloaded = app.freezeBSHistoryArray([
+          Object.assign({}, signals[1], { price: 999 }), signals[0],
+        ], bars, scope, 1, -1, []);
+        const after = JSON.parse(store.getItem('chan.bs.history.v1:' + scope)).records;
+        expect(after.length).toBe(3000);
+        expect(after[0]).toEqual(frozen);
+        expect(reloaded.find(p => p.k === 1).price).toBe(signals[1].price);
+      }
     }
-    const result = app.freezeBSHistoryArray(signals, bars, 'test-scope-over-3000', 1, -1, []);
-    const key = 'chan.bs.history.v1:' + 'test-scope-over-3000';
-    const payload = JSON.parse(store.getItem(key));
-    expect(payload.records.length).toBe(3005);
-    expect(result.length).toBe(3005);
-    expect(payload.records[0].eventDate).toBe(app.barTimeKey(bars[0].d));
-    expect(payload.records[3004].eventDate).toBe(app.barTimeKey(bars[3004].d));
   });
 
   test('滚动窗口下旧冻结记录保留，恢复失败时不写入新快照', () => {
@@ -1790,27 +1804,109 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(store.getItem(key)).toBe(afterWindowUpdate);
   });
 
-  test('线段快照超过 3000 条仍保留，不静默裁剪冻结历史', () => {
-    const r = CC.computeSummary(BARS, 1);
+  test('线段快照在 2999/3000/3001 条边界裁剪最近记录且不改写冻结值', () => {
+    const dateAt = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString().slice(0, 16).replace('T', ' ');
+    for (const count of [2999, 3000, 3001]) {
+      const store = makeStore();
+      const app = loadHistoryApp(store, { ver: VER });
+      const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
+      const records = Array.from({ length: count }, (_, i) => ({
+        startDate: dateAt(i), endDate: dateAt(i), startPrice: 10, endPrice: 11 + i / 1000,
+        startSide: 'low', endSide: 'high', dir: 'up', case: 'nogap', level: 2,
+      }));
+      app.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: records }, DATA, {});
+      const saved = JSON.parse(store.getItem(key)).records;
+      const firstKept = Math.max(0, count - 3000);
+      expect(saved.length).toBe(Math.min(count, 3000));
+      expect(saved[0].startDate).toBe(records[firstKept].startDate);
+      expect(saved[saved.length - 1].startDate).toBe(records[count - 1].startDate);
+      expect(app.readSegmentHistory(DATA, {}).length).toBe(Math.min(count, 3000));
+
+      if (count === 3001) {
+        const frozen = saved[0];
+        app.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: [
+          Object.assign({}, records[1], { case: 'gap', endPrice: 999 }), records[0],
+        ] }, DATA, {});
+        const after = JSON.parse(store.getItem(key)).records;
+        expect(after.length).toBe(3000);
+        expect(after[0]).toEqual(frozen);
+      }
+    }
+  });
+
+  test('分批追加未来K线不改写首次冻结的 BS 记录', () => {
+    const dateAt = i => new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString().slice(0, 16).replace('T', ' ');
+    const bars = Array.from({ length: 4 }, (_, i) => ({ d: dateAt(i) }));
+    const extended = Array.from({ length: 6 }, (_, i) => ({ d: dateAt(i) }));
+    const original = { type: 'B3', price: 12.34, k: 1, confirmK: 2 };
+    const future = { type: 'S3', price: 13.5, k: 5, confirmK: 5 };
+    const batchStore = makeStore(), oneShotStore = makeStore();
+    const batchApp = loadHistoryApp(batchStore, { ver: VER });
+    const oneShotApp = loadHistoryApp(oneShotStore, { ver: VER });
+    const scope = 'test-bs-future-append';
+    batchApp.freezeBSHistoryArray([original], bars, scope, 1, -1, []);
+    const appended = batchApp.freezeBSHistoryArray([
+      Object.assign({}, original, { price: 99 }), future,
+    ], extended, scope, 1, -1, []);
+    const oneShot = oneShotApp.freezeBSHistoryArray([original, future], extended, scope, 1, -1, []);
+    const batchFrozen = appended.find(p => p.type === 'B3' && p.k === 1);
+    const fullFrozen = oneShot.find(p => p.type === 'B3' && p.k === 1);
+    expect([batchFrozen.type, batchFrozen.price, batchFrozen.k, batchFrozen.confirmK, batchFrozen.confirmDate])
+      .toEqual([fullFrozen.type, fullFrozen.price, fullFrozen.k, fullFrozen.confirmK, fullFrozen.confirmDate]);
+    expect(batchFrozen.price).toBe(original.price);
+    expect(appended.find(p => p.type === 'S3').k).toBe(5);
+  });
+
+  test('分批追加未来K线不改写首次冻结的线段记录', () => {
+    const dateAt = i => new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString().slice(0, 16).replace('T', ' ');
+    const first = { startDate: dateAt(1), endDate: dateAt(2), startPrice: 12, endPrice: 10,
+      startSide: 'high', endSide: 'low', dir: 'down', case: 'gap2', prov: false, level: 2 };
+    const future = { startDate: dateAt(4), endDate: dateAt(5), startPrice: 11, endPrice: 13,
+      startSide: 'low', endSide: 'high', dir: 'up', case: 'nogap', prov: false, level: 3 };
+    const batchStore = makeStore(), oneShotStore = makeStore();
+    const batchApp = loadHistoryApp(batchStore, { ver: VER });
+    const oneShotApp = loadHistoryApp(oneShotStore, { ver: VER });
+    batchApp.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: [first] }, DATA, {});
+    batchApp.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: [
+      Object.assign({}, first, { endPrice: 99, case: 'nogap' }), future,
+    ] }, DATA, {});
+    oneShotApp.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: [first, future] }, DATA, {});
+    const batch = batchApp.readSegmentHistory(DATA, {});
+    const oneShot = oneShotApp.readSegmentHistory(DATA, {});
+    const batchFrozen = batch.find(h => h.startDate === first.startDate);
+    const fullFrozen = oneShot.find(h => h.startDate === first.startDate);
+    expect([batchFrozen.startDate, batchFrozen.endDate, batchFrozen.dir, batchFrozen.startPrice,
+      batchFrozen.endPrice, batchFrozen.case, batchFrozen.prov, batchFrozen.level])
+      .toEqual([fullFrozen.startDate, fullFrozen.endDate, fullFrozen.dir, fullFrozen.startPrice,
+        fullFrozen.endPrice, fullFrozen.case, fullFrozen.prov, fullFrozen.level]);
+    expect(batchFrozen.endPrice).toBe(first.endPrice);
+    expect(batch.some(h => h.startDate === future.startDate)).toBe(true);
+  });
+
+  test('快照配额写入失败保留已有线段和 BS 快照', () => {
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
-    const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
-    const old = { startDate: '2025-12-01 09:00', endDate: '2025-12-01 10:00', dir: 'up', case: 'nogap', level: 2 };
-    store.setItem(key, JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: [old] }));
-    app.freezeSegmentHistory(r, DATA, {});
-    let saved = JSON.parse(store.map.get(key)).records;
-    expect(saved.some(h => h.startDate === old.startDate)).toBe(true);
-    const many = [];
-    for (let i = 0; i < 3005; i++) {
-      const d = new Date(Date.UTC(2026, 0, 5, 0, 0) + i * 60000).toISOString().slice(0, 16).replace('T', ' ');
-      many.push({ startDate: d, endDate: d, dir: i % 2 ? 'down' : 'up', case: 'nogap', level: 2 });
-    }
-    store.setItem(key, JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: many }));
-    app.freezeSegmentHistory(r, DATA, {});
-    saved = JSON.parse(store.map.get(key)).records;
-    expect(saved.length).toBeGreaterThan(3000);
-    expect(saved.some(h => h.startDate === many[0].startDate)).toBe(true);
-    expect(saved.some(h => h.startDate === many[many.length - 1].startDate)).toBe(true);
+    const segKey = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
+    const oldSeg = { startDate: '2025-01-01 09:30', endDate: '2025-01-01 10:00',
+      startPrice: 10, endPrice: 12, startSide: 'low', endSide: 'high', dir: 'up', case: 'nogap', level: 2 };
+    const segRaw = JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: [oldSeg] });
+    const bars = [{ d: '2026-02-01 09:30' }, { d: '2026-02-01 09:31' }];
+    const bsKey = 'chan.bs.history.v1:test-quota';
+    const oldBS = { type: 'B3', price: 10, eventDate: app.barTimeKey(bars[0].d), confirmDate: app.barTimeKey(bars[0].d) };
+    const bsRaw = JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: [oldBS] });
+    store.setItem(segKey, segRaw);
+    store.setItem(bsKey, bsRaw);
+    const set = store.setItem.bind(store);
+    store.setItem = (key, value) => {
+      if (key === segKey || key === bsKey) throw new Error('quota');
+      set(key, value);
+    };
+    app.freezeSegmentHistory({ segmentHistoryReady: true, segmentHistory: [
+      { startDate: '2026-02-01 09:30', endDate: '2026-02-01 09:31', dir: 'down', case: 'gap2', level: 2 },
+    ] }, DATA, {});
+    app.freezeBSHistoryArray([{ type: 'S3', price: 11, k: 1, confirmK: 1 }], bars, 'test-quota', 1, -1, []);
+    expect(store.getItem(segKey)).toBe(segRaw);
+    expect(store.getItem(bsKey)).toBe(bsRaw);
   });
 
   test('无 window / 旧核心环境下算法版本安全回退', () => {
