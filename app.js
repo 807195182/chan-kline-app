@@ -2835,7 +2835,7 @@ function sanitizeBars(arr) {
     return [
       String((data && data.code) || ''),
       String((data && data.market) || ''),
-      String((data && data.cat) || ''),
+      String((data && data.cat) || (lastDataMeta && lastDataMeta.cat) || ''),
       String((data && data.period) || '4'),
       String(fqMode || 0),
       source,
