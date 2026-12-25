@@ -2818,10 +2818,9 @@ function sanitizeBars(arr) {
       for (const h of saved) add(h, true);
       // 已保存的历史记录只增不改；本轮只补入新确认的线段。
       for (const h of r.segmentHistory) add(h, false);
-      // 与买卖点快照保留策略一致：只按条数上限保留最近 3000 条，不按当前数据窗口裁剪，
-      // 避免切短周期/短范围或分页窗口误删更早的历史线段快照。
+      // 已确认线段属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧记录。
       const ordered = [...records.values()].sort((a, b) =>
-        String(a.startDate).localeCompare(String(b.startDate))).slice(-3000);
+        String(a.startDate).localeCompare(String(b.startDate)));
       const next = JSON.stringify({ v: 1, ver: ver, records: ordered });
       if (next !== raw) localStorage.setItem(key, next);
     } catch (e) { /* 存储不可用不影响正常分析 */ }
