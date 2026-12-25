@@ -1483,7 +1483,15 @@
         const ret = items[exitIdx + 1];
         const enter = !!(ret && ret.lo <= last.ZG + eps && ret.hi >= last.ZD - eps);
         const opposite = dir === 'up' ? ['S3', 'S23'] : ['B3', 'B23'];
-        const rev3 = (bs || []).some(p => p && p.bi > last.idxEnd && opposite.indexOf(p.type) >= 0);
+        const boundaryItem = items && items[last.idxEnd];
+        const rev3 = (bs || []).some(p => {
+          if (!p || opposite.indexOf(p.type) < 0) return false;
+          if (Number.isInteger(p.bi)) return p.bi > last.idxEnd;
+          // 冻结信号的所属段身份可能因滚动窗口暂时无法恢复。
+          // 不猜测 bi，只在事件原始K线明确晚于走势边界段的 eRaw 时确认其位于边界之后。
+          return Number.isInteger(p.k) && boundaryItem
+            && Number.isInteger(boundaryItem.eRaw) && p.k > boundaryItem.eRaw;
+        });
         ended = hasDiv && (enter || rev3);
       }
       const status = !confirmed ? '未离开' : (kind === 'consol' || ended ? '已结束' : '延续');
