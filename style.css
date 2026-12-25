@@ -610,7 +610,7 @@
   .watchlist.collapsed .wl-caret{transform:rotate(-90deg)}
   .wl-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
   .watchlist.collapsed .wl-body{display:none}
-  .wl-tabs{display:flex;gap:0;border-bottom:1px solid var(--line);margin:0 0 6px;overflow-x:auto;scrollbar-width:none;flex:none}
+  .wl-tabs{display:flex;flex-wrap:wrap;align-content:flex-start;gap:0;border-bottom:1px solid var(--line);margin:0 0 6px;overflow-x:hidden;overflow-y:auto;max-height:calc(var(--strip-h,26px) * 3 + 2px);scrollbar-width:thin;flex:none}
   .wl-tabs::-webkit-scrollbar{display:none}
   .wl-tab{flex:none;font-size:12px;color:var(--c92);padding:6px 11px;background:none;border:none;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap}
   .wl-tab.on{color:var(--c120);font-weight:600;border-bottom-color:var(--c61)}
@@ -2671,16 +2671,29 @@ html[data-theme="light"] #posBoxBody .pos-acc-kv .pa-cash{color:#b26b00}
   overflow:auto!important;overscroll-behavior:contain;padding:6px 8px 8px;
   display:flex;flex-direction:column;gap:6px}
 .pick-sec{display:flex;align-items:flex-start;gap:6px;min-width:0}
-.pick-k{flex:none;width:26px;font-size:10px;line-height:24px;color:var(--muted);text-align:right}
+.pick-k{flex:none;width:26px;font-size:10px;line-height:24px;color:var(--muted);text-align:right;white-space:nowrap}
 .pick-opts{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.pick-dates{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+.pick-date{flex:1 1 92px;min-width:76px;max-width:132px;height:24px;box-sizing:border-box;
+  padding:0 6px;border-radius:4px;border:1px solid var(--c33);background:var(--c15);color:var(--c107);
+  font-size:10.5px;font-variant-numeric:tabular-nums;outline:none}
+.pick-date::placeholder{color:var(--c68)}
+.pick-date:focus{border-color:var(--c51)}
+.pick-date.err{border-color:#e8a33d}
+.pick-date-sep{flex:none;font-size:10px;color:var(--muted)}
+.pick-date-clear{flex:none;height:24px;padding:0 8px;border-radius:4px;border:1px solid var(--c33);
+  background:var(--c15);color:var(--c104);font-size:10px;cursor:pointer;
+  -webkit-tap-highlight-color:transparent;touch-action:manipulation}
+.pick-date-clear:hover{border-color:var(--c51);color:var(--c107)}
 .pick-opts .legend-btn{height:24px;padding:0 9px;font-size:10.5px;border-radius:4px;
   border:1px solid var(--c33);background:var(--c15);color:var(--c104);cursor:pointer;
   white-space:nowrap;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 .pick-opts .legend-btn.on{background:var(--c236);border-color:var(--c51);color:var(--c106)}
 .pick-opts .legend-btn:active{opacity:.85}
 .pick-now{font-size:10.5px;color:var(--muted);background:var(--c7);border-radius:5px;
-  padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  padding:4px 8px;line-height:1.45;white-space:normal;overflow-wrap:anywhere}
 .pick-now b{color:var(--text);font-weight:600}
+.pick-now.err{color:#e8a33d}
 .pick-acts{display:flex;align-items:center;gap:8px;min-width:0}
 .pick-run{height:26px;padding:0 14px;border-radius:5px;border:1px solid var(--c51);
   background:var(--c236);color:var(--c106);font-size:11px;font-weight:600;cursor:pointer;
@@ -2688,7 +2701,6 @@ html[data-theme="light"] #posBoxBody .pos-acc-kv .pa-cash{color:#b26b00}
 .pick-run:hover{filter:brightness(1.04)}
 .pick-run[disabled]{opacity:.55;cursor:default}
 .pick-hint{font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pick-hint.err{color:#e8a33d}
 /* 选股逻辑说明：三套预置策略的判定条件写在卡上，和按钮提示同源 */
 .pick-logic{font-size:10px;line-height:1.55;color:var(--muted);background:var(--c7);
   border-radius:5px;padding:4px 8px;display:block}
@@ -2725,7 +2737,9 @@ html[data-theme="light"] #posBoxBody .pos-acc-kv .pa-cash{color:#b26b00}
   #boxShell #pickBox > .tb-box-body{max-height:none;padding:4px 7px 5px;gap:3px}
   .pick-k{width:44px;font-size:9.5px;line-height:21px;text-align:left}
   .pick-opts .legend-btn{height:21px;padding:0 6px;font-size:9.5px;line-height:19px}
-  .pick-now{font-size:9.5px;padding:3px 6px;line-height:1.35;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .pick-date{flex-basis:86px;height:21px;font-size:9.5px;padding:0 5px}
+  .pick-date-clear{height:21px;padding:0 6px;font-size:9px}
+  .pick-now{font-size:9.5px;padding:3px 6px;line-height:1.35}
   .pick-acts{gap:5px}.pick-run{height:24px;padding:0 10px;font-size:10px}
   .pick-hint{font-size:9px;line-height:1.25;white-space:normal;max-height:24px}
   .pick-logic{font-size:9.5px;line-height:1.4;padding:3px 6px}

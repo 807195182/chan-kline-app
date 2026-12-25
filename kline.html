@@ -304,6 +304,15 @@
       </div>
     </div>
     <div class="pick-sec">
+      <span class="pick-k">日期</span>
+      <div class="pick-dates">
+        <input type="text" class="pick-date" id="pickStart" placeholder="YYYY-MM-DD" autocomplete="off" spellcheck="false" aria-label="开始日期" title="留空按最新数据选股；两个日期都填写后按开始~结束日期选股">
+        <span class="pick-date-sep">~</span>
+        <input type="text" class="pick-date" id="pickEnd" placeholder="YYYY-MM-DD" autocomplete="off" spellcheck="false" aria-label="结束日期" title="结束日期（含当日/该时刻）">
+        <button type="button" class="pick-date-clear" id="pickDateClear" title="清空开始/结束日期，恢复按最新数据选股">清除</button>
+      </div>
+    </div>
+    <div class="pick-sec">
       <span class="pick-k">策略</span>
       <div class="pick-opts" id="pickStrat" role="tablist" aria-label="选股策略">
         <button type="button" class="legend-btn" data-strat="ma" role="tab" aria-selected="false"
@@ -315,8 +324,8 @@
       </div>
     </div>
     <div class="pick-sec">
-      <span class="pick-k">缠论策略</span>
-      <div class="pick-opts pick-adv-btns" id="pickAdvBtns" role="group" aria-label="缠论策略（可多选叠加，按笔/段级别）">
+      <span class="pick-k">缠论</span>
+      <div class="pick-opts pick-adv-btns" id="pickAdvBtns" role="group" aria-label="缠论（可多选叠加，按笔/段级别）">
         <button type="button" class="legend-btn" data-adv="same" role="tab" aria-selected="false" title="同级别分解：按所选笔/段级别运行同级别分解 opDecide，近 5 根出现买/卖反手信号命中">同级别分解</button>
         <button type="button" class="legend-btn" data-adv="b1" role="tab" aria-selected="false" title="一买：所选笔/段级别 buildBS 一买（B1 / 盘整背驰 BP），近 5 根命中">一买</button>
         <button type="button" class="legend-btn" data-adv="b2" role="tab" aria-selected="false" title="二买：所选笔/段级别 buildBS 二买（B2 / 二三类重合 B23），近 5 根命中">二买</button>
@@ -329,7 +338,7 @@
     </div>
     <div class="pick-sec">
       <span class="pick-k">级别</span>
-      <div class="pick-opts" id="pickAdvLevel" role="group" aria-label="缠论策略级别（笔级别 / 段级别）">
+      <div class="pick-opts" id="pickAdvLevel" role="group" aria-label="缠论级别（笔级别 / 段级别）">
         <button type="button" class="legend-btn on" data-adv-level="bi" aria-pressed="true" title="笔级别：笔序列同级别分解 / 笔买卖点 / 笔背驰">笔级别</button>
         <button type="button" class="legend-btn" data-adv-level="seg" aria-pressed="false" title="段级别：线段序列同级别分解 / 段买卖点 / 段背驰（区间套＝段背驰末笔同步笔级背驰）">段级别</button>
       </div>
@@ -340,7 +349,7 @@
       <div class="pl-row" data-strat-note="macd"><b>底背驰</b>最近 30 根最低收盘价，比 75~20 根前区间最低再低 ≥ 0.5%；该低点 DIF 高于前一低点，且绿柱面积收敛；当根涨幅 ≤ 6%（不追高）。分数：DIF 抬升幅度。</div>
       <div class="pl-row" data-strat-note="break"><b>放量突破</b>收盘价 &gt; 前 20 根最高价；当根成交量 ≥ 前 20 根均量 1.5 倍；当根涨幅 0 ~ 9.6%。分数：量比。</div>
       <div class="pl-row pl-scope"><b>范围</b>指数 = 行情列表全部指数；板块 = 通达信全部板块；个股 = 行情列表全部 A 股（按代码+市场去重，不截断、不限自选/持仓）；离线全量分批扫描，同一请求 2 分钟内复用缓存。</div>
-      <div class="pl-row" data-strat-note="adv"><b>缠论策略</b>同级别分解 = 所选级别序列跑 opDecide，近 5 根出现买/卖反手；一买 / 二买 / 三买 / 一卖 / 二卖 / 三卖 = 所选级别 buildBS 买卖点（一买含盘整背驰 BP，二类/三类重合 B23 同时计入二买与三买），近 5 根命中；区间套选股 = 段级别看段背驰末笔同步笔级背驰（nested），笔级别看笔级背驰（区间套下层）。<b>级别</b>笔级别 = 笔序列 / 笔买卖点 / 笔背驰；段级别 = 线段序列 / 段买卖点 / 段背驰。可同时选多个，满足任一即入选；与预置策略互斥。</div>
+      <div class="pl-row" data-strat-note="adv"><b>缠论</b>同级别分解 = 所选级别序列跑 opDecide，近 5 根出现买/卖反手；一买 / 二买 / 三买 / 一卖 / 二卖 / 三卖 = 所选级别 buildBS 买卖点（一买含盘整背驰 BP，二类/三类重合 B23 同时计入二买与三买），近 5 根命中；区间套选股 = 段级别看段背驰末笔同步笔级背驰（nested），笔级别看笔级背驰（区间套下层）。<b>级别</b>笔级别 = 笔序列 / 笔买卖点 / 笔背驰；段级别 = 线段序列 / 段买卖点 / 段背驰。可同时选多个，满足任一即入选；与预置策略互斥。</div>
     </details>
     <div class="pick-now" id="pickNow">当前：指数 · 均线回踩 · 尚未运行</div>
     <div class="pick-acts">

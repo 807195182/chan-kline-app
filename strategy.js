@@ -294,7 +294,24 @@
     return { pair: pair, decide: decide };
   }
 
-  function advSame(ctx, level) {
+  function dateKeyOfBar(ctx, k) {
+    var bars = (ctx.summary && ctx.summary.bars) || ctx.bars || [];
+    var b = bars[k];
+    if (!b || b.d == null) return '';
+    var s = String(b.d).trim();
+    return s.length >= 16 ? s.slice(0, 16) : s.slice(0, 10);
+  }
+
+  function hitInRange(ctx, k, range) {
+    if (!range || k == null || !isFinite(+k)) return false;
+    var raw = dateKeyOfBar(ctx, +k);
+    if (!raw) return false;
+    var s = String(range.start || ''), e = String(range.end || '');
+    if (s.length <= 10 && raw.length > 10) raw = raw.slice(0, 10);
+    return raw >= s && raw <= e;
+  }
+
+  function advSame(ctx, level, range) {
     var s = ctx.summary || {}, bars = s.bars || ctx.bars || [], bis = s.bis || [], merged = s.merged || [];
     var isBi = level !== 'seg';
     var S = isBi ? bis : (s.segments || []);
@@ -326,11 +343,16 @@
         else if (b.e != null && merged[b.e]) raw = merged[b.e].s;
       }
       if (raw == null || raw < 0) return;
+      if (range && !hitInRange(ctx, raw, range)) return;
       if (!best || raw > best.raw) best = { act: e.act, kind: e.kind, why: e.why || '', raw: raw };
     });
     if (!best) return null;
     var ago = ctx.nK - best.raw;
-    if (ago < 0 || ago > ADV_RECENT) return null;
+    if (!range && (ago < 0 || ago > ADV_RECENT)) return null;
+    if (range) {
+      return { hit: true, why: (isBi ? '笔' : '段') + '级同级别分解 ' + best.act + (best.why ? '（' + best.why + '）' : ''),
+        score: 12 - Math.min(5, Math.max(0, ago)), date: dateKeyOfBar(ctx, best.raw), k: best.raw };
+    }
     return { hit: true, why: (isBi ? '笔' : '段') + '级同级别分解 ' + best.act + (best.why ? '（' + best.why + '）' : '') + '，近 ' + ago + ' 根',
       score: 12 - ago + (best.act === '买' ? 2 : 0) };
   }
@@ -340,23 +362,28 @@
     return a >= 1000 ? p.toFixed(1) : (a >= 10 ? p.toFixed(2) : p.toFixed(3));
   }
 
-  function advBs(ctx, key, level) {
+  function advBs(ctx, key, level, range) {
     var s = ctx.summary || {};
     var arr = level === 'seg' ? (s.segBS || []) : (s.biBS || []);
     var re = ADV_BS_RE[key];
     var best = null;
     (arr || []).forEach(function (p) {
       if (!p || !re.test(String(p.type || '')) || typeof p.k !== 'number' || p.k < 0) return;
-      if (!best || p.k > best.k) best = p;
+      if (range && !hitInRange(ctx, p.k, range)) return;
+      if (!best || p.k > best.k) best = { k: p.k, p: p };
     });
     if (!best) return null;
     var ago = ctx.nK - best.k;
-    if (ago < 0 || ago > ADV_RECENT) return null;
-    return { hit: true, why: (level === 'seg' ? '段级 ' : '笔级 ') + (ADV_BS_TXT[best.type] || best.type) + ' @' + fmtPx(best.price) + '，近 ' + ago + ' 根',
+    if (!range && (ago < 0 || ago > ADV_RECENT)) return null;
+    if (range) {
+      return { hit: true, why: (level === 'seg' ? '段级 ' : '笔级 ') + (ADV_BS_TXT[best.p.type] || best.p.type) + ' @' + fmtPx(best.p.price),
+        score: 12 - Math.min(5, Math.max(0, ago)), date: dateKeyOfBar(ctx, best.k), k: best.k };
+    }
+    return { hit: true, why: (level === 'seg' ? '段级 ' : '笔级 ') + (ADV_BS_TXT[best.p.type] || best.p.type) + ' @' + fmtPx(best.p.price) + '，近 ' + ago + ' 根',
       score: 12 - ago };
   }
 
-  function advNest(ctx, level) {
+  function advNest(ctx, level, range) {
     var s = ctx.summary || {};
     var arr = level === 'seg' ? (s.segBei || []) : (s.biBei || []);
     var items = level === 'seg' ? (s.segIt || []) : (s.biIt || []);
@@ -367,26 +394,38 @@
       var it = items[p.c];
       var k = it && it.eK != null ? it.eK : -1;
       if (k < 0) return;
+      if (range && !hitInRange(ctx, k, range)) return;
       if (!best || k > best.k) best = { k: k, p: p };
     });
     if (!best) return null;
     var ago = ctx.nK - best.k;
-    if (ago < 0 || ago > ADV_RECENT) return null;
+    if (!range && (ago < 0 || ago > ADV_RECENT)) return null;
     var kind = best.p.verdict && best.p.verdict.kind ? best.p.verdict.kind : '背驰';
+    if (range) {
+      var whyR = level === 'seg'
+        ? '段级区间套：段背驰末笔同步笔级背驰（' + kind + '）'
+        : '笔级' + kind + '（区间套下层确认）';
+      return { hit: true, why: whyR, score: 12 - Math.min(5, Math.max(0, ago)) + (level === 'seg' ? 2 : 0), date: dateKeyOfBar(ctx, best.k), k: best.k };
+    }
     var why = level === 'seg'
       ? '段级区间套：段背驰末笔同步笔级背驰（' + kind + '），近 ' + ago + ' 根'
       : '笔级' + kind + '（区间套下层确认），近 ' + ago + ' 根';
     return { hit: true, why: why, score: 12 - ago + (level === 'seg' ? 2 : 0) };
   }
 
-  function advEvaluate(key, ctx, level) {
+  function advEvaluate(key, ctx, level, range) {
     var lv = level === 'seg' ? 'seg' : 'bi';
     try {
       var r = null;
-      if (key === 'same') r = advSame(ctx, lv);
-      else if (key === 'nest') r = advNest(ctx, lv);
-      else if (ADV_BS_RE[key]) r = advBs(ctx, key, lv);
-      if (r && r.hit) return { hit: true, why: r.why || '', score: r.score || 0, level: lv };
+      if (key === 'same') r = advSame(ctx, lv, range);
+      else if (key === 'nest') r = advNest(ctx, lv, range);
+      else if (ADV_BS_RE[key]) r = advBs(ctx, key, lv, range);
+      if (r && r.hit) {
+        var res = { hit: true, why: r.why || '', score: r.score || 0, level: lv };
+        if (r.date) res.date = r.date;
+        if (r.k != null) res.k = r.k;
+        return res;
+      }
       var miss = { same: '所选级别近 5 根无同级别分解买/卖信号', nest: lv === 'seg' ? '所选周期近 5 根无段级区间套（段背驰+末笔背驰）' : '所选级别近 5 根无笔级背驰（区间套下层）' };
       return { hit: false, why: r && r.why ? r.why : (miss[key] || '近 5 根无对应买卖点'), score: 0, level: lv };
     } catch (e) {
@@ -397,7 +436,8 @@
   function advCheck(key, barsArr, opt) {
     if (!barsArr || !barsArr.length) return { hit: false, why: '无数据', score: 0 };
     var s = core().computeSummary(barsArr, opt && opt.macdMult != null ? opt.macdMult : 1);
-    return advEvaluate(key, ctxOf(s, { bars: barsArr, tier: opt && opt.tier }), (opt && opt.level) || 'bi');
+    var range = opt && opt.rangeStart && opt.rangeEnd ? { start: String(opt.rangeStart), end: String(opt.rangeEnd) } : null;
+    return advEvaluate(key, ctxOf(s, { bars: barsArr, tier: opt && opt.tier }), (opt && opt.level) || 'bi', range);
   }
 
   function core() {

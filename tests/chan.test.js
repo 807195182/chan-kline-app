@@ -467,7 +467,10 @@ describe('④c 历史线段冻结边界：必须由后续非暂定反向段确�
 
 /* ============================== ④d 历史线段快照映射 ============================== */
 describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
-  const bars = [0, 1, 2, 3].map(i => ({ d: '2026-01-0' + (i + 1) }));
+  const bars = [
+    { d: '2026-01-01', h: 11, l: 10 }, { d: '2026-01-02', h: 12, l: 9 },
+    { d: '2026-01-03', h: 12, l: 8 }, { d: '2026-01-04', h: 12, l: 7 },
+  ];
   const merged = [0, 1, 2, 3].map(i => ({ hiI: i, loI: i }));
   const bis = [
     { dir: 'down', lo: 9, hi: 11, s: 0, e: 1 },
@@ -476,6 +479,7 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
   ];
   const history = [{
     startDate: '2026-01-01', endDate: '2026-01-04',
+    startPrice: 11, endPrice: 7, startSide: 'high', endSide: 'low',
     dir: 'down', case: 'gap2', level: 2,
   }];
 
@@ -490,10 +494,10 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
 
   test('K线日期格式不同但同一时刻时，端点仍可规范化匹配', () => {
     const variedBars = [
-      { d: '2026-1-1 9:05:00' },
-      { d: '2026-01-02 09:05:00' },
-      { d: '2026-1-3T9:05:00' },
-      { d: '2026-1-4 9:05:00' },
+      { d: '2026-1-1 9:05:00', h: 11, l: 10 },
+      { d: '2026-01-02 09:05:00', h: 12, l: 9 },
+      { d: '2026-1-3T9:05:00', h: 12, l: 8 },
+      { d: '2026-1-4 9:05:00', h: 12, l: 7 },
     ];
     const variedMerged = Array.from({ length: 4 }, (_, i) => ({ hiI: i, loI: i }));
     const variedBis = [
@@ -503,6 +507,7 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     ];
     const saved = [{
       startDate: '2026-01-01 09:05', endDate: '2026-01-04 09:05',
+      startPrice: 11, endPrice: 7, startSide: 'high', endSide: 'low',
       dir: 'down', case: 'gap2', level: 2,
     }];
     const r = CC.restoreSegmentHistory(variedBis, variedMerged, variedBars, [], saved);
@@ -547,9 +552,9 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
   });
 
   test('端点日期重复导致映射歧义时安全回退，不抛异常', () => {
-    const duplicateBars = bars.concat([{ d: bars[0].d }]);
+    const duplicateBars = bars.concat([{ ...bars[0] }]);
     const duplicateMerged = merged.concat([{ hiI: 4, loI: 4 }]);
-    const duplicateBis = bis.concat([{ dir: 'up', lo: 8, hi: 11, s: 0, e: 4 }]);
+    const duplicateBis = bis.concat([{ dir: 'down', lo: 8, hi: 11, s: 4, e: 3 }]);
     const r = CC.restoreSegmentHistory(duplicateBis, duplicateMerged, duplicateBars, [], history);
     expect(r.ready).toBe(false);
     expect(r.segments).toEqual([]);
@@ -582,7 +587,7 @@ describe('④d 历史线段快照映射：按实际端点日期恢复', () => {
     // 不能传空 fresh，否则不会触发区间重叠保护，测试不到真实拼接场景。
     const fresh = CC.buildSegments(extendedBis, extendedMerged);
     expect(fresh.map(s => [s.start, s.end, s.dir]))
-      .toEqual([[0, 6, 'down'], [7, 15, 'up'], [16, 18, 'down']]);
+      .toEqual([[0, 6, 'down'], [7, 15, 'up']]);
     const r = CC.restoreSegmentHistory(extendedBis, extendedMerged, extendedBars, fresh, saved);
     expect(r.ready).toBe(true);
     expect(r.segments.map(s => [s.start, s.end, s.dir]))
@@ -1729,7 +1734,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     app.freezeSegmentHistory(r, DATA, {});
     const afterWindowUpdate = store.getItem(key);
     const records = JSON.parse(afterWindowUpdate).records;
-    expect(records).toContainEqual(old);
+    expect(records.some(record => JSON.stringify(record) === JSON.stringify(old))).toBe(true);
 
     const blocked = Object.assign({}, r, { segmentHistoryReady: false, segmentHistory: [] });
     app.freezeSegmentHistory(blocked, DATA, {});

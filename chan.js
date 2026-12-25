@@ -2442,8 +2442,8 @@
           || (hasStartIdentity !== hasEndIdentity)) return { segments: source, ready: false };
       // 新快照用日期+端点价+高低侧精确映射；旧格式仅日期可用时保留兼容路径，
       // 但日期重复会被标记为歧义并安全阻断，不猜测具体端点。
-      const start = hasStartIdentity ? startsByIdentity.get(startIdentity) : starts.get(String(h.startDate));
-      const end = hasEndIdentity ? endsByIdentity.get(endIdentity) : ends.get(String(h.endDate));
+      const start = hasStartIdentity ? startsByIdentity.get(startIdentity) : starts.get(segmentDateKey(h.startDate));
+      const end = hasEndIdentity ? endsByIdentity.get(endIdentity) : ends.get(segmentDateKey(h.endDate));
       if (!Number.isInteger(start) || start < 0 || start >= bis.length
           || !Number.isInteger(end) || end < 0 || end >= bis.length
           || end < start || ((end - start) & 1)
