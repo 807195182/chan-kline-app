@@ -3026,8 +3026,10 @@ function sanitizeBars(arr) {
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
-        bi: live && Number.isInteger(live.bi) ? live.bi
-          : (p.segmentRef ? segmentIndexOfRef(p.segmentRef) : segmentIndexOfBar(k, p)),
+        // 冻结记录已有所属线段身份时，必须以该身份为准；不能让本次重算的 live.bi
+        // 把历史信号重新归到另一条线段。旧记录没有 segmentRef 时才走兼容映射。
+        bi: p.segmentRef ? segmentIndexOfRef(p.segmentRef)
+          : (live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k, p)),
         confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
