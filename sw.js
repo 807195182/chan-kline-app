@@ -56,7 +56,7 @@ self.addEventListener('fetch', event => {
 
   event.respondWith((async () => {
     try {
-      const res = await fetch(req, { cache: 'no-store' });
+      const res = await fetch(req);
       // 200 才写缓存：404/500 存下来会把错误固化到断网时
       if (res && res.ok && res.type === 'basic') {
         const copy = res.clone();
