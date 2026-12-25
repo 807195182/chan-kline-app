@@ -1533,6 +1533,28 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(after.records.some(p => p.price === 1.23)).toBe(false);
   });
 
+  test('BS 冻结历史超过 3000 条仍完整保留，不静默裁剪旧信号', () => {
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    const bars = [];
+    const signals = [];
+    for (let i = 0; i < 3005; i++) {
+      const d = new Date(Date.UTC(2026, 0, 1, 0, i));
+      const pad = n => String(n).padStart(2, '0');
+      const date = d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-'
+        + pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
+      bars.push({ d: date });
+      signals.push({ type: 'B3', price: 10 + i / 1000, k: i, confirmK: i });
+    }
+    const result = app.freezeBSHistoryArray(signals, bars, 'test-scope-over-3000', 1, -1, []);
+    const key = 'chan.bs.history.v1:' + 'test-scope-over-3000';
+    const payload = JSON.parse(store.getItem(key));
+    expect(payload.records.length).toBe(3005);
+    expect(result.length).toBe(3005);
+    expect(payload.records[0].eventDate).toBe(app.barTimeKey(bars[0].d));
+    expect(payload.records[3004].eventDate).toBe(app.barTimeKey(bars[3004].d));
+  });
+
   test('滚动窗口下旧冻结记录保留，恢复失败时不写入新快照', () => {
     const r = CC.computeSummary(BARS, 1);
     const store = makeStore();
