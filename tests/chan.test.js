@@ -1324,6 +1324,40 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(r2.tiers.plain.trends.length).toBe(r.tiers.plain.trends.length);
   });
 
+  test('分批追加未来K线后，已冻结的历史线段记录保持不变', () => {
+    const first = CC.computeSummary(BARS, 1);
+    expect(first.segmentHistory.length).toBeGreaterThan(0);
+    const last = BARS[BARS.length - 1];
+    const extra = zigzag([last.c, last.c + 2.4, last.c - 1.8, last.c + 3.1], 4);
+    const baseTime = Date.parse(String(last.d).replace(' ', 'T'));
+    extra.forEach((b, i) => {
+      const d = new Date(baseTime + (i + 1) * 15 * 60000);
+      const pad = n => String(n).padStart(2, '0');
+      b.d = d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-'
+        + pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
+    });
+    const extended = BARS.concat(extra);
+    const second = CC.computeSummary(extended, 1, { segmentHistory: first.segmentHistory });
+    expect(second.segmentHistoryReady).toBe(true);
+    expect(second.segments.length).toBeGreaterThan(0);
+    expect(second.segmentHistory.slice(0, first.segmentHistory.length))
+      .toEqual(first.segmentHistory);
+    first.segmentHistory.forEach((h, i) => {
+      expect(second.segments[i].dir).toBe(h.dir);
+      expect(second.segments[i].case).toBe(h.case);
+    });
+  });
+
+  test('冻结历史端点无法唯一映射时阻止本轮结果生效', () => {
+    const first = CC.computeSummary(BARS, 1);
+    expect(first.segmentHistory.length).toBeGreaterThan(0);
+    const bad = first.segmentHistory.map((h, i) => i === 0
+      ? Object.assign({}, h, { startDate: '1900-01-01 00:00' }) : Object.assign({}, h));
+    const second = CC.computeSummary(BARS, 1, { segmentHistory: bad });
+    expect(second.segmentHistoryReady).toBe(false);
+    expect(second.segmentHistory).toEqual([]);
+  });
+
   test('freezeBSHistory 用 segParts 重建走势，t.trends 保持 dir/kind/p0/p1/p0K/p1K', () => {
     const r = CC.computeSummary(BARS, 1);
     const before = {};
