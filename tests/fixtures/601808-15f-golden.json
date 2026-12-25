@@ -1753,20 +1753,6 @@
   },
   {
    "start": 14,
-   "end": 16,
-   "dir": "down",
-   "case": "gap2",
-   "prov": false
-  },
-  {
-   "start": 17,
-   "end": 25,
-   "dir": "up",
-   "case": "gap2",
-   "prov": false
-  },
-  {
-   "start": 26,
    "end": 46,
    "dir": "down",
    "case": "gap2",
@@ -1790,8 +1776,8 @@
    "start": 59,
    "end": 97,
    "dir": "up",
-   "case": "nogap",
-   "prov": false
+   "case": "fb",
+   "prov": true
   },
   {
    "start": 98,
@@ -1802,23 +1788,9 @@
   },
   {
    "start": 107,
-   "end": 109,
-   "dir": "up",
-   "case": "gap2",
-   "prov": false
-  },
-  {
-   "start": 110,
-   "end": 118,
-   "dir": "down",
-   "case": "gap2",
-   "prov": false
-  },
-  {
-   "start": 119,
    "end": 121,
    "dir": "up",
-   "case": "nogap",
+   "case": "gap2",
    "prov": false
   },
   {
@@ -1916,13 +1888,20 @@
    "start": 325,
    "end": 335,
    "dir": "up",
-   "case": "nogap1",
+   "case": "nogap",
    "prov": false
+  },
+  {
+   "start": 336,
+   "end": 338,
+   "dir": "down",
+   "case": "fb",
+   "prov": true
   }
  ],
  "pendingSeg": {
-  "start": 336,
-  "ext": 338,
-  "dir": "down"
+  "start": 339,
+  "ext": 345,
+  "dir": "up"
  }
 }

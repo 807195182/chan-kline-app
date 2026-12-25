@@ -336,6 +336,28 @@ describe('③ 无缺口破坏（第一种情况）', () => {
 
 /* ============================== ④ 有缺口破坏 ============================== */
 describe('④ 有缺口破坏（第二种情况）：端点不得被后处理改写', () => {
+  test('有缺口分型成立后，后续包含不能吞并其第三元素', () => {
+    const bis = bisOf([
+      ['up', 7, 10], ['down', 8, 9], ['up', 8, 12], ['down', 10, 11],
+      ['up', 10, 13], ['down', 8.5, 10.5], ['up', 7, 12], ['down', 9, 10.4],
+      ['up', 8, 14], ['down', 7.5, 9.5], ['up', 9, 11],
+    ]);
+    const info = {};
+    expect(CC.findSegEnd(bis, 0, 1, info)).toBe(2);
+    expect(info.case).toBe('gap2');
+  });
+
+  test('特征序列包含合并按线段方向取值', () => {
+    const up = CC.featMerge([
+      { hi: 10, lo: 5, bi: 0 }, { hi: 9, lo: 6, bi: 1 },
+    ], 1, true);
+    const down = CC.featMerge([
+      { hi: 10, lo: 5, bi: 0 }, { hi: 9, lo: 6, bi: 1 },
+    ], -1, true);
+    expect([up[0].hi, up[0].lo]).toEqual([10, 6]);
+    expect([down[0].hi, down[0].lo]).toEqual([9, 5]);
+  });
+
   test('缺口未回补样本：识别为 gap，端点 = 笔 7（索引 6）', () => {
     const info = {};
     const end = CC.findSegEnd(GAP_BIS, 0, 0, info);
