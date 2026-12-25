@@ -1362,15 +1362,16 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       Object.assign({}, DATA, { source: DATA.source + ' · 历史K线' }), {}));
   });
 
-  test('快照绑定算法版本：无关 UI 版本不失效，算法版本变化才重建', () => {
+  test('线段快照按算法版本隔离：UI 版本不影响读取，新算法不覆盖旧快照', () => {
     const r = CC.computeSummary(BARS, 1);
     expect(typeof CC.CHAN_ALGO_VER).toBe('string');
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
     expect(app.chanAlgoVer()).toBe(CC.CHAN_ALGO_VER);
     app.freezeSegmentHistory(r, DATA, {});
-    const key = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
+    const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const p1 = JSON.parse(store.map.get(key));
+    expect(key.indexOf('chan.segment.history.v2:')).toBe(0);
     expect(p1.ver).toBe(CC.CHAN_ALGO_VER);
     expect(p1.records.length).toBe(r.segmentHistory.length);
     expect(app.readSegmentHistory(DATA, {}).length).toBe(p1.records.length);
@@ -1381,21 +1382,21 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const kept = JSON.parse(store.map.get(key)).records
       .find(h => h.startDate === firstRec.startDate && h.dir === firstRec.dir);
     expect(kept.case).toBe('gap');
-    // 无关 UI 版本递增：快照仍可读且不被重建覆盖
+    // 无关 UI 版本递增：同一算法快照仍可读，且旧记录不被覆盖
     const appUI = loadHistoryApp(store, { ver: 'v-test-next' });
     expect(appUI.readSegmentHistory(DATA, {}).length).toBe(p1.records.length);
     appUI.freezeSegmentHistory(r, DATA, {});
-    const pUI = JSON.parse(store.map.get(key));
-    expect(pUI.ver).toBe(CC.CHAN_ALGO_VER);
-    expect(pUI.records
+    expect(JSON.parse(store.map.get(key)).records
       .find(h => h.startDate === firstRec.startDate && h.dir === firstRec.dir).case).toBe('gap');
-    // 算法版本变化：旧快照失效并按新版本重建
+    // 算法版本变化：写入新键，旧算法快照原样保留
     const appAlgo = loadHistoryApp(store, { ver: VER, algo: 'test-algo-next' });
     expect(appAlgo.readSegmentHistory(DATA, {}).length).toBe(0);
     appAlgo.freezeSegmentHistory(r, DATA, {});
-    const p2 = JSON.parse(store.map.get(key));
+    const nextKey = appAlgo.segmentHistoryStorageKey(DATA, {}, 'test-algo-next');
+    const p2 = JSON.parse(store.map.get(nextKey));
     expect(p2.ver).toBe('test-algo-next');
     expect(p2.records.length).toBe(r.segmentHistory.length);
+    expect(JSON.parse(store.map.get(key)).records[0].case).toBe('gap');
   });
 
   test('BS 快照同样绑定算法版本，UI 版本变化保留、算法版本变化重建', () => {
@@ -1423,11 +1424,11 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(after.records.some(p => p.price === 1.23)).toBe(false);
   });
 
-  test('线段快照仅按条数上限保留，不因数据窗口误删更早历史', () => {
+  test('线段快照超过 3000 条仍保留，不静默裁剪冻结历史', () => {
     const r = CC.computeSummary(BARS, 1);
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
-    const key = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
+    const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const old = { startDate: '2025-12-01 09:00', endDate: '2025-12-01 10:00', dir: 'up', case: 'nogap', level: 2 };
     store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: [old] }));
     app.freezeSegmentHistory(r, DATA, {});
@@ -1441,8 +1442,9 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     store.setItem(key, JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: many }));
     app.freezeSegmentHistory(r, DATA, {});
     saved = JSON.parse(store.map.get(key)).records;
-    expect(saved.length).toBe(3000);
-    expect(saved.some(h => h.startDate === many[0].startDate)).toBe(false);
+    expect(saved.length).toBeGreaterThan(3000);
+    expect(saved.some(h => h.startDate === many[0].startDate)).toBe(true);
+    expect(saved.some(h => h.startDate === many[many.length - 1].startDate)).toBe(true);
   });
 
   test('无 window / 旧核心环境下算法版本安全回退', () => {
