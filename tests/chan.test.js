@@ -1599,7 +1599,33 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     const missingOwner = app.freezeBSHistoryArray(liveReclassified, shiftedBars, scope, 2, 11, [
       Object.assign({}, shiftedSegments[0], { sRaw: 0, eRaw: 1 }),
     ]);
-    expect(missingOwner.find(p => p.type === 'S3').bi).toBe(null);
+    const unmappedSignal = missingOwner.find(p => p.type === 'S3');
+    expect(unmappedSignal.bi).toBe(null);
+
+    // 把真实恢复出的 bi=null 信号送入走势重建，验证 k 与 segIt.eRaw 同为原始K线索引：
+    // 事件发生在边界之后时参与 rev3；落在边界上时不猜测为边界之后。
+    const trendItems = [];
+    let price = 10;
+    for (let i = 0; i < 9; i++) {
+      const next = price + (i % 2 ? -0.2 : 0.2);
+      trendItems.push({
+        dir: next >= price ? 'up' : 'down',
+        sp: price, ep: next, hi: Math.max(price, next), lo: Math.min(price, next),
+        eRaw: i,
+      });
+      price = next;
+    }
+    trendItems[7] = Object.assign({}, trendItems[7], { lo: 12, hi: 13 });
+    const z1 = { idxStart: 1, idxEnd: 3, ZD: 8.8, ZG: 9.2, DD: 8.6, GG: 9.4 };
+    const z2 = { idxStart: 4, idxEnd: 6, ZD: 10, ZG: 10.4, DD: 9.8, GG: 10.6,
+      endBy: 'B3', stopIdx: 7 };
+    const beis = [{ c: 6, dir: 'up', verdict: { kind: '趋势背驰' } }];
+    const afterBoundary = CC.buildTrends([z1, z2], trendItems, 3,
+      { beis, bs: [unmappedSignal], items: trendItems });
+    expect(afterBoundary[0].ended).toBe(true);
+    const atBoundary = CC.buildTrends([z1, z2], trendItems, 3,
+      { beis, bs: [Object.assign({}, unmappedSignal, { k: 6 })], items: trendItems });
+    expect(atBoundary[0].ended).toBe(false);
   });
 
   test('BS 冻结历史超过 3000 条仍完整保留，不静默裁剪旧信号', () => {
