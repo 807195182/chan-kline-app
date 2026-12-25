@@ -1533,6 +1533,38 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(after.records.some(p => p.price === 1.23)).toBe(false);
   });
 
+  test('公共端点存在多段候选时，冻结信号用所属线段身份恢复 bi', () => {
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    const bars = [];
+    for (let i = 0; i < 10; i++) {
+      const d = new Date(Date.UTC(2026, 0, 1, 0, i));
+      const pad = n => String(n).padStart(2, '0');
+      bars.push({ d: d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-'
+        + pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) });
+    }
+    // 两段共享同一高点及原始K线，单凭信号极值无法判断历史信号属于哪一段。
+    const segments = [
+      { dir: 'up', sRaw: 0, eRaw: 5, hiXRaw: 5, hiX: 20, loXRaw: 0, loX: 10 },
+      { dir: 'down', sRaw: 5, eRaw: 9, hiXRaw: 5, hiX: 20, loXRaw: 9, loX: 12 },
+    ];
+    const scope = 'test-ambiguous-shared-endpoint';
+    const signal = { type: 'S3', price: 20, k: 5, bi: 1, confirmK: 8 };
+    const first = app.freezeBSHistoryArray([signal], bars, scope, 2, 9, segments);
+    expect(first.find(p => p.type === 'S3').bi).toBe(1);
+    const key = 'chan.bs.history.v1:' + scope;
+    const payload = JSON.parse(store.getItem(key));
+    expect(payload.records[0].segmentRef).toEqual({
+      dir: 'down',
+      startDate: app.barTimeKey(bars[5].d),
+      endDate: app.barTimeKey(bars[9].d),
+    });
+
+    // 实时 source 不再生成该信号时，仍应通过线段稳定身份恢复原 bi，而不是因公共端点歧义丢失。
+    const restored = app.freezeBSHistoryArray([], bars, scope, 2, 9, segments);
+    expect(restored.find(p => p.type === 'S3').bi).toBe(1);
+  });
+
   test('BS 冻结历史超过 3000 条仍完整保留，不静默裁剪旧信号', () => {
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
