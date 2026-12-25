@@ -1496,6 +1496,27 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(after.records.some(p => p.price === 1.23)).toBe(false);
   });
 
+  test('滚动窗口下旧冻结记录保留，恢复失败时不写入新快照', () => {
+    const r = CC.computeSummary(BARS, 1);
+    const store = makeStore();
+    const app = loadHistoryApp(store, { ver: VER });
+    const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
+    const old = {
+      startDate: '1900-01-01 09:30', endDate: '1900-01-01 10:00',
+      startPrice: 10, endPrice: 12, startSide: 'low', endSide: 'high',
+      dir: 'up', case: 'nogap', level: 2,
+    };
+    store.setItem(key, JSON.stringify({ v: 2, ver: CC.CHAN_ALGO_VER, records: [old] }));
+    app.freezeSegmentHistory(r, DATA, {});
+    const afterWindowUpdate = store.getItem(key);
+    const records = JSON.parse(afterWindowUpdate).records;
+    expect(records).toContainEqual(old);
+
+    const blocked = Object.assign({}, r, { segmentHistoryReady: false, segmentHistory: [] });
+    app.freezeSegmentHistory(blocked, DATA, {});
+    expect(store.getItem(key)).toBe(afterWindowUpdate);
+  });
+
   test('线段快照超过 3000 条仍保留，不静默裁剪冻结历史', () => {
     const r = CC.computeSummary(BARS, 1);
     const store = makeStore();
