@@ -1419,7 +1419,8 @@ describe('⑪ app 历史快照与走势重建回归', () => {
     expect(app.chanAlgoVer()).toBe(CC.CHAN_ALGO_VER);
     const legacyRaw = JSON.stringify({ v: 1, ver: CC.CHAN_ALGO_VER, records: [{ startDate: '2025-01-01 09:30', endDate: '2025-01-01 10:00', dir: 'up', case: 'nogap', level: 2 }] });
     const legacyKeyV1 = 'chan.segment.history.v1:' + app.segmentHistoryScope(DATA, {});
-    const legacyKeyV2 = 'chan.segment.history.v2:' + app.segmentHistoryScope(DATA, {});
+    const legacyKeyV2 = 'chan.segment.history.v2:' + app.segmentHistoryScope(DATA, {})
+      + '|algo=' + encodeURIComponent(CC.CHAN_ALGO_VER);
     store.setItem(legacyKeyV1, legacyRaw);
     store.setItem(legacyKeyV2, legacyRaw);
     app.freezeSegmentHistory(r, DATA, {});
