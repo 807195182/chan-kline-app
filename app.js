@@ -2884,6 +2884,7 @@ function sanitizeBars(arr) {
 
     const passthrough = [];
     const currentById = new Map();
+    const liveAtoms = new Map();
     for (const p of source) {
       if (!p) continue;
       const atoms = Array.isArray(p.parts) && p.parts.length ? p.parts : [p];
@@ -2893,19 +2894,28 @@ function sanitizeBars(arr) {
       }
       for (const atom of atoms) {
         const eventDate = bsHistoryDate(bars, atom.k != null ? atom.k : p.k);
+        const confirmK = atom.confirmK != null ? atom.confirmK : p.confirmK;
         const confirmDate = atom.confirmDate ? barTimeKey(atom.confirmDate)
-          : bsHistoryDate(bars, atom.confirmK);
+          : bsHistoryDate(bars, confirmK);
         if (!eventDate || !confirmDate || !Number.isFinite(+atom.price)) continue;
         const id = atom.type + '@' + eventDate;
         currentById.set(id, atom);
-        // 段级信号即使自身已有确认日期，也必须等到该确认K线进入已持久化的线段冻结前缀。
-        // 笔级信号不依赖线段冻结边界，继续沿用原有确认规则。
-        if (level === 2 && (!Number.isInteger(segmentFreezeBoundaryK)
-            || !Number.isInteger(atom.confirmK) || atom.confirmK > segmentFreezeBoundaryK)) continue;
-        // 首次确认时写入；后续重算即使价格/结构变化，也不覆盖历史快照。
-        if (!records.has(id)) {
+        // 已保存的冻结事实优先；同一事件不能被本次实时重算覆盖。
+        if (records.has(id)) continue;
+        // 段级信号只有在确认K线进入线段冻结前缀后才写入快照。
+        // 尚未冻结的信号仍保留在 liveAtoms，继续参与当前图表和走势计算。
+        const canFreeze = level !== 2 || (Number.isInteger(segmentFreezeBoundaryK)
+          && Number.isInteger(confirmK) && confirmK <= segmentFreezeBoundaryK);
+        if (canFreeze) {
           records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
           dirty = true;
+        } else {
+          const live = Object.assign({}, atom, {
+            k: Number.isInteger(atom.k) ? atom.k : p.k,
+            confirmK: Number.isInteger(confirmK) ? confirmK : null,
+            confirmDate: String(confirmDate)
+          });
+          liveAtoms.set(id, live);
         }
       }
     }
@@ -2939,9 +2949,14 @@ function sanitizeBars(arr) {
       });
     }
 
-    // 恢复原子信号后，仅在事件K线与确认日期都相同的情况下重建 B23/S23。
+    // 合并冻结原子信号与尚未冻结的实时原子信号；冻结事实优先，不重复加入同一身份。
+    const atomsById = new Map();
+    for (const p of restored) atomsById.set(p.type + '@' + bsHistoryDate(bars, p.k), p);
+    for (const [id, p] of liveAtoms) if (!atomsById.has(id)) atomsById.set(id, p);
+
+    // 统一从原子信号重建 B23/S23，避免原组合与实时信号重复，且只合并同事件、同确认时点。
     const grouped = new Map();
-    for (const p of restored) {
+    for (const p of atomsById.values()) {
       const pairType = ['B2', 'B3', 'S2', 'S3'].includes(p.type);
       const key = pairType ? p.k + '@' + p.type[0] + '@' + p.confirmDate : p.k + '@' + p.type;
       if (!grouped.has(key)) grouped.set(key, []);
