@@ -2879,7 +2879,14 @@ function sanitizeBars(arr) {
       const confirmDate = barTimeKey(p.confirmDate);
       if (!eventDate || !confirmDate) continue;
       if (eventDate !== p.eventDate || confirmDate !== p.confirmDate) dirty = true;
-      records.set(p.type + '@' + eventDate, { type: p.type, price: +p.price, eventDate, confirmDate });
+      const segmentRef = p.segmentRef && p.segmentRef.dir
+        && p.segmentRef.startDate && p.segmentRef.endDate
+        ? { dir: String(p.segmentRef.dir), startDate: barTimeKey(p.segmentRef.startDate),
+            endDate: barTimeKey(p.segmentRef.endDate) } : null;
+      records.set(p.type + '@' + eventDate, {
+        type: p.type, price: +p.price, eventDate, confirmDate,
+        ...(segmentRef ? { segmentRef } : {})
+      });
     }
 
     // 历史信号只用时间键持久化；若当前窗口存在重复时间键，就无法唯一还原原始K线索引。
@@ -2918,7 +2925,21 @@ function sanitizeBars(arr) {
         const canFreeze = level !== 2 || (Number.isInteger(segmentFreezeBoundaryK)
           && Number.isInteger(confirmK) && confirmK <= segmentFreezeBoundaryK);
         if (canFreeze) {
-          records.set(id, { type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate) });
+          // 段级信号同时保存其所属线段的稳定身份，避免公共端点让历史 bi 映射到相邻段或变成歧义。
+          let segmentRef = null;
+          if (level === 2 && Number.isInteger(atom.bi) && Array.isArray(segmentItems)) {
+            const item = segmentItems[atom.bi];
+            const startDate = item && Number.isInteger(item.sRaw) ? bsHistoryDate(bars, item.sRaw) : '';
+            const endDate = item && Number.isInteger(item.eRaw) ? bsHistoryDate(bars, item.eRaw) : '';
+            if (item && (item.dir === 'up' || item.dir === 'down')
+                && startDate && endDate && dateCounts.get(startDate) === 1 && dateCounts.get(endDate) === 1) {
+              segmentRef = { dir: item.dir, startDate, endDate };
+            }
+          }
+          records.set(id, {
+            type: atom.type, price: +atom.price, eventDate, confirmDate: String(confirmDate),
+            ...(segmentRef ? { segmentRef } : {})
+          });
           dirty = true;
         } else {
           const live = Object.assign({}, atom, {
@@ -2948,6 +2969,21 @@ function sanitizeBars(arr) {
       if (key && dateCounts.get(key) === 1) dateIndex.set(key, i);
     });
     const restored = [];
+    const segmentIndexOfRef = ref => {
+      if (!ref || !Array.isArray(segmentItems)) return null;
+      let found = -1;
+      for (let i = 0; i < segmentItems.length; i++) {
+        const item = segmentItems[i];
+        if (!item || item.dir !== ref.dir
+            || !Number.isInteger(item.sRaw) || !Number.isInteger(item.eRaw)) continue;
+        const startDate = bsHistoryDate(bars, item.sRaw);
+        const endDate = bsHistoryDate(bars, item.eRaw);
+        if (startDate !== ref.startDate || endDate !== ref.endDate) continue;
+        if (found >= 0) return null;
+        found = i;
+      }
+      return found >= 0 ? found : null;
+    };
     // 历史信号可能已不再出现在本次实时 source 中；此时不能把 bi 留空，
     // 否则 buildTrends 的 rev3 判断会漏掉这条已冻结的历史三类点。
     // 用当前恢复后线段的原始K线覆盖区间反查段索引；只有唯一命中才映射，歧义时不猜。
@@ -2990,7 +3026,8 @@ function sanitizeBars(arr) {
       const live = currentById.get(id);
       restored.push({
         type: p.type, price: p.price, k,
-        bi: live && Number.isInteger(live.bi) ? live.bi : segmentIndexOfBar(k, p),
+        bi: live && Number.isInteger(live.bi) ? live.bi
+          : (p.segmentRef ? segmentIndexOfRef(p.segmentRef) : segmentIndexOfBar(k, p)),
         confirmK, confirmDate: p.confirmDate, frozenHistory: true,
         sig: 'L' + level + ':' + p.type + '@' + k
       });
