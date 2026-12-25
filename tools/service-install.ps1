@@ -28,6 +28,8 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew
 
 $settings.DisallowStartIfOnBatteries = $false
+# 默认 BelowNormal 在低内存机器上会让启动链卡在换页；Normal 与手工启动一致。
+$settings.Priority = 5
 
 Register-ScheduledTask -TaskName $name `
     -Action $action `

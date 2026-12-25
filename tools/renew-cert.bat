@@ -11,32 +11,10 @@ REM  (phones that installed ca.crt keep working).
 REM =====================================================================
 setlocal
 set "HERE=%~dp0"
-set "CRT=%HERE%certs\tailscale.crt"
-set "KEY=%HERE%certs\tailscale.key"
-set "TS=%ProgramFiles%\Tailscale\tailscale.exe"
-if not exist "%TS%" (
-  where /q tailscale
-  if errorlevel 1 (
-    echo [renew] tailscale.exe not found, keep current cert.
-    exit /b 1
-  )
-  set "TS=tailscale"
-)
-
-REM Detect this node's MagicDNS name at runtime (no hostname hardcoded).
 set "PY=C:\PYTHON313\python.exe"
 if not exist "%PY%" set "PY=python"
-set "NAME="
-for /f "usebackq delims=" %%N in (`""%PY%" "%HERE%make_cert.py" --ts-name"`) do set "NAME=%%N"
-if not defined NAME (
-  echo [renew] cannot detect this node's MagicDNS name, keep current cert.
-  exit /b 1
-)
 
-"%TS%" cert --cert-file="%CRT%" --key-file="%KEY%" %NAME% >nul 2>&1
-if errorlevel 1 (
-  echo [renew] tailscale cert failed ^(not logged in / HTTPS certs off / cert not yet due^), keep current cert.
-  exit /b 1
-)
-echo [renew] tailscale cert refreshed: %NAME%
-exit /b 0
+REM 所有外部命令的短超时与快速失败回退都在 make_cert.py 里；
+REM 证书还有 30 天以上有效期时直接跳过，不阻塞服务启动。
+"%PY%" "%HERE%make_cert.py" --renew-ts
+exit /b %errorlevel%

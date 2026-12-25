@@ -25,6 +25,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(BASE, 'certs')
@@ -119,13 +120,53 @@ def ts_dnsname():
     if not os.path.isfile(exe):
         return ''
     try:
-        out = subprocess.run([exe, 'status', '--json'], capture_output=True,
-                             text=True, timeout=8).stdout
-        d = json.loads(out or '{}')
+        # 输出写临时文件：子进程/孙进程不会握住管道导致 timeout 后读不结束。
+        import tempfile
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as f:
+            subprocess.run([exe, 'status', '--json'], stdout=f,
+                           stderr=subprocess.DEVNULL, timeout=5)
+            f.seek(0)
+            d = json.loads(f.read() or '{}')
         name = (((d.get('Self') or {}).get('DNSName')) or '').rstrip('.')
         return name if name.endswith('.ts.net') else ''
     except Exception:
         return ''
+
+
+def ts_cert_fresh(days=30):
+    try:
+        exp = ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(
+            os.path.join(OUT, 'tailscale.crt'))['notAfter'])
+        return exp - time.time() > days * 86400
+    except Exception:
+        return False
+
+
+def renew_ts_cert():
+    exe = r'C:\Program Files\Tailscale\tailscale.exe'
+    if not os.path.isfile(exe):
+        print('[renew] tailscale.exe not found, keep current cert.')
+        return 1
+    if ts_cert_fresh():
+        print('[renew] cert still valid (>30d), skip.')
+        return 0
+    name = ts_dnsname()
+    if not name:
+        print("[renew] cannot detect this node's MagicDNS name, keep current cert.")
+        return 1
+    try:
+        rc = subprocess.run([exe, 'cert',
+                             '--cert-file=' + os.path.join(OUT, 'tailscale.crt'),
+                             '--key-file=' + os.path.join(OUT, 'tailscale.key'), name],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10).returncode
+    except Exception:
+        rc = 1
+    if rc:
+        print('[renew] tailscale cert failed or timed out, keep current cert.')
+        return 1
+    print('[renew] tailscale cert refreshed: ' + name)
+    return 0
 
 
 def sh(args):
@@ -181,6 +222,8 @@ def main():
     if '--ts-name' in sys.argv:
         print(ts_dnsname())
         return 0
+    if '--renew-ts' in sys.argv:
+        return renew_ts_cert()
     force = '--force' in sys.argv
     # 只重签服务器证书，CA 保持不动：手机上装过 CA 就不用再装一次。
     # 换网段、加 IPv6、改 SAN 都属于这一类。
