@@ -2960,9 +2960,11 @@ function sanitizeBars(arr) {
       }
     }
 
-    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate)));
-    // 已确认买卖点属于冻结历史，不按固定条数裁剪，避免静默删除仍需保护的旧信号。
-    const kept = all;
+    const all = [...records.values()].sort((a, b) => String(a.confirmDate).localeCompare(String(b.confirmDate))
+      || String(a.eventDate).localeCompare(String(b.eventDate))
+      || String(a.type).localeCompare(String(b.type)));
+    const kept = all.length > HISTORY_RECORD_LIMIT ? all.slice(-HISTORY_RECORD_LIMIT) : all;
+    if (kept.length !== all.length) dirty = true;
     if (records.size !== saved.length) dirty = true;
     if (dirty) {
       try { localStorage.setItem(storageKey, JSON.stringify({ v: 1, ver: algoVer, records: kept })); }
