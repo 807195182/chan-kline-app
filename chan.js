@@ -239,7 +239,15 @@
       if (last && pending.length >= 2 && pending[0].kind === last.kind) {
         const tailC = pending[pending.length - 1];
         const okPair = tailC.kind !== last.kind && okBi(last, tailC);
-        const confirmed = okPair && fractals.some(g => g.i > tailC.i && g.kind !== tailC.kind && okBi(tailC, g));
+        // 转折确认：除「其后有反向分型成笔」外，与 biStateNow 同口径——极值之后已走出
+        // >=4 根原始K线且分型自身未被突破，单边下跌/上涨还没产生分型时也要认账；
+        // 否则 159995 日线 2026-12-10 顶分型（0.97）之后一路跌到 12-25 仍被当噪声清掉。
+        const endM = m[tailC.i];
+        const lastRawK = m[m.length - 1] ? (m[m.length - 1].e != null ? m[m.length - 1].e : m.length - 1) : 0;
+        const extRawK = endM ? (tailC.kind === 'top' ? endM.hiI : endM.loI) : null;
+        const rawAfter = lastRawK - (extRawK != null ? extRawK : tailC.i);
+        const confirmed = okPair && (fractals.some(g => g.i > tailC.i && g.kind !== tailC.kind && okBi(tailC, g))
+          || (rawAfter >= 4 && !brokenAfter(tailC)));
         if (confirmed) { bi.push(tailC); pending = []; last = tailC; }
       }
       if (pending.length > 0) {
@@ -277,14 +285,14 @@
     //   右邻低点（底分型）永远高于分型低点，拿它当门槛等于把「任何一次小幅回踩」都算成破坏。
     //   实测中海油服 601808 5F（2026-11-05）：底分型 12.65，右邻低点 12.87，
     //   后面一根 12.84 就把它判死 → 末端候选全清空，最后三天连"待确认分型"都没有。
-    const brokenAfter = (f) => {
+    function brokenAfter(f) {
       const self = m[f.i];
       if (!self) return false;
       for (let k = f.i + 2; k < m.length; k++) {
         if (f.kind === 'bottom' ? m[k].l < self.l : m[k].h > self.h) return true;
       }
       return false;
-    };
+    }
     // 头部候选被破坏 → 整条候选链失去意义（后面的反弹都属于这段未完成的折返），一并作废；
     // 只有尾部候选被破坏时，保留前面那个仍然成立的候选。
     if (pending.length) {

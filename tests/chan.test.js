@@ -1227,6 +1227,62 @@ describe('⑨c 当前笔状态：正式端点、待确认分型与末端补笔�
   });
 });
 
+describe('⑨d 真实 159995 日K：顶分型演化成向下笔后状态/文案同步', () => {
+  const fx = require(path.join(__dirname, 'fixtures', '159995-daily-20261225.json'));
+  const APP_SRC = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  const uiStart = APP_SRC.indexOf('  function fracTri(s) {');
+  const uiEnd = APP_SRC.indexOf('  function state91Html(', uiStart);
+  const uiCtx = { console };
+  vm.createContext(uiCtx);
+  if (uiStart < 0 || uiEnd < 0) throw new Error('app.js 分型/91课状态函数定位失败');
+  vm.runInContext(APP_SRC.slice(uiStart, uiEnd) + '\nthis.__ui = { fracTri, fracState, pen91 };', uiCtx);
+
+  test('2026-12-25 收盘：12-10 顶(0.97)进入正式笔，末笔状态为向下笔而非顶分型确认', () => {
+    const bars = fx.bars;
+    expect(fx.meta.code).toBe('159995');
+    expect(bars[bars.length - 1].d).toBe('2026-12-25');
+    const r = CC.computeSummary(bars, 1);
+    const st = CC.biStateNow(r);
+    const tail = r.strokes.slice(-2).map(s => {
+      const m = r.merged[s.i];
+      return {
+        i: s.i, kind: s.kind, px: s.kind === 'top' ? m.h : m.l,
+        date: bars[s.kind === 'top' ? m.hiI : m.loI].d,
+      };
+    });
+    expect(tail).toEqual([
+      { i: 294, kind: 'bottom', px: 0.751, date: '2026-11-26' },
+      { i: 302, kind: 'top', px: 0.97, date: '2026-12-10' },
+    ]);
+    expect(r.pendingBi).toEqual([]);
+    expect(r.bis.length).toBe(r.strokes.length - 1);
+    expect(r.bis[r.bis.length - 1].dir).toBe('up');
+    expect(r.bis[r.bis.length - 1].hi).toBe(0.97);
+    // 末端进行中笔只在 segBis 里补出，不写成正式笔
+    expect(r.segBis.length).toBe(r.bis.length + 1);
+    expect(r.segBis[r.segBis.length - 1].dir).toBe('down');
+    expect(r.segBis[r.segBis.length - 1].lo).toBe(0.781);
+    expect(st.dir).toBe('down');
+    expect(st.kind).toBe('bottom');
+    expect(st.stage).toBe('none');
+    expect(st.turnConfirmed).toBe(true);
+    expect(st.anchorI).toBe(302);
+    expect(st.anchorDate).toBe('2026-12-10');
+    expect(st.anchorPx).toBe(0.97);
+    expect(st.peakPx).toBe(0.781);
+    expect(st.peakDate).toBe('2026-12-25');
+    expect(st.peakIsEnd).toBe(false);
+    expect(st.turned).toBe(false);
+    // 分型/状态文案同源：无顶分型构建/确认，91课为 (−1,1)＝向下笔延续中
+    const ui = uiCtx.__ui;
+    expect(ui.fracState(st)).toBeNull();
+    const p = ui.pen91(st);
+    expect(p.dir).toBe(-1);
+    expect(p.phase).toBe(1);
+    expect(p.code).toBe('(−1,1)');
+  });
+});
+
 describe('⑨ 逆向缺口：共用合并K线不成笔，独立笔内的缺口仍可单独成段', () => {
   test('分型窗口共用合并K线时，即使笔方向跳空也不成笔；互不重叠才可成笔', () => {
     expect(CC.biGapOk({ i: 0, kind: 'top' }, { i: 1, kind: 'bottom' })).toBe(false);
