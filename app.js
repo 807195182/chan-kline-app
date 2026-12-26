@@ -29427,7 +29427,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   // 页面自己的 body.ls-mode 布局。退出（再点按钮 / 系统退出全屏 / 旋转回竖屏）恢复普通布局。
   const lsBtn = $('lsBtn');
   const lsOn = () => document.body.classList.contains('ls-mode');
-  let lsFsReq = false, lsLeaving = false, lsSeenLandscape = false, lsResizeTm = 0;
+  let lsFsReq = false, lsLeaving = false, lsSeenLandscape = false, lsResizeTm = 0, lsSeq = 0;
   let lsPrevSide = false, lsPrevWatch = false, lsPrevQs = false;
   const lsMobile = () => {
     try {
@@ -29446,12 +29446,18 @@ const ms = merged[sa.i], me = merged[eb.i];
     lsBtn.setAttribute('aria-label', on ? '退出横屏' : '横屏');
     lsBtn.title = on ? '退出横屏模式（恢复竖屏布局）' : '横屏模式（展开行情列表 / 盘口 / 指标 / 面板）';
   }
-  function lsTryOrient(mode) {
+  function lsTryOrient(mode, seq) {
     try {
       const so = window.screen && (screen.orientation || screen.mozOrientation || screen.msOrientation);
       if (!so) return;
       if (mode === 'landscape') {
-        if (typeof so.lock === 'function') { const p = so.lock('landscape'); if (p && p.catch) p.catch(() => {}); }
+        if (typeof so.lock === 'function') {
+          const p = so.lock('landscape');
+          if (p && p.then) p.then(() => {
+            // 已退出横屏后迟到的方向锁定成功：立刻解锁，避免残留横屏锁定
+            if (seq !== undefined && !lsOn()) lsTryOrient('unlock');
+          }).catch(() => {});
+        }
       } else {
         if (typeof so.unlock === 'function') so.unlock();
         const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
@@ -29467,6 +29473,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   }
   function setLandscape(on) {
     if (!!on === lsOn()) return;
+    const seq = ++lsSeq;
     document.documentElement.classList.toggle('ls-on', !!on);
     document.body.classList.toggle('ls-mode', !!on);
     const app = $('app'), wl = $('watchlist');
@@ -29490,8 +29497,21 @@ const ms = merged[sa.i], me = merged[eb.i];
           else if (el.webkitRequestFullscreen) pr = el.webkitRequestFullscreen();
         }
       } catch (e) {}
-      if (pr && pr.then) pr.then(() => lsTryOrient('landscape'), () => lsTryOrient('landscape'));
-      else lsTryOrient('landscape');
+      const afterFs = ok => {
+        if (seq !== lsSeq || !lsOn()) {
+          // 已退出横屏后迟到的全屏成功：把全屏收回去，不残留全屏态
+          if (ok && !lsOn()) {
+            try {
+              if (document.fullscreenElement) { const q = document.exitFullscreen(); if (q && q.catch) q.catch(() => {}); }
+              else if (document.webkitFullscreenElement) document.webkitExitFullscreen();
+            } catch (e) {}
+          }
+          return;
+        }
+        lsTryOrient('landscape', seq);
+      };
+      if (pr && pr.then) pr.then(() => afterFs(true), () => afterFs(false));
+      else lsTryOrient('landscape', seq);
     } else {
       lsFsReq = false;
       lsSeenLandscape = false;

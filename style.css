@@ -3979,7 +3979,7 @@ html.ls-on body.ls-mode.multi-on .multi-counts{flex:none!important;overflow-x:au
     width:100vh!important;height:100vw!important;max-height:none!important;
     width:100dvh!important;height:100dvw!important;
     transform:rotate(90deg) translateY(-100%)!important;transform-origin:top left!important;
-    padding:max(env(safe-area-inset-left),5px) max(env(safe-area-inset-top),8px) max(env(safe-area-inset-left),5px) max(env(safe-area-inset-bottom),8px)!important;
+    padding:max(env(safe-area-inset-left),5px) max(env(safe-area-inset-top),8px) max(env(safe-area-inset-right),5px) max(env(safe-area-inset-bottom),8px)!important;
   }
   html.ls-on body.ls-mode #boxShell .box-grid{max-height:clamp(90px,28vw,190px)!important}
   html.ls-on body.ls-mode .toolbar{max-height:46vw!important}
