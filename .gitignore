@@ -30,7 +30,6 @@ tools/*.log
 
 # 依赖、数据库、环境变量与文档原件（防再次入库）
 node_modules/
-stockdb/
 vipdoc/
 .env
 .env.*

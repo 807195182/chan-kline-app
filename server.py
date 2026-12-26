@@ -11,19 +11,18 @@ r"""
                                           K 线主体（日/周/月/季/年 + 5/15/30/60 分 + 1 分）
 
 数据来源：
-    · dsrc=auto    历史（两天前）优先通达信离线 → stockdb；最近 2 个交易日一律走在线，
-                   按「通达信在线 → 东财 → 新浪 → 腾讯」退让，两截按重叠日收盘价对齐后拼接。
-                   在线整段取不到时退回旧逻辑（本地数据 + 落后才补尾巴），宁可旧不要空。
-    · dsrc=online  「在线源」这一路的顺序：通达信在线（TCP 7709）→ 东财 → 新浪 → 腾讯。
-                   通达信在线历史最深、自带前/后复权，只有在它取不到时才退 HTTP 源。
-    · 日/周/月     东方财富 push2his（能拿到全历史，上证日线 8760 根）
-    · 季/年        由东财月线聚合（3 根一季、12 根一年）
+    · dsrc=auto    历史（两天前）实测优先通达信离线（日线 5~14ms）；最近 2 个交易日走在线补尾。
+                   在线：指数先通达信在线；个股/ETF 复权先腾讯、东财兜底，不复权先新浪、东财/腾讯兜底。
+    · dsrc=online  「在线源」：分钟 1 分腾讯、其余新浪→腾讯；日/周/月复权腾讯→东财，
+                   不复权新浪→东财→腾讯。东财实测直连即断，失败冷却 300s，只作兜底。
+    · 日/周/月     新浪 money.finance（不复权约 6000 根，实测 0.2~0.4s）；腾讯复权（0.2s，日线 800/周 640/月 303 根）
+    · 季/年        由月线聚合（3 根一季、12 根一年）
     · 5/15/30/60 分 新浪 money.finance（datalen 可到 5011，够缠论结构用）
     · 1 分         腾讯 ifzq（1 分钟只有它给，约 800 根）
     · 外盘期货     /api/hf?code=hf_CL&period=4，源顺序由环境变量 KLINE_HF_SOURCES 决定，
                    默认 sina → yfinance → fba-finance。三者都失败才返回错误。
                    yfinance / FBA 是 PyPI 包，没装或限速会自动退让，不影响新浪那一路。
-    · dsrc=local   本机行情库 E:\\chan-kline-app\\数据源（日/周/月；分钟线本机库里没有，按页面既有文案报错）
+    · dsrc=local / stockdb  已移除：旧参数会返回明确错误，请改用「自动」或「通达信离线」
 
 其余 /api/quote、/api/trends、/api/ticks 故意不实现：页面自己有腾讯直连兜底（txQuote/
 txTrends/txTicks），返回 404 就会自动走那条路，不会白屏。
@@ -116,7 +115,7 @@ NOTIFY_PERIODS = (('0', '5分'), ('1', '15分'), ('2', '30分'), ('3', '60分'),
 NOTIFY_PERIOD_MAP = dict(NOTIFY_PERIODS)
 NOTIFY_PERIOD_DEF = ['4']
 NOTIFY_FQ_PERIODS = ('4', '5', '6', '10', '11')
-NOTIFY_DSRC = ('auto', 'local', 'tdx', 'tonline', 'online', 'baostock', 'akshare')
+NOTIFY_DSRC = ('auto', 'tdx', 'tonline', 'online', 'baostock', 'akshare')
 
 
 def _notify_norm_level(v):
@@ -642,8 +641,6 @@ def _notify_node():
 def _notify_fetch(s, period, tier, fq, dsrc='auto'):
     code, market = str(s.get('code')), s.get('market')
     key = _notify_stock_key(code, market, s.get('cat'))
-    if dsrc == 'local' and (s.get('cat') == 'index' or not re.fullmatch(r'\d{6}', code) or code[:1] in ('4', '8')):
-        dsrc = 'auto'
     bars, nm, src = get_kline(code, market, period, dsrc, fq if period in NOTIFY_FQ_PERIODS else 0)
     if not bars:
         return None, src or '无数据'
@@ -1237,7 +1234,7 @@ def norm_day(d):
 
 
 # ---------------- 数据源 ----------------
-_EM_FAIL = {'until': 0.0}   # 东财断连后冷却 60s：别每次都重试三轮拖慢新浪/腾讯兜底
+_EM_FAIL = {'until': 0.0}   # 东财断连后冷却 300s：实测直连多次 0.1s 即断，别周期性拖慢兜底
 
 
 def kline_em(code, market, period, fqt=0):
@@ -1253,15 +1250,15 @@ def kline_em(code, market, period, fqt=0):
            + '&fqt=' + str(fqt) + '&beg=0&end=20500101&lmt=1000000')
     j = None
     last_err = None
-    for _try in range(3):                       # 东财偶发直接断连，重试两次能救回大半
+    for _try in range(2):                       # 东财偶发断连；实测多失败在 0.1s 即返回，最多重试一次
         try:
             j = json.loads(http_get(url))
             break
         except Exception as e:
             last_err = e
-            time.sleep(0.25 * (_try + 1))
+            time.sleep(0.1 * (_try + 1))
     if j is None:
-        _EM_FAIL['until'] = time.time() + 60
+        _EM_FAIL['until'] = time.time() + 300
         raise last_err or RuntimeError('东财无响应')
     data = j.get('data') or {}
     out = []
@@ -1692,64 +1689,11 @@ def kline_tx(code, market, minutes):
     return out, '', '腾讯财经'
 
 
-_SD_DOWN_UNTIL = 0.0
-
-
-def _sd_rows(table, code):
-    """本机库（E:\\chan-kline-app\\数据源）读一组记录。sdk 用法是 rd.vals(表, '600000*')，返回 dict 列表；
-    rd.vals(表, code, '2026*') 这种三参形式会返回「Missing required parameters」，别用。"""
-    global _SD_DOWN_UNTIL
-    if time.time() < _SD_DOWN_UNTIL:
-        raise RuntimeError('本机行情库 stockdb 未启动（127.0.0.1:7899 无监听）')
-    try:
-        with socket.create_connection(('127.0.0.1', 7899), timeout=0.25):
-            pass
-    except OSError:
-        _SD_DOWN_UNTIL = time.time() + 5.0
-        raise RuntimeError('本机行情库 stockdb 未启动（127.0.0.1:7899 无监听）')
-    from stockdb import rd
-    return list(rd.vals(table, str(code) + '*'))
-
-
-def _sd_date(d):
-    d = str(int(d))
-    if len(d) >= 14:                     # 20261109150000 -> 2026-11-09 15:00
-        return d[0:4] + '-' + d[4:6] + '-' + d[6:8] + ' ' + d[8:10] + ':' + d[10:12]
-    if len(d) >= 8:                      # 20261109 -> 2026-11-09
-        return d[0:4] + '-' + d[4:6] + '-' + d[6:8]
-    return d
-
-
 # ---------------- 通达信离线数据（D:\通达信软件\通达信自用版\vipdoc） ----------------
 # 两种二进制文件，都是 32 字节一条：
 #   lday\sh600000.day   日期(int YYYYMMDD) 开 高 低 收(int，×100) 金额(float) 量(int) 保留
 #   minline\*.lc1 / fzline\*.lc5   日期(ushort) 分钟(ushort) 开 高 低 收(float) 金额(float) 量(int) 保留
 TDX_HOME = os.environ.get('TDX_HOME', r'D:\通达信软件\通达信自用版\vipdoc')
-
-# ---------------- 本机行情库 stockdb（E:\chan-kline-app\数据源） ----------------
-# 2026-12-06 起数据目录从 E:\stockdb 搬到项目的「数据源」下：
-#   数据源\stockdb\         stockdb.exe / stockdb.conf / data / mydb / pybao
-#   数据源\                 stockdb 目录 + 导出表格（xls/xlsx/csv）
-# 页面上的「目录」显示 STOCKDB_HOME（用户认的那层），实际数据与 SDK 都在 STOCKDB_DIR。
-# rd 客户端只认 127.0.0.1:7899（stockdb.exe 起在本机），所以这里主要决定：
-#   ① 状态接口报的路径 ② 从哪个 pybao 目录 import stockdb。
-STOCKDB_HOME = os.environ.get('STOCKDB_HOME', r'E:\chan-kline-app\数据源')
-
-
-def _resolve_stockdb_dir(home):
-    """home 可能直接指 stockdb 程序目录，也可能指它的上一层「数据源」。"""
-    for cand in (home, os.path.join(home, 'stockdb')):
-        if os.path.isdir(os.path.join(cand, 'data')) or os.path.isdir(os.path.join(cand, 'pybao')):
-            return cand
-    return home
-
-
-STOCKDB_DIR = _resolve_stockdb_dir(STOCKDB_HOME)
-# stockdb 的 Python SDK 是 pybao 下的 stockdb.pyd，需要把这个目录放进 sys.path 才能 import。
-for _sd_p in (os.path.join(STOCKDB_DIR, 'pybao'), os.path.join(STOCKDB_HOME, 'pybao'), STOCKDB_DIR):
-    if os.path.isdir(_sd_p) and _sd_p not in sys.path:
-        sys.path.insert(0, _sd_p)
-
 
 def _tdx_path(code, kind, order=None):
     """kind: 'day' | 'lc1' | 'lc5'。按 sh/sz/bj 依次找同名文件；
@@ -1841,9 +1785,9 @@ def _tdx_last_day(code):
 
 
 def _with_online_tail(bars, source, code, market, period, fq):
-    """本机库/通达信离线的最后一根可能比在线慢一拍（2026-11-24：30 分线只到 11-20）。
+    """通达信离线/在线的最后一根可能比在线慢一拍（2026-11-24：30 分线只到 11-20）。
 
-    落后于本地日线参照日时，补一次在线尾巴（本机历史 + 在线最新，merge_bars 拼接）。
+    落后于本地日线参照日时，补一次在线尾巴（离线历史 + 在线最新，merge_bars 拼接）。
     在线也取不到就原样返回——宁可旧，不要空。
     """
     if not bars:
@@ -2049,7 +1993,7 @@ def kline_tdx(code, period, market=None):
     market 传 0/1 时按该市场优先找文件，避免深市 000xxx 被沪市同名指数顶掉。"""
     # 明确指定市场时不能再跨市场同名兜底：000008 在深市是神州高铁、沪市是「综合指数」，
     # sz 文件不存在却退到 sh000008.day，就会用 3500 点的指数 K 配 2 元的个股现价。
-    # 找不到就让上层退回 stockdb / 在线源，而不是拿同名指数的历史。
+    # 找不到就让上层退回在线源，而不是拿同名指数的历史。
     if not _src_on('tdx'):
         return None, None, '通达信离线数据源已停用'
     order = ('sz', 'bj') if market == 0 else (('sh',) if market == 1 else ('sh', 'sz', 'bj'))
@@ -2155,6 +2099,35 @@ _FQ_CACHE = {}          # (sym, period, fq) -> (ts, bars, source)；腾讯对同
 _FQ_TTL = 45.0
 
 
+def _tx_hfq_ok(bars, code, market, kind):
+    """腾讯后复权等比一致性抽检：纯等比复权在无除权区间 hfq/raw 比值恒定；
+    实测 600519 / 601808 该比值逐日漂移（中位 0.16%~0.24%/日，属等差/其他口径），
+    抽检不过就抛错让上层走东财或降级，不把异常后复权当正常结果。"""
+    try:
+        raw = tx_raw_bars(code, market, kind, 160)
+    except Exception:
+        return True
+    rm = {}
+    for b in raw or []:
+        d = str(b.get('d') or '')[:10]
+        c = b.get('c')
+        if d and c and c > 0:
+            rm[d] = c
+    ratios = []
+    for b in bars[-120:]:
+        d = str(b.get('d') or '')[:10]
+        rc = rm.get(d); c = b.get('c')
+        if rc and c:
+            ratios.append(c / rc)
+    if len(ratios) < 20:
+        return True
+    drift = 0
+    for i in range(1, len(ratios)):
+        if ratios[i - 1] and abs(ratios[i] / ratios[i - 1] - 1) > 0.0008:
+            drift += 1
+    return drift <= 4
+
+
 def kline_tx_fq(code, market, period, fq):
     """腾讯复权序列：fq=1 前复权（qfq）/ fq=2 后复权（hfq）。
 
@@ -2199,6 +2172,8 @@ def kline_tx_fq(code, market, period, fq):
         out.append({'d': norm_day(r[0]), 'o': float(r[1]), 'c': float(r[2]),
                     'h': float(r[3]), 'l': float(r[4]), 'v': float(r[5])})
     out = repair_fq_tail(out, code, market, kind, fq)
+    if fq == 2 and out and not _tx_hfq_ok(out, code, market, kind):
+        raise RuntimeError('腾讯后复权等比一致性抽检未通过（非等比口径，已拒绝）')
     return out, '', ('腾讯' + ('前复权' if fqn == 'qfq' else '后复权'))
 
 
@@ -2266,54 +2241,6 @@ def repair_fq_tail(bars, code, market, kind, fq):
     return out
 
 
-def kline_local(code, period):
-    """本机行情库（E:\\chan-kline-app\\数据源）：日/周/月/季/年走「日k」，5/15/30/60 分由「分钟k」聚合。"""
-    if not _src_on('stockdb'):
-        return None, None, '本地行情库数据源已停用'
-    try:
-        if period in ('4', '5', '6', '10', '11'):
-            rows = _sd_rows('日k', code)
-            if not rows:
-                return None, None, '本地行情库取不到 %s 的日线（可能还没同步）' % code
-            day, name = [], ''
-            for r in rows:
-                try:
-                    day.append({'d': _sd_date(r['date'])[:10], 'o': float(r['open']), 'h': float(r['high']),
-                                'l': float(r['low']), 'c': float(r['close']), 'v': float(r.get('volume') or 0)})
-                    name = name or str(r.get('name') or '')
-                except (KeyError, TypeError, ValueError):
-                    continue
-            if not day:
-                return None, None, '本地行情库取不到 %s 的日线' % code
-            day.sort(key=lambda b: b['d'])
-            if period == '4':
-                return day, name, '本地行情库'
-            return agg(day, PERIOD_DAYS[period]), name, '本地行情库(聚合)'
-
-        if period in PERIOD_MIN:
-            mins = PERIOD_MIN[period]
-            if mins == 1:
-                return None, None, '本地行情库没有 1 分钟K，把数据源切到「自动」或「线上」'
-            rows = _sd_rows('分钟k', code)
-            if not rows:
-                return None, None, '本地行情库取不到 %s 的分钟K（可能还没同步）' % code
-            one, name = [], ''
-            for r in rows:
-                try:
-                    one.append({'d': _sd_date(r['date']), 'o': float(r['open']), 'h': float(r['high']),
-                                'l': float(r['low']), 'c': float(r['close']), 'v': float(r.get('volume') or 0)})
-                    name = name or str(r.get('name') or '')
-                except (KeyError, TypeError, ValueError):
-                    continue
-            one.sort(key=lambda b: b['d'])
-            bars = agg_minute(one, mins)
-            if bars:
-                return bars, name, '本地行情库(分钟聚合)'
-            return None, None, '本地行情库取不到 %s 的分钟K' % code
-        return None, None, '本地行情库不支持该周期'
-    except Exception as e:
-        return None, None, '本地行情库取不到 %s 的数据（%s）' % (code, e)
-
 def agg_months(bars, n):
     """把月线按 n 个月一组聚合（季=3、年=12）：开取首、收取末、高低取极值、量累加。
 
@@ -2379,7 +2306,7 @@ def agg(bars, days):
 _NAME_CACHE = {}
 _TXNAME = {'fail': 0, 'ts': 0}   # 腾讯名字接口连续失败次数；超过 2 次暂停，60 秒后自动重试（板块指数 88xxxx 本来就没名字，别让它永久拖垮个股标题）
 
-# 东财快照挂掉时最常见的其实是指数（个股还能从本机库/通达信拿到名字），
+# 东财快照挂掉时最常见的其实是指数（个股还能从通达信拿到名字），
 # 这里兜一张常用指数表，至少别让标题显示成「000001」。
 INDEX_NAMES = {
     '000001': '上证指数', '000002': '上证A指', '000003': '上证B指', '000300': '沪深300',
@@ -2454,50 +2381,50 @@ def kline_online(code, market, period, fq=0):
         except Exception as e:
             return [], '', '新浪/腾讯分钟线都取不到：%s' % e
     if period in ('4', '5', '6'):
-        # 顺序按用户口径：东财 → 新浪 → 腾讯（复权时腾讯能给出真复权序列，
-        # 新浪没有复权接口，所以它排在腾讯之前、取到后标明「不复权」）。
+        # 实测：腾讯复权 ~0.2s 稳定、新浪不复权 ~0.2~0.4s（日线 6000 根）、东财直连 0.1s 即断
+        # （连试三轮约 1.8s 失败），所以自动路由把东财降为兜底。复权先腾讯、东财其次；
+        # 不复权先新浪、东财其次、腾讯兜底。复权取不到时退不复权并带「(不复权)」，由上层统一标降级。
         if fq:
+            try:
+                bars, name, source = kline_tx_fq(code, market, period, fq)
+            except Exception:
+                bars, name, source = [], '', ''
+            if bars:
+                return bars, name, source
             try:
                 bars, name, source = kline_em(code, market, period, fq)
             except Exception:
                 bars, name, source = [], '', ''
-            if not bars:
-                try:
-                    bars, name, source = kline_tx_fq(code, market, period, fq)
-                except Exception:
-                    bars, name, source = [], '', ''
             if bars:
                 return bars, name, source
+        sc = {'4': 240, '5': 1200, '6': 7200}[period]
         try:
-            bars, name, source = kline_em(code, market, period, fq)
+            bars, name, source = kline_sina_daily(code, market, sc)
         except Exception:
             bars, name, source = [], '', ''
-        if not bars and fq:                # 复权取不到时退成不复权，并在来源里写明，别冒充
-            try:
-                bars, name, source = kline_em(code, market, period, 0)
-                if bars:
-                    source = (source or '') + '(不复权)'
-            except Exception:
-                bars, name, source = [], '', ''
-        if not bars:                      # 东财整段拒连时退新浪（scale 240/1200/7200）
-            sc = {'4': 240, '5': 1200, '6': 7200}[period]
-            try:
-                bars, name, source = kline_sina_daily(code, market, sc)
-            except Exception:
-                bars, name, source = [], '', ''
-            if bars and fq:
+        if bars:
+            if fq:
                 source = (source or '') + '(不复权)'
-        if not bars:                      # 新浪也不通，腾讯不复权日/周/月兜底
-            try:
-                kind = {'4': 'day', '5': 'week', '6': 'month'}[period]
-                bars = tx_raw_bars(code, market, kind, 800)
-                if bars:
-                    name, source = '', '腾讯财经'
-                    if fq:
-                        source += '(不复权)'
-            except Exception:
-                bars, name, source = [], '', ''
-        return bars, name, source
+            return bars, name, source
+        try:
+            bars, name, source = kline_em(code, market, period, 0)
+        except Exception:
+            bars, name, source = [], '', ''
+        if bars:
+            if fq:
+                source = (source or '') + '(不复权)'
+            return bars, name, source
+        try:
+            kind = {'4': 'day', '5': 'week', '6': 'month'}[period]
+            bars = tx_raw_bars(code, market, kind, 800)
+            if bars:
+                name, source = '', '腾讯财经'
+                if fq:
+                    source += '(不复权)'
+                return bars, name, source
+        except Exception:
+            pass
+        return [], '', ''
     if period in ('10', '11'):
         if fq:
             m1, src1 = [], ''
@@ -2892,7 +2819,7 @@ def _latest_done_trade_day():
 
 
 def kline_online_pref(code, market, period, fq=0, count=None):
-    """「在线源」这一路：指数优先通达信在线，个股走东财/新浪/腾讯；取不到再互相兜底。
+    """「在线源」这一路：指数优先通达信在线；个股/ETF 走在线源（复权腾讯、不复权新浪，东财兜底）。
     通达信在线放最前是因为它走 TCP 7709、不吃 HTTP 限流且自带复权；个股标准通道已知
     整体故障会白等十几秒，所以个股直接走 HTTP 在线源，需要强制通达信在线时用 dsrc=tonline。
     """
@@ -2954,6 +2881,8 @@ def _kcache_put(k, v):
 
 
 def _get_kline_raw(code, market, period, dsrc, fq=0):
+    if str(dsrc or '').strip().lower() in ('local', 'stockdb'):
+        return None, None, '数据源 stockdb（本地行情库）已移除，请改用「自动」或「通达信离线」'
     if period == 'fs':
         return None, None, '分时请走 /api/trends'
     # 120 分：没有现成的数据源（通达信在线/东财/腾讯都只到 60 分），
@@ -2979,7 +2908,7 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
         name = lookup_name(code, market) or str(code)
         return bars, name, source
     # 通达信独有的标的直接走在线：板块指数 880xxx / 881xxx、期货主连 shf:RBL8、
-    # 国际指数 intl_index:A_IXIC。这些代码本机库和免费在线源都没有，走 auto 链只会白跑一遍。
+    # 国际指数 intl_index:A_IXIC。这些代码免费在线源都没有，走 auto 链只会白跑一遍。
     if _src_on('tonline') and tdxon_avail() and (':' in str(code) or re.match(r'^88\d{4}$', str(code))):
         try:
             bars, src = kline_tdxon(code, market, period, fq)
@@ -2987,13 +2916,11 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
             return None, None, '通达信在线取数失败：%s' % e
         nm = _CAT_NAMES.get(str(code)) or _CAT_NAMES.get(str(code).upper()) or ''
         return bars, (nm or str(code)), src
-    # 000xxx 在沪市是指数、在深市是个股（000001 平安银行 vs 上证指数）。stockdb 的键只有代码、
-    # 没有市场，所以沪市 000xxx 一律不查 stockdb，否则上证指数会被当成平安银行。
-    skip_stockdb = str(market) == '1' and str(code).startswith('000')
-    local_err = None
+    # 历史默认链：通达信离线（本地数据源） → 在线补最新尾部。
+    tdx_err = None
     dsrc_req = dsrc
     if fq and dsrc != 'tonline':
-        # 复权序列只有线上东财 / 腾讯 / 通达信在线给（本机库、通达信离线都是原始成交价），
+        # 复权序列只有线上东财 / 腾讯 / 通达信在线给（通达信离线是原始成交价），
         # 所以请求复权时跳过本机优先链（含 auto）；拿不到再退不复权并标注。
         dsrc = 'online'
     if dsrc == 'tonline':
@@ -3003,19 +2930,19 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
         nm = lookup_name(code, market) or ('%s' % code)
         return bars, nm, src
     if dsrc == 'merge':
-        # 本机库给历史纵深（日线可回到上市日），线上给最新一段（含当日、前复权）。
-        lb, lname, _lsrc = (kline_tdx(code, period, market) if skip_stockdb else kline_local(code, period))
+        # 通达信离线给历史纵深（日线可回到上市日），线上给最新一段（含当日、前复权）。
+        lb, lname, _lsrc = kline_tdx(code, period, market)
         ob, oname, osrc = kline_online(code, market, period, fq)
         bars, how = merge_bars(lb or [], ob or [])
         if not bars:
-            return None, None, '本机库与线上都取不到 %s 的 %s 线' % (code, period)
+            return None, None, '通达信离线与线上都取不到 %s 的 %s 线' % (code, period)
         name = oname or lname or ''
         if not name or name == code:
             name = lookup_name(code, market) or name or code
-        tag = {'merged@': '本机历史+在线', 'local-only': '本机行情库',
-               'online-only': '在线', 'no-overlap': '在线（与本机库无重叠，未拼接）'}
-        label = tag.get(how.split('@')[0], '本机历史+在线')
-        extra = ('（本机 %d＋在线 %d，对齐 %s）' % (len(lb or []), len(ob or []), how.split('@')[1])
+        tag = {'merged@': '通达信离线+在线', 'local-only': '通达信离线',
+               'online-only': '在线', 'no-overlap': '在线（与通达信离线无重叠，未拼接）'}
+        label = tag.get(how.split('@')[0], '通达信离线+在线')
+        extra = ('（离线 %d＋在线 %d，对齐 %s）' % (len(lb or []), len(ob or []), how.split('@')[1])
                  if how.startswith('merged@') else '')
         return bars, name, label + extra
     if dsrc == 'tdx':
@@ -3026,53 +2953,41 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
             if not name or name == code:
                 name = lookup_name(code, market) or code
             return bars, name, source
-        local_err = source
-    if dsrc == 'local':
-        if not _src_on('stockdb'):
-            return None, None, '本地行情库数据源已停用'
-        if skip_stockdb:
-            return None, None, '本机库不存沪市 000xxx（指数），这一张请用「通达信离线」或「自动」'
-        bars, name, source = kline_local(code, period)
+        tdx_err = source
+    elif dsrc == 'auto':
+        # 2026-11-25 口径：历史（两天前）优先通达信离线；
+        # 最近 2 个交易日一律换在线源（指数先通达信在线；复权腾讯、不复权新浪，东财兜底）。
+        # 在线整段取不到时退回旧逻辑（离线 + 落后才补尾），宁可旧不要空。
+        bars, name, source = kline_tdx(code, period, market)
         if bars:
             if not name or name == code:
                 name = lookup_name(code, market) or code
-            return bars, name, source
-        local_err = source
-    elif dsrc == 'auto':
-        # 2026-11-25 口径：历史（两天前）优先通达信离线 → stockdb；
-        # 最近 2 个交易日一律换在线源，顺序「通达信在线 → 东财 → 新浪 → 腾讯」。
-        # 在线整段取不到时退回旧逻辑（本地 + 落后才补尾），宁可旧不要空。
-        for fn in ((kline_tdx,) if skip_stockdb else (kline_tdx, kline_local)):
-            bars, name, source = fn(code, period, market)
-            if bars:
-                if not name or name == code:
-                    name = lookup_name(code, market) or code
-                if period in ('10', '11'):
-                    # 季/年线不切片：通达信在线的标签是季末/财年末（09-30），
-                    # 本地按自然季/年聚合成 12-31，同一根价格也不同（实测差 0.3 元），
-                    # 按日期切会把整段历史乘上一个假比例（实测 ×0.8252）。
-                    # 本地最后一根本来就随日线推进到最新，不需要在线替换。
-                    return bars, name, source
-                _lastd = str((bars[-1] or {}).get('d') or '')[:10]
-                if period in ('4', '5', '6') and _lastd and _lastd >= _latest_done_trade_day():
-                    return bars, name, source
-                ob, oname, osrc = [], '', ''
-                try:
-                    ob, oname, osrc = kline_online_pref(code, market, period, fq, count=_tail_count(period))
-                except Exception as e:
-                    local_err = local_err or ('在线取数失败：%s' % e)
-                if ob:
-                    merged, how = _splice_recent_online(bars, ob, period)
-                    if merged and (str(how).startswith('spliced@') or how == 'online-only'):
-                        return merged, name, '%s + %s(%s, %s)' % (source, _online_tail_label(period), osrc, how)
-                # 在线全挂：保留旧兜底，至少别把本地数据弄丢
-                bars, source = _with_online_tail(bars, source, code, market, period, fq)
+            if period in ('10', '11'):
+                # 季/年线不切片：通达信在线的标签是季末/财年末（09-30），
+                # 本地按自然季/年聚合成 12-31，同一根价格也不同（实测差 0.3 元），
+                # 按日期切会把整段历史乘上一个假比例（实测 ×0.8252）。
+                # 本地最后一根本来就随日线推进到最新，不需要在线替换。
                 return bars, name, source
-            local_err = local_err or source
+            _lastd = str((bars[-1] or {}).get('d') or '')[:10]
+            if period in ('4', '5', '6') and _lastd and _lastd >= _latest_done_trade_day():
+                return bars, name, source
+            ob, oname, osrc = [], '', ''
+            try:
+                ob, oname, osrc = kline_online_pref(code, market, period, fq, count=_tail_count(period))
+            except Exception as e:
+                tdx_err = tdx_err or ('在线取数失败：%s' % e)
+            if ob:
+                merged, how = _splice_recent_online(bars, ob, period)
+                if merged and (str(how).startswith('spliced@') or how == 'online-only'):
+                    return merged, name, '%s + %s(%s, %s)' % (source, _online_tail_label(period), osrc, how)
+            # 在线全挂：保留旧兜底，至少别把本地数据弄丢
+            bars, source = _with_online_tail(bars, source, code, market, period, fq)
+            return bars, name, source
+        tdx_err = tdx_err or source
     if period == 'fs':
         return None, None, '分时请走 /api/trends'
     # 线上取数统一走 kline_online_pref：先试通达信在线（TCP 7709，历史深、自带复权），
-    # 取不到再走 kline_online（内含腾讯 → 东财 → 新浪的退让逻辑）
+    # 取不到再走 kline_online（内含新浪/腾讯优先、东财兜底的退让逻辑）
     if period not in PERIOD_MIN and period not in ('4', '5', '6', '10', '11'):
         return None, None, '不支持的周期：%s' % period
     try:
@@ -3080,12 +2995,12 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
     except Exception as e:
         return None, None, '在线源取数失败：%s' % e
     if not bars:
-        return None, None, local_err or ('取不到 %s 的 %s 线' % (code, period))
+        return None, None, tdx_err or ('取不到 %s 的 %s 线' % (code, period))
     if not name or name == code:
         name = lookup_name(code, market) or code
     if fq and not ('前复权' in (source or '') or '后复权' in (source or '')):
         # 指数没有复权序列（腾讯/东财都不给），线上取到的仍是原始价；
-        # 这时按原模式重走一遍，换来更长的历史与本机库口径，别为了「复权」缩成 800 根，
+        # 这时按原模式重走一遍，换来更长的历史与离线口径，别为了「复权」缩成 800 根，
         # 并在来源里明确标出降级，不冒充复权成功。
         bars, name, source = get_kline(code, market, period, dsrc_req, 0)
         return bars, name, (source or '') + '(复权不可用，降级不复权)'
@@ -3455,7 +3370,9 @@ def _hist_fetch(code, market, period, dsrc, fq, sdt, edt, src_tag=''):
             return got, '东财行业板块', ''
         return [], '', _hist_fail_msg(pn, sdt, edt, _hist_cov_text(bars))
     dsrc = str(dsrc or 'auto').strip().lower()
-    if dsrc not in ('auto', 'local', 'tdx', 'online', 'tonline', 'baostock', 'akshare'):
+    if dsrc in ('local', 'stockdb'):
+        return [], '', '数据源 stockdb（本地行情库）已移除，请改用「自动」或「通达信离线」'
+    if dsrc not in ('auto', 'tdx', 'online', 'tonline', 'baostock', 'akshare'):
         dsrc = 'auto'
     try:
         fq = int(fq or 0)
@@ -3516,50 +3433,36 @@ def _hist_fetch(code, market, period, dsrc, fq, sdt, edt, src_tag=''):
         pad = datetime.timedelta(days=14)
         return (a.date() - sdt.date()) <= pad and (edt.date() - b.date()) <= pad
 
-    if dsrc in ('auto', 'local', 'tdx'):
-        if dsrc == 'local' and not _src_on('stockdb'):
-            return [], '', '本地行情库数据源已停用'
+    if dsrc in ('auto', 'tdx'):
         if dsrc == 'tdx' and not _src_on('tdx'):
             return [], '', '通达信离线数据源已停用'
         if fq == 0:
-            if dsrc in ('auto', 'tdx'):
-                if p in PERIOD_MIN:
-                    try:
-                        hb = kline_tdx_hist(code, p, market)
-                        if hb and consider(hb[0], hb[1]) and near_full(best['bars']):
-                            return best['bars'], best['src'], ''
-                    except _HistTooMany:
-                        raise
-                    except Exception as e:
-                        errs.append('通达信离线历史：%s' % str(e)[:60])
+            if p in PERIOD_MIN:
                 try:
-                    b, _, s = kline_tdx(code, p, market)
-                    if consider(b, s or '通达信日线') and near_full(best['bars']):
+                    hb = kline_tdx_hist(code, p, market)
+                    if hb and consider(hb[0], hb[1]) and near_full(best['bars']):
                         return best['bars'], best['src'], ''
                 except _HistTooMany:
                     raise
                 except Exception as e:
-                    errs.append('通达信离线：%s' % str(e)[:60])
-            if dsrc in ('auto', 'local'):
-                try:
-                    b, _, s = kline_local(code, p)
-                    if consider(b, s) and near_full(best['bars']):
-                        return best['bars'], best['src'], ''
-                except _HistTooMany:
-                    raise
-                except Exception as e:
-                    errs.append('本地行情库：%s' % str(e)[:60])
+                    errs.append('通达信离线历史：%s' % str(e)[:60])
+            try:
+                b, _, s = kline_tdx(code, p, market)
+                if consider(b, s or '通达信日线') and near_full(best['bars']):
+                    return best['bars'], best['src'], ''
+            except _HistTooMany:
+                raise
+            except Exception as e:
+                errs.append('通达信离线：%s' % str(e)[:60])
         else:
             errs.append('本地离线无复权序列')
-        if dsrc in ('local', 'tdx'):
+        if dsrc == 'tdx':
             if best['bars']:
-                hint = ('当前数据源（%s）在所选区间只覆盖 %s，未覆盖 %s ~ %s'
-                        % ('本机行情库' if dsrc == 'local' else '通达信离线',
-                           _hist_cov_text(best['bars']),
+                hint = ('当前数据源（通达信离线）在所选区间只覆盖 %s，未覆盖 %s ~ %s'
+                        % (_hist_cov_text(best['bars']),
                            sdt.strftime('%Y-%m-%d %H:%M'), edt.strftime('%Y-%m-%d %H:%M')))
             else:
-                hint = ('当前数据源（%s）在所选区间没有可用的历史K线'
-                        % ('本机行情库' if dsrc == 'local' else '通达信离线'))
+                hint = '当前数据源（通达信离线）在所选区间没有可用的历史K线'
             if fq:
                 hint += '；本地离线只有不复权数据，请切到「自动」或「在线」后重试'
             else:
@@ -3629,6 +3532,8 @@ _EARLIEST_LOCK = threading.Lock()
 def earliest_kline_time(code, market, period, dsrc='auto', fq=0, src_tag=''):
     """当前标的/周期/数据源下可获取的最早一根K线时间（YYYY-MM-DD[ HH:mm]）。取不到返回空串。"""
     p = str(period)
+    if str(dsrc).lower() in ('local', 'stockdb'):
+        dsrc = 'auto'
     key = (str(code), str(market), p, str(dsrc or 'auto'), int(fq or 0), str(src_tag or ''))
     now = time.time()
     with _EARLIEST_LOCK:
@@ -3646,8 +3551,8 @@ def earliest_kline_time(code, market, period, dsrc='auto', fq=0, src_tag=''):
                 got = kline_tdx_hist(code, p, market)
                 if got and got[0]:
                     bars, source = got[0], got[1]
-            if not bars and str(dsrc).lower() in ('auto', 'tdx', 'local'):
-                got = get_kline(code, market, p, 'tdx' if str(dsrc).lower() in ('auto', 'tdx') else 'local', 0)
+            if not bars and str(dsrc).lower() in ('auto', 'tdx'):
+                got = get_kline(code, market, p, 'tdx', 0)
                 if got and got[0]:
                     bars, source = got[0], got[2] if len(got) > 2 else ''
             if not bars:
@@ -5544,7 +5449,7 @@ _GZIP_CACHE = {}
 
 
 # ---------------- 选股（指数 / 板块 / 个股 + 三个预置策略） ----------------
-# 全部用本机通达信离线日线算，不联网、不依赖 stockdb；
+# 全部用本机通达信离线日线算，不联网；
 # 只读最近 ~120 根，候选池按范围控制（指数 8 个、板块四五百个、个股由页面传自选+持仓）。
 _SCREEN_TTL = 120
 _SCREEN_CACHE = {}
@@ -6220,16 +6125,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(cert_report())
 
         if u.path == '/api/version':
-            # 页面 probeServer() 读的是 v.stockdb：把两个本机源的状态一起塞进去
-            home = STOCKDB_HOME
-            home_ok = os.path.isdir(home)
-            db_ok = os.path.isdir(os.path.join(STOCKDB_DIR, 'data'))
             tdx_ok = os.path.isdir(TDX_HOME)
             return self._send({
                 'build': 'kline-local/2.11', 'app': _app_ver(), 'time': os.path.getmtime(__file__),
-                'stockdb': {'on': home_ok, 'ready': db_ok, 'home': home, 'dir': STOCKDB_DIR,
-                            'why': '' if db_ok else ('本机没找到目录 ' + home if not home_ok
-                                                     else '目录在，但里面没有 stockdb/data，确认 stockdb.exe 已启动并同步过')},
                 'tdx': {'on': tdx_ok, 'home': TDX_HOME},
                 'tdxon': {'on': tdxon_avail(), 'why': '' if tdxon_avail() else '未安装 pytdxdata'},
                 'hf': {'sources': hf_sources(), 'yfinance': hf_pkg('yfinance'),
@@ -6253,14 +6151,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(dict(_disp.status(), ok=True))
 
         if u.path == '/api/sdstate':
-            # 两个本机源的可用性：页面「数据源」浮层按这个显示，别让没探到就直接说「未启用」
-            home = STOCKDB_HOME
+            # 兼容旧调用：只返回本机通达信离线目录状态，不再涉及 stockdb
             tdx = TDX_HOME
-            return self._send({
-                'ok': True, 'home': home, 'dir': STOCKDB_DIR,
-                'enabled': os.path.isdir(os.path.join(STOCKDB_DIR, 'data')),
-                'tdx': tdx, 'tdxOk': os.path.isdir(tdx),
-            })
+            return self._send({'ok': True, 'tdx': tdx, 'tdxOk': os.path.isdir(tdx)})
 
 
 
@@ -6400,7 +6293,7 @@ class Handler(BaseHTTPRequestHandler):
             prev = full_bars[-2]['c'] if len(full_bars) > 1 else last
             change = (last - prev) / prev * 100 if prev else 0
             # 复权口径以「数据实际是什么」为准：来源串里带「前复权/后复权」才算，
-            # 其余（本机库、通达信、新浪、腾讯原始）一律如实报「不复权」。
+            # 其余（通达信、新浪、腾讯原始）一律如实报「不复权」。
             srd = source or ''
             adj = ('后复权' if '后复权' in srd else
                    ('前复权' if '前复权' in srd else '不复权'))

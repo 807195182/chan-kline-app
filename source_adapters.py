@@ -66,7 +66,6 @@ _INFO = {
     },
 }
 _SOURCE_DEF = {
-    'stockdb': ('本地行情库', True, True),
     'tdx': ('通达信离线', True, True),
     'tonline': ('通达信在线', True, True),
     'tx': ('腾讯行情', True, True),
