@@ -97,6 +97,31 @@ UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
 #                              / 4 日 / 5 周 / 6 月 / 10 季 / 11 年
 PERIOD_MIN = {'7': 1, '0': 5, '1': 15, '2': 30, '3': 60, '12': 120}
 FQ_TXT = {0: '不复权', 1: '前复权', 2: '后复权'}      # /api/kline?fq= 的三档
+FQ_DEGRADE_TXT = '(复权不可用，降级不复权)'          # 要求复权但只能给原始价时的统一后缀
+
+
+def _fq_degrade_src(src):
+    """给只能返回不复权价的来源补统一降级标识；已标过或本身就是复权来源则不追加。"""
+    s = str(src or '')
+    if '前复权' in s or '后复权' in s or '降级不复权' in s:
+        return s
+    if s.endswith('(不复权)'):
+        s = s[:-len('(不复权)')]
+    return s + FQ_DEGRADE_TXT
+
+
+def _fq_ratio_guard(bars, hb):
+    """前复权单点缩放的异常保护：末根与倒数第二根 raw/HFQ 比例差 >10% 视为末根异常。"""
+    try:
+        if len(bars) < 2 or len(hb) < 2:
+            return True
+        a = float(bars[-2]['c']) / float(hb[-2]['c'])
+        b = float(bars[-1]['c']) / float(hb[-1]['c'])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return False
+    if not (0.01 < b < 1000):
+        return False
+    return abs(b / a - 1) <= 0.1
 PERIOD_EM = {'4': 101, '5': 102, '6': 103}
 PERIOD_DAYS = {'4': 1, '5': 7, '6': 30, '10': 91, '11': 365}
 # 企业微信推送配置（群机器人 webhook 优先；兼容自建应用字段）
@@ -1271,7 +1296,7 @@ def kline_em(code, market, period, fqt=0):
             continue
         out.append({'d': norm_day(p[0]), 'o': float(p[1]), 'c': float(p[2]),
                     'h': float(p[3]), 'l': float(p[4]), 'v': float(p[5])})
-    return out, data.get('name') or '', '东方财富'
+    return out, data.get('name') or '', '东方财富' + ('后复权' if str(fqt) == '2' else ('前复权' if str(fqt) == '1' else ''))
 
 
 def _sina_kline(code, market, scale, datalen):
@@ -2003,9 +2028,11 @@ def _tdx_hist_path(code, kind, market):
     return None
 
 
-def kline_tdx_hist(code, period, market):
+def kline_tdx_hist(code, period, market, fq=0):
     """从项目离线历史分钟库读取整段历史（不截最近窗口）；7=1分、0=5分，其余分钟周期由 .lc5 聚合。
-    返回 (bars, source)；没有该标的/周期返回 None。"""
+    返回 (bars, source)；没有该标的/周期返回 None。离线文件只有原始价，fq != 0 直接拒绝。"""
+    if fq not in (0, '0', None):
+        return None
     if not _src_on('tdx'):
         return None
     p = str(period)
@@ -2044,9 +2071,12 @@ def _src_on(src):
         return True
 
 
-def kline_tdx(code, period, market=None):
+def kline_tdx(code, period, market=None, fq=0):
     """通达信离线数据：日线给全历史（沪指可回到 1990），分钟线由 .lc1/.lc5 聚合。
-    market 传 0/1 时按该市场优先找文件，避免深市 000xxx 被沪市同名指数顶掉。"""
+    market 传 0/1 时按该市场优先找文件，避免深市 000xxx 被沪市同名指数顶掉。
+    离线文件本身只有不复权原始价，没有 gbbq 因子换算；fq != 0 一律拒绝。"""
+    if fq not in (0, '0', None):
+        return None, None, '通达信离线只有不复权数据（不支持复权）'
     # 明确指定市场时不能再跨市场同名兜底：000008 在深市是神州高铁、沪市是「综合指数」，
     # sz 文件不存在却退到 sh000008.day，就会用 3500 点的指数 K 配 2 元的个股现价。
     # 找不到就让上层退回 stockdb / 在线源，而不是拿同名指数的历史。
@@ -2199,7 +2229,36 @@ def kline_tx_fq(code, market, period, fq):
         out.append({'d': norm_day(r[0]), 'o': float(r[1]), 'c': float(r[2]),
                     'h': float(r[3]), 'l': float(r[4]), 'v': float(r[5])})
     out = repair_fq_tail(out, code, market, kind, fq)
+    if int(fq) == 2 and out:
+        try:
+            raw = tx_raw_bars(code, market, kind, max(60, min(len(out), 800)))
+        except Exception:
+            raw = None
+        if raw and not _tx_hfq_ok(out, raw):
+            # 腾讯 hfq 在无除权区间本应是原始价的固定倍数；比值持续漂移说明序列异常，
+            # 不把它当正常后复权返回，退回原始价并明确标降级。
+            return raw, '', '腾讯财经' + FQ_DEGRADE_TXT
     return out, '', ('腾讯' + ('前复权' if fqn == 'qfq' else '后复权'))
+
+
+def _tx_hfq_ok(bars, raw):
+    """抽检腾讯后复权序列：等比后复权只在除权日跳变，普通交易日 hfq/raw 比值应稳定。"""
+    rmap = {}
+    for b in raw or []:
+        if b.get('d'):
+            rmap[b['d']] = b
+    ratios = []
+    for b in bars or []:
+        r = rmap.get(b.get('d'))
+        if r and (r.get('c') or 0) > 0 and (b.get('c') or 0) > 0:
+            ratios.append(float(b['c']) / float(r['c']))
+    if len(ratios) < 6:
+        return True
+    ratios = ratios[-60:]
+    if not all(0.1 < x < 100 for x in ratios):
+        return False
+    changes = sum(1 for a, b in zip(ratios, ratios[1:]) if a and abs(b / a - 1) > 0.001)
+    return changes <= max(3, int(len(ratios) * 0.25))
 
 
 def tx_raw_bars(code, market, kind, cnt):
@@ -2266,8 +2325,11 @@ def repair_fq_tail(bars, code, market, kind, fq):
     return out
 
 
-def kline_local(code, period):
-    """本机行情库（E:\\chan-kline-app\\数据源）：日/周/月/季/年走「日k」，5/15/30/60 分由「分钟k」聚合。"""
+def kline_local(code, period, fq=0):
+    """本机行情库（E:\\chan-kline-app\\数据源）：日/周/月/季/年走「日k」，5/15/30/60 分由「分钟k」聚合。
+    只读原始价；复权请求一律拒绝，由上层改走带复权序列的在线源。"""
+    if fq not in (0, '0', None):
+        return None, None, '本地行情库只有不复权数据（不支持复权）'
     if not _src_on('stockdb'):
         return None, None, '本地行情库数据源已停用'
     try:
@@ -2804,7 +2866,10 @@ def kline_tdxon(code, market, period, fq=0, count=None):
         bars = agg_months(bars, 3 if str(period) == '10' else 12)
         if not bars:
             return [], '通达信在线没有 %s 的月线，聚不出%s' % (code, '季线' if str(period) == '10' else '年线')
-        return bars, '通达信在线' + ('(不复权)' if not fq else '')
+        if fq:
+            # 季/年线只取月线原始价聚合，没有做复权，明确标降级
+            return bars, '通达信在线' + FQ_DEGRADE_TXT
+        return bars, '通达信在线(不复权)'
     what = _TDXON_PERIOD.get(str(period))
     if not what:
         raise RuntimeError('通达信在线不支持该周期')
@@ -2828,19 +2893,20 @@ def kline_tdxon(code, market, period, fq=0, count=None):
         hb = [_tdxon_bar(b, is_min) for b in (adj or [])]
         if len(hb) != len(bars):
             # 复权序列长度对不上就不硬拼，如实退不复权
-            return bars, '通达信在线(不复权)'
+            return bars, '通达信在线' + FQ_DEGRADE_TXT
         # 指数没有除权除息，通达信给的复权序列与原始价一模一样；这种情况如实标「不复权」，
         # 别让标题写着「前复权」而价格其实一分没动
         if all(abs(hb[i]['c'] - bars[i]['c']) < 1e-6
                for i in (0, len(bars) // 2, len(bars) - 1)):
-            return bars, '通达信在线(不复权)'
+            return bars, '通达信在线' + FQ_DEGRADE_TXT
         if fq == 2:
             for i, b in enumerate(hb):
                 b['d'] = bars[i]['d']; b['v'] = bars[i]['v']; b['a'] = bars[i]['a']
             return hb, '通达信在线·后复权'
         k = (bars[-1]['c'] / hb[-1]['c']) if hb[-1]['c'] else 0
-        if not k:
-            return bars, '通达信在线(不复权)'
+        if not k or not (0.01 < k < 1000) or not _fq_ratio_guard(bars, hb):
+            # 前复权靠末根 raw/HFQ 定点缩放；末根异常或比例跳变超阈值时宁可不复权
+            return bars, '通达信在线' + FQ_DEGRADE_TXT
         out = []
         for i, b in enumerate(hb):
             out.append({'d': bars[i]['d'],
@@ -2848,6 +2914,8 @@ def kline_tdxon(code, market, period, fq=0, count=None):
                         'l': round(b['l'] * k, 3), 'c': round(b['c'] * k, 3),
                         'v': bars[i]['v'], 'a': bars[i]['a']})
         return out, '通达信在线·前复权'
+    if fq and is_index:
+        return bars, '通达信在线' + FQ_DEGRADE_TXT
     return bars, '通达信在线'
 
 
@@ -3001,6 +3069,8 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
             return None, None, '通达信在线数据源已停用'
         bars, src = kline_tdxon(code, market, period, fq)
         nm = lookup_name(code, market) or ('%s' % code)
+        if fq and bars and not ('前复权' in (src or '') or '后复权' in (src or '')):
+            src = _fq_degrade_src(src)
         return bars, nm, src
     if dsrc == 'merge':
         # 本机库给历史纵深（日线可回到上市日），线上给最新一段（含当日、前复权）。
@@ -3346,7 +3416,7 @@ def _tdxon_fq_by_map(bars, hb, fq, base):
     for b in bars:
         h = hmap.get(str(b.get('d') or '')[:10])
         if not h:
-            return bars, base + '(不复权)'
+            return bars, base + FQ_DEGRADE_TXT
         pairs.append((b, h))
     if fq == 2:
         out = [{'d': b['d'], 'o': h['o'], 'h': h['h'], 'l': h['l'], 'c': h['c'],
@@ -3354,8 +3424,8 @@ def _tdxon_fq_by_map(bars, hb, fq, base):
         return out, base + '·后复权'
     lc, lh = (bars[-1].get('c') or 0), (pairs[-1][1].get('c') or 0)
     k = (lc / lh) if lh else 0
-    if not k or not (0.01 < k < 1000):
-        return bars, base + '(不复权)'
+    if not k or not (0.01 < k < 1000) or not _fq_ratio_guard(bars, [h for _, h in pairs]):
+        return bars, base + FQ_DEGRADE_TXT
     out = [{'d': b['d'], 'o': h['o'] * k, 'h': h['h'] * k, 'l': h['l'] * k, 'c': h['c'] * k,
             'v': b.get('v', 0), 'a': b.get('a', 0)} for b, h in pairs]
     return out, base + '·前复权'
@@ -3488,11 +3558,7 @@ def _hist_fetch(code, market, period, dsrc, fq, sdt, edt, src_tag=''):
         s0 = str(src or '')
         if '不复权' in s0:
             return False
-        if fq == 1 and '后复权' in s0:
-            return False
-        if fq == 2 and '前复权' in s0:
-            return False
-        return True
+        return ('前复权' in s0) if fq == 1 else ('后复权' in s0)
 
     def consider(bars, src):
         got = _hist_filter(bars, sdt, edt)

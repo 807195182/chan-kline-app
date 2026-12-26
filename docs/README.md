@@ -51,6 +51,7 @@
   - 已有证书检查/跳过：`python tools/make_cert.py`。
 - Tailscale 真证书：`tools/renew-cert.bat`（服务启动时自动执行；通过 `tailscale cert` 更新 `tools/certs/tailscale.crt/.key`，失败时保留旧证书并回退到本地 CA 证书）。
 - 证书私钥、`tools/wecom.json`、`tools/dispatcher.json`、`tools/datasources.json`、`tools/phone_url.txt` 等均不入库，不要外发。
+- 复权口径：stockdb 复权因子与通达信在线 HFQ 为等比累计因子；腾讯前复权对现金分红呈等差，其 hfq 返回前会做等比一致性抽检。离线 `.day/.lc1/.lc5` 与本机库只读原始不复权价，复权请求统一走在线源，取不到时来源标 `(复权不可用，降级不复权)`。
 
 ## 构建与测试
 
