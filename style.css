@@ -3797,3 +3797,190 @@ body.training-on #qside{visibility:hidden}
   .src-pop{width:min(340px,calc(100vw - 12px));padding:8px 9px}
   .src-pop .sp-card-acts button{flex:1 1 auto;text-align:center}
 }
+
+/* ===== 手机横屏模式（body.ls-mode + is-mobile-ui） =====
+   仅手机端显示主图右下角「横屏」按钮；桌面不渲染（隐藏），桌面布局/全屏按钮不变。
+   横屏模式不复制面板：直接在现有 .app/.side/.main/.chartwrap/.qside/.toolbar/#boxShell 上
+   组成「左行情列表 + 中间主图/指标 + 右侧盘口 + 底部指标栏与图例/日志/持仓/选股页签」三栏工作台。 */
+.chart-ls{display:none!important}
+body.is-mobile-ui .chart-ls{display:flex!important}
+body.is-mobile-ui .chart-fs.chart-ls{width:30px;height:30px;right:92px;bottom:26px}
+@media (max-width:430px){
+  body.is-mobile-ui .chart-fs.chart-ls{width:26px;height:26px;right:84px;bottom:22px}
+}
+.chart-main.pfs .chart-fs.chart-ls{right:46px!important;bottom:14px!important}
+.chart-main:fullscreen .chart-fs.chart-ls,.chart-main:-webkit-full-screen .chart-fs.chart-ls{right:46px!important;bottom:14px!important}
+
+html.ls-on,html.ls-on body{height:100%!important;min-height:0!important;overflow:hidden!important;overscroll-behavior:none!important}
+html.ls-on body.ls-mode{padding:0!important;height:100%!important;min-height:0!important}
+html.ls-on body.ls-mode .app{
+  display:flex!important;flex-direction:row!important;align-items:stretch!important;
+  height:100dvh!important;min-height:0!important;max-height:100dvh!important;width:100%!important;
+  overflow:hidden!important;box-sizing:border-box!important;gap:0!important;
+  padding:max(env(safe-area-inset-top),3px) max(env(safe-area-inset-right),4px) max(env(safe-area-inset-bottom),3px) max(env(safe-area-inset-left),4px)!important;
+}
+html.ls-on body.ls-mode .split-v,
+html.ls-on body.ls-mode .split-v2,
+html.ls-on body.ls-mode .split-h{display:none!important}
+
+/* 左侧行情列表：整列高度、内部滚动、☰ 可收起 */
+html.ls-on body.ls-mode .side{
+  flex:0 0 clamp(148px,23vw,218px)!important;width:auto!important;max-width:none!important;
+  height:100%!important;max-height:none!important;min-height:0!important;overflow:hidden!important;
+  display:flex!important;flex-direction:column!important;border-right:1px solid var(--line)!important;border-bottom:0!important;
+}
+html.ls-on body.ls-mode .app.side-collapsed .side{display:none!important}
+html.ls-on body.ls-mode .side-head{display:none!important}
+html.ls-on body.ls-mode .side .watchlist{display:flex!important;flex-direction:column!important;height:100%!important;min-height:0!important;overflow:hidden!important;flex:1 1 auto!important}
+html.ls-on body.ls-mode .side .wl-head{padding:3px 5px!important;min-height:30px!important;gap:4px!important;flex:none!important}
+html.ls-on body.ls-mode .wl-title{font-size:11px!important}
+html.ls-on body.ls-mode .wl-search{height:24px!important;min-height:24px!important;font-size:10.5px!important;padding:0 6px!important;min-width:54px!important}
+html.ls-on body.ls-mode .wl-tabs{max-height:54px!important;flex:none!important;margin-bottom:3px!important}
+html.ls-on body.ls-mode .wl-tab{font-size:10px!important;padding:4px 6px!important}
+html.ls-on body.ls-mode .wl-cols{flex:1 1 auto!important;min-height:0!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;touch-action:pan-y!important;padding:0 4px 6px!important}
+html.ls-on body.ls-mode .wl-item{font-size:11px!important;padding:4px 6px!important;min-height:30px!important;gap:4px!important}
+html.ls-on body.ls-mode .wl-head #sideToggle,
+html.ls-on body.ls-mode .titlebar #sideToggle{display:inline-flex!important}
+
+/* 主区：顶栏 / 周期 / 图表+盘口 / 底部指标与面板 */
+html.ls-on body.ls-mode .main{
+  flex:1 1 auto!important;min-width:0!important;min-height:0!important;height:100%!important;
+  display:flex!important;flex-direction:column!important;overflow:hidden!important;background:var(--bg)!important;
+}
+html.ls-on body.ls-mode .topbar{
+  flex:none!important;display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;
+  align-items:center!important;gap:6px!important;min-height:32px!important;max-height:36px!important;
+  padding:2px 6px!important;row-gap:0!important;border-bottom:1px solid var(--line)!important;
+}
+html.ls-on body.ls-mode .titlebar{flex:1 1 auto!important;min-width:0!important;min-height:0!important;gap:4px!important;align-items:center!important}
+html.ls-on body.ls-mode .title-left{gap:4px!important;min-width:0!important}
+html.ls-on body.ls-mode .title-left #favBtn{width:22px!important;min-width:22px!important;height:22px!important;min-height:22px!important;font-size:12px!important}
+html.ls-on body.ls-mode .title-name{min-width:0!important;overflow:hidden}
+html.ls-on body.ls-mode .name{font-size:12.5px!important;line-height:1.2!important}
+html.ls-on body.ls-mode .code{font-size:9px!important;margin-left:3px!important}
+html.ls-on body.ls-mode .quote{gap:4px!important;align-items:baseline!important;flex:none!important}
+html.ls-on body.ls-mode .quote .price{font-size:16px!important;line-height:1.1!important}
+html.ls-on body.ls-mode .quote .chg{font-size:10px!important}
+html.ls-on body.ls-mode .top-actions{
+  flex:0 1 auto!important;min-width:0!important;max-width:64%!important;flex-wrap:nowrap!important;
+  overflow-x:auto!important;overflow-y:hidden!important;gap:3px!important;padding:0!important;
+  justify-content:flex-end!important;scrollbar-width:none!important;
+}
+html.ls-on body.ls-mode .top-actions::-webkit-scrollbar{display:none!important}
+html.ls-on body.ls-mode .top-actions > *{
+  flex:0 0 auto!important;width:auto!important;min-width:0!important;
+  height:24px!important;min-height:24px!important;padding:0 6px!important;font-size:10px!important;line-height:1!important;white-space:nowrap!important;
+}
+html.ls-on body.ls-mode .top-actions #range{display:none!important}
+html.ls-on body.ls-mode .periods{
+  flex:none!important;height:30px!important;min-height:30px!important;max-height:30px!important;
+  padding:2px 6px!important;display:flex!important;flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;
+  gap:3px!important;border-bottom:1px solid var(--line)!important;scrollbar-width:none!important;
+}
+html.ls-on body.ls-mode .periods::-webkit-scrollbar{display:none!important}
+html.ls-on body.ls-mode .periods button{
+  flex:0 0 auto!important;width:auto!important;height:24px!important;min-height:24px!important;
+  padding:0 7px!important;font-size:10.5px!important;
+}
+html.ls-on body.ls-mode .multi-counts{padding:2px 6px!important;gap:4px!important}
+html.ls-on body.ls-mode .multi-counts button{padding:3px 7px!important;font-size:10px!important}
+
+/* 中：主图 + 右侧盘口（现有 .chartwrap 直接横排） */
+html.ls-on body.ls-mode:not(.multi-on) .chartwrap{
+  flex:1 1 auto!important;height:auto!important;min-height:112px!important;max-height:none!important;
+  display:flex!important;flex-direction:row!important;overflow:hidden!important;position:relative!important;
+  border-bottom:1px solid var(--line)!important;
+}
+html.ls-on body.ls-mode .chart-main{
+  flex:1 1 auto!important;min-width:0!important;min-height:0!important;height:100%!important;
+  padding-top:22px!important;box-sizing:border-box!important;
+}
+html.ls-on body.ls-mode .chart-main .chart-fs{right:58px!important;bottom:8px!important;width:26px!important;height:26px!important;min-height:0!important}
+html.ls-on body.ls-mode .chart-main .chart-fs.chart-ls{right:88px!important;bottom:8px!important;width:26px!important;height:26px!important}
+html.ls-on body.ls-mode .qside{
+  display:flex!important;flex:0 0 clamp(148px,23vw,220px)!important;width:auto!important;
+  height:100%!important;min-height:0!important;overflow:hidden!important;
+  border-left:1px solid var(--line)!important;background:var(--c2)!important;
+}
+html.ls-on body.ls-mode .app.qs-collapsed .qside{display:none!important}
+html.ls-on body.ls-mode .qs-head{padding:3px 5px!important;min-height:26px!important;flex:none!important}
+html.ls-on body.ls-mode .qs-title{font-size:10.5px!important}
+html.ls-on body.ls-mode .qs-time{display:none!important}
+html.ls-on body.ls-mode .qs-body{flex:1 1 auto!important;min-height:0!important;display:flex!important;flex-direction:column!important;overflow:hidden!important}
+html.ls-on body.ls-mode .book{flex:none!important;padding:2px 4px 3px!important}
+html.ls-on body.ls-mode .book-row{grid-template-columns:18px 1fr 1fr 1.15fr!important;gap:2px!important;font-size:9.5px!important;padding:1px 2px!important}
+html.ls-on body.ls-mode .book-mid{font-size:9px!important;margin:2px 1px!important}
+html.ls-on body.ls-mode .book-mid b{font-size:11px!important}
+html.ls-on body.ls-mode .tick-head{font-size:9px!important;padding:3px 3px 2px!important;flex:none!important}
+html.ls-on body.ls-mode .ticks{flex:1 1 auto!important;min-height:0!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;touch-action:pan-y!important;padding:0 2px 4px!important}
+html.ls-on body.ls-mode .tick-row{font-size:9px!important;gap:1px!important;padding:1px 1px!important}
+
+/* 底：指标栏（整行横滑）+ 图例/日志/持仓/选股页签（复用现有 dock 面板） */
+html.ls-on body.ls-mode .toolbar{
+  flex:none!important;display:flex!important;flex-direction:column!important;gap:0!important;
+  min-height:0!important;max-height:46dvh!important;overflow:hidden!important;padding:0!important;
+  border-top:0!important;background:var(--bg)!important;
+}
+html.ls-on body.ls-mode .toolbar > .tb-row{
+  flex:none!important;min-height:28px!important;height:28px!important;padding:2px 6px!important;gap:4px!important;
+  flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;white-space:nowrap!important;
+  background:var(--bg)!important;position:static!important;border:0!important;scrollbar-width:none!important;
+}
+html.ls-on body.ls-mode .toolbar > .tb-row::-webkit-scrollbar{display:none!important}
+html.ls-on body.ls-mode .toolbar .legend-btn,
+html.ls-on body.ls-mode .toolbar .ind-btn,
+html.ls-on body.ls-mode .toolbar .subbtns button,
+html.ls-on body.ls-mode .toolbar .rangebtns button,
+html.ls-on body.ls-mode .toolbar .plan-btn{
+  height:24px!important;min-height:24px!important;padding:0 6px!important;font-size:10px!important;flex:0 0 auto!important;
+}
+html.ls-on body.ls-mode .toolbar .hint{display:none!important}
+html.ls-on body.ls-mode #boxShell{
+  position:static!important;display:flex!important;flex-direction:column!important;
+  flex:0 1 auto!important;min-height:0!important;max-height:none!important;width:100%!important;
+  padding:0!important;margin:0!important;border:0!important;border-radius:0!important;background:transparent!important;
+}
+html.ls-on body.ls-mode #boxShell .box-shell-h{
+  position:static!important;left:auto!important;right:auto!important;bottom:auto!important;
+  flex:none!important;height:30px!important;min-height:30px!important;max-height:30px!important;
+  border:0!important;border-top:1px solid var(--line)!important;border-radius:0!important;
+  background:var(--c4)!important;z-index:auto!important;padding:0 6px!important;
+}
+html.ls-on body.ls-mode #boxShell .dock-tabs{overflow-x:auto!important;flex-wrap:nowrap!important;scrollbar-width:none!important}
+html.ls-on body.ls-mode #boxShell .dock-tabs::-webkit-scrollbar{display:none!important}
+html.ls-on body.ls-mode #boxShell .dock-tab{height:22px!important;font-size:10.5px!important;padding:0 9px!important}
+html.ls-on body.ls-mode #boxShell .dock-resize{display:none!important}
+html.ls-on body.ls-mode #boxShell .box-grid{
+  display:block!important;flex:0 1 auto!important;min-height:0!important;height:auto!important;
+  max-height:clamp(90px,28dvh,190px)!important;overflow-y:auto!important;overflow-x:hidden!important;
+  overscroll-behavior:contain!important;-webkit-overflow-scrolling:touch!important;touch-action:auto!important;
+  padding:0 4px 4px!important;scroll-padding-bottom:0!important;
+}
+html.ls-on body.ls-mode #boxShell:not(.dock-open) .box-grid,
+html.ls-on body.ls-mode #boxShell:not(.dock-open) .dock-resize{display:none!important}
+html.ls-on body.ls-mode #boxShell .box-grid::after{display:none!important}
+html.ls-on body.ls-mode #boxShell .box-grid > .dock-on{display:block!important}
+html.ls-on body.ls-mode #boxShell #boxGrid > .tb-box > .tb-box-body,
+html.ls-on body.ls-mode #boxShell #boxGrid > .logbar > .logbar-body{max-height:none!important;height:auto!important;overflow:visible!important}
+html.ls-on body.ls-mode #boxShell .box-grid > .tb-box,
+html.ls-on body.ls-mode #boxShell .box-grid > .logbar{max-height:none!important}
+html.ls-on body.ls-mode .dock-hside,
+html.ls-on body.ls-mode .dock-sbar{display:none!important}
+
+html.ls-on body.ls-mode.multi-on .chartwrap{display:none!important}
+html.ls-on body.ls-mode.multi-on .multi-host{display:flex!important;flex:1 1 auto!important;min-height:0!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch}
+html.ls-on body.ls-mode.multi-on .multi-counts{flex:none!important;overflow-x:auto!important;flex-wrap:nowrap!important}
+
+/* 兜底：浏览器拒绝方向锁定、屏幕仍竖屏时，把工作台整体顺时针旋转 90° 呈现宽屏横屏布局 */
+@media (orientation: portrait){
+  html.ls-on body.ls-mode{width:100vw!important;height:100vh!important;overflow:hidden!important}
+  html.ls-on body.ls-mode .app{
+    position:fixed!important;left:0!important;top:0!important;
+    width:100vh!important;height:100vw!important;max-height:none!important;
+    width:100dvh!important;height:100dvw!important;
+    transform:rotate(90deg) translateY(-100%)!important;transform-origin:top left!important;
+    padding:max(env(safe-area-inset-left),5px) max(env(safe-area-inset-top),8px) max(env(safe-area-inset-left),5px) max(env(safe-area-inset-bottom),8px)!important;
+  }
+  html.ls-on body.ls-mode #boxShell .box-grid{max-height:clamp(90px,28vw,190px)!important}
+  html.ls-on body.ls-mode .toolbar{max-height:46vw!important}
+}
