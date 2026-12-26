@@ -248,6 +248,25 @@
   tcApply(tcPref(), false);
   const $ = id => document.getElementById(id);
   const cv = $('cv'), ctx = themeCtx(cv.getContext('2d'));
+  // 横屏兜底（浏览器拒绝方向锁定、仍竖屏）时 .app 整体 rotate(90deg)：
+  // 指针事件/画布矩形统一换算回未旋转的工作台坐标，保证拖动/缩放/长按/点击都落在手指下的 K 线上
+  function _lsRotated() {
+    try { return document.documentElement.classList.contains('ls-on') && window.innerWidth < window.innerHeight; } catch (e) { return false; }
+  }
+  function _pt(e) {
+    if (!_lsRotated()) return { x: e.clientX, y: e.clientY };
+    const app = document.getElementById('app');
+    const H = app ? app.clientHeight : 0;
+    return { x: e.clientY, y: H - e.clientX };
+  }
+  function _cvRect() {
+    const r = cv.getBoundingClientRect();
+    if (!_lsRotated()) return r;
+    const app = document.getElementById('app');
+    const H = app ? app.clientHeight : 0;
+    const left = r.top, top = H - r.left - r.width, width = r.height, height = r.width;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  }
   // 主图注释命中框：包装本实例的 fillText，把每帧画到主图上的文字连同屏幕包围盒
   // 登记进 textTags，供长按 / 鼠标悬停时反查「这行缩写到底在说什么」。
   // 主题映射是 themeCtx() 装在同一个实例上的三个属性访问器，与这里挂的 fillText 互不干扰。
@@ -968,7 +987,11 @@
     // 要扣掉上下 padding，否则 buffer 比 CSS 尺寸高 26px，图会整体错位/被按钮压住。
     const pcs = getComputedStyle(host);
     const padV = (parseFloat(pcs.paddingTop) || 0) + (parseFloat(pcs.paddingBottom) || 0);
-    const nw = Math.max(1, r.width), nh = Math.max(1, r.height - padV);
+    // 方向锁定失败时 .app 整体 rotate(90deg)（竖屏兜底），boundingRect 宽高会互换；此时按布局盒尺寸算
+    const lsRot = document.documentElement.classList.contains('ls-on') && window.innerWidth < window.innerHeight;
+    const rw = lsRot ? host.clientWidth : r.width;
+    const rh = lsRot ? host.clientHeight : r.height;
+    const nw = Math.max(1, rw), nh = Math.max(1, rh - padV);
     W = nw; H = nh;
     if (cv.style.height) { cv.style.height = ''; cv.style.width = ''; }
     dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -998,7 +1021,7 @@
   window.addEventListener('resize', resizeSoon);
   // 从窄屏拖到宽屏时，把「收起侧栏」这个只在窄屏成立的状态清掉
   window.addEventListener('resize', () => {
-    if (window.innerWidth >= 901 && $('app').classList.contains('side-collapsed')) {
+    if (window.innerWidth >= 901 && !document.body.classList.contains('ls-mode') && $('app').classList.contains('side-collapsed')) {
       $('app').classList.remove('side-collapsed');
       resizeSoon();
     }
@@ -3373,7 +3396,7 @@ function sanitizeBars(arr) {
       // 记账的 W/H 与画布实际 CSS 尺寸不一致：父容器在「切标签 / 停靠高度变化 / 竖屏旋转」
       // 之后改过大小却没有派发 resize（部分安卓 WebView 如此），这里补一次重测。
       try {
-        const cr = cv.getBoundingClientRect();
+        const cr = _cvRect();
         if (cr.width >= 2 && cr.height >= 2 &&
             (Math.abs(cr.width - W) > 1.5 || Math.abs(cr.height - H) > 1.5)) {
           const now2 = Date.now();
@@ -10366,7 +10389,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     if (!total) return;
     // 先读后写：rect 在写 innerHTML 之前量，此时布局是干净的，读一次几乎不要钱；
     // 反过来（先写再读）每帧都会触发一次强制同步布局。
-    const rect = cv.getBoundingClientRect();
+    const rect = _cvRect();
     const idx = barIndexAtX(x);
     const b = bars[idx];
     if (!b) return;
@@ -10452,7 +10475,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     el.style.maxHeight = '';
     el.classList.add('show');
     if (kiChanged || !_kiW) { _kiW = el.offsetWidth; _kiH = el.offsetHeight; }
-    const vw = window.innerWidth, vh = window.innerHeight;
+    const _lsRot = _lsRotated();
+    const vw = _lsRot ? window.innerHeight : window.innerWidth, vh = _lsRot ? window.innerWidth : window.innerHeight;
     // 比屏幕还高（小屏 + 长读数）：限高 + 内部滚动，钉住时开放 pointer-events 才能滑
     if (_kiH > vh - 12) {
       el.style.maxHeight = (vh - 12) + 'px';
@@ -10513,23 +10537,24 @@ const ms = merged[sa.i], me = merged[eb.i];
   }
 
   cv.addEventListener('pointerdown', e => {
+    const pt = _pt(e);
     dayZoom = false;                   // 用户自己动了图就不再自动回到当天
     if (errState && !total) { errState = null; load(lastCode); return; }
     stopGlide();                         // 新按压立刻打断惯性，否则会「抢」手指
     cv.setPointerCapture(e.pointerId);
     if (e.pointerType === 'mouse') { hideKInfo(); hideCross(); }
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pointers.set(e.pointerId, { x: pt.x, y: pt.y });
     if (pointers.size === 1) {
       // axis 留空：首帧移动后再锁定「平移 / 缩放」，避免斜向拖动时两者打架
       dragStart = {
-        x: e.clientX, y: e.clientY, viewStart: view.start, count: view.count,
-        axis: null, vx: 0, lx: e.clientX, lt: e.timeStamp || performance.now(),
+        x: pt.x, y: pt.y, viewStart: view.start, count: view.count,
+        axis: null, vx: 0, lx: pt.x, lt: e.timeStamp || performance.now(),
       };
       pinchStart = null;
       lpTriggered = false;
       clearTimeout(lpTimer);
-      const rect = cv.getBoundingClientRect();
-      const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+      const rect = _cvRect();
+      const cx = pt.x - rect.left, cy = pt.y - rect.top;
       lpTimer = setTimeout(() => {
         lpTimer = null; lpTriggered = true;
         // 轻微震动告知「已进入看 K 线模式」（Android 有效，iOS 静默忽略）
@@ -10555,15 +10580,16 @@ const ms = merged[sa.i], me = merged[eb.i];
   cv.addEventListener('contextmenu', e => e.preventDefault());
 
   cv.addEventListener('pointermove', e => {
+    const pt = _pt(e);
     if (!pointers.has(e.pointerId)) return;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pointers.set(e.pointerId, { x: pt.x, y: pt.y });
     // 手指明显移动即视为拖拽，取消/关闭长按信息；
     // 但长按浮层已经弹出时改为「移动光标」——浮层跟着手指换 K 线看，不平移也不缩放。
     // 触屏统一 12px 容差：微抖既不算平移/缩放，也不算拖拽；轻点也能落在标记的扩大热区内。
     // 一旦长按已触发，容差归零——这时任何移动都是「跟着手指看 K 线」，
     // 不该再走平移/缩放，否则用户会觉得卡片时有时无、图还乱动。
     if (dragStart) {
-      const moved = Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y);
+      const moved = Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y);
       if (lpTriggered) dragStart.follow = true;
       else if (moved > (e.pointerType === 'mouse' ? 6 : 12)) { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }
     }
@@ -10571,8 +10597,8 @@ const ms = merged[sa.i], me = merged[eb.i];
       const now = e.timeStamp || performance.now();
       if (now - (dragStart.ft || 0) > 55) {    // 浮层每次都要重排 DOM，60fps 全量刷新会卡手
         dragStart.ft = now;
-        const rect = cv.getBoundingClientRect();
-        const fx = e.clientX - rect.left, fy = e.clientY - rect.top;
+        const rect = _cvRect();
+        const fx = pt.x - rect.left, fy = pt.y - rect.top;
         showKInfo(fx, fy, true);
         updateCross(fx, fy);                   // 十字线跟着走，和桌面悬停一致
       }
@@ -10580,8 +10606,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     }
     const plotW = W - AXIS_W;
     if (pointers.size === 1 && dragStart) {
-      const dx = e.clientX - dragStart.x;
-      const dy = e.clientY - dragStart.y;
+      const dx = pt.x - dragStart.x;
+      const dy = pt.y - dragStart.y;
       // 主方向锁定：鼠标超过 6px、触屏超过 12px 才判定，且整段手势内不再切换。
       // 竖屏手机宽高接近，斜向拖动若不锁定，会一边平移一边缩放，画面乱抖。
       if (!dragStart.axis) {
@@ -10598,9 +10624,9 @@ const ms = merged[sa.i], me = merged[eb.i];
         // 速度采样（指数平滑，抑制单帧毛刺），抬手后交给 startGlide() 继续滑
         const now = e.timeStamp || performance.now();
         const dt = Math.max(1, now - dragStart.lt);
-        const inst = (e.clientX - dragStart.lx) / dt;
+        const inst = (pt.x - dragStart.lx) / dt;
         dragStart.vx = dragStart.vx * 0.7 + inst * 0.3;
-        dragStart.lx = e.clientX; dragStart.lt = now;
+        dragStart.lx = pt.x; dragStart.lt = now;
         // 拖拽每帧都会触发 pointermove：这里同步 draw() 会在万根 K 线上把主线程压满
         // （120Hz 的鼠标/触摸事件 → 每秒 120 次全量重绘）。统一走 drawSoon() 合帧。
         clampView(); drawSoon();
@@ -10610,7 +10636,7 @@ const ms = merged[sa.i], me = merged[eb.i];
         if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
         const mult = Math.pow(1.0045, -dy);
         const target = Math.max(Math.min(total, 12), Math.min(total, dragStart.count * mult));
-        const rect = cv.getBoundingClientRect();
+        const rect = _cvRect();
         const axRatio = Math.max(0, Math.min(1, (dragStart.x - rect.left) / plotW));
         const anchorIdx = dragStart.viewStart + axRatio * dragStart.count;
         view.count = target;
@@ -10622,7 +10648,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (plotW <= 0) return;
       const [a, b] = [...pointers.values()];
       const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      const rect = cv.getBoundingClientRect();
+      const rect = _cvRect();
       const midX = (a.x + b.x) / 2 - rect.left;
       const ratio = Math.max(0.15, Math.min(6, pinchStart.dist / Math.max(1, dist)));
       const target = Math.max(Math.min(total, 12), Math.min(total, pinchStart.count * ratio));
@@ -10637,6 +10663,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   });
 
   function endPointer(e, cancelled) {
+    const pt = _pt(e);
     clearTimeout(lpTimer); lpTimer = null;
     const wasLp = lpTriggered; lpTriggered = false;
     // 长按触发的浮层松手后钉住不关：手机上手指一抬就 hide 的话根本来不及读。
@@ -10652,18 +10679,18 @@ const ms = merged[sa.i], me = merged[eb.i];
     if (pointers.size === 0) {
       // 平移惯性：拖动够远、抬手够快才继续滑一段。长按浮层、缩放、轻点都不触发。
       if (!wasLp && dragStart && dragStart.axis === 'x'
-          && Math.abs(e.clientX - dragStart.x) > 12 && Math.abs(dragStart.vx) > 0.16) {
+          && Math.abs(pt.x - dragStart.x) > 12 && Math.abs(dragStart.vx) > 0.16) {
         startGlide(dragStart.vx);
       }
-      if (!wasLp && dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y)
+      if (!wasLp && dragStart && Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y)
           < (e.pointerType === 'mouse' ? 8 : 12)) {
         const now = Date.now();
         if (now - lastTap < 300) { setDefaultRange(); lastTap = 0; hideKInfo(); }
         else {
           lastTap = now;
           // 轻点即出信息卡：手机钉住，桌面点击也保持展开（后续悬停可继续更新）；双击仍复位视口
-          const rect = cv.getBoundingClientRect();
-          try { showKInfo(e.clientX - rect.left, e.clientY - rect.top, e.pointerType !== 'mouse'); } catch (err) {}
+          const rect = _cvRect();
+          try { showKInfo(pt.x - rect.left, pt.y - rect.top, e.pointerType !== 'mouse'); } catch (err) {}
         }
       }
       dragStart = null; pinchStart = null;
@@ -10693,7 +10720,8 @@ const ms = merged[sa.i], me = merged[eb.i];
   cv.addEventListener('wheel', e => {
     dayZoom = false;                   // 同上：手动缩放后不抢用户的视图
     e.preventDefault();
-    zoomAt(e.deltaY > 0 ? 1.12 : 0.89, e.clientX - cv.getBoundingClientRect().left);
+    const pt = _pt(e);
+    zoomAt(e.deltaY > 0 ? 1.12 : 0.89, pt.x - _cvRect().left);
   }, { passive: false });
 
   // 桌面端：鼠标悬停是完整十字光标（竖线贯穿全高 + 横线只走主图 + 右轴价格 + 底轴时间），
@@ -10888,12 +10916,13 @@ const ms = merged[sa.i], me = merged[eb.i];
   let _hoverRaf = 0, _hoverPt = null;
   cv.addEventListener('pointermove', e => {
     if (e.pointerType !== 'mouse' || pointers.size > 0) return;
-    _hoverPt = { x: e.clientX, y: e.clientY };
+    const _p = _pt(e);
+    _hoverPt = { x: _p.x, y: _p.y };
     if (_hoverRaf) return;
     _hoverRaf = requestAnimationFrame(() => {
       _hoverRaf = 0;
       const p = _hoverPt; if (!p) return;
-      const rect = cv.getBoundingClientRect();
+      const rect = _cvRect();
       const x = p.x - rect.left, y = p.y - rect.top;
       if (x < 0 || x > rect.width || y < 0 || y > rect.height) {
         clearLocalSync(true); hideCross(); hideKInfo(); return;
@@ -25239,6 +25268,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     const onStart = e => {
       cancelFling();
       active = false; moving = false;
+      // 横屏工作台里 #boxGrid 走原生纵向滚动，脚本不再接管（否则与原生滚动叠加）
+      if (document.body.classList.contains('ls-mode')) return;
       if (!e.touches || e.touches.length !== 1) return;
       const t = e.touches[0];
       if (skipTarget(e.target) || !inRow(t.clientY) || maxTop() <= 2) return;
@@ -25510,8 +25541,8 @@ const ms = merged[sa.i], me = merged[eb.i];
   // 收起时按钮搬到顶栏最左侧——紧挨在收藏星标前面；展开时回侧栏搜索框右侧。
   const sideBtn = $('sideToggle'), sideWlHead = $('wlHead'), sideTitleBar = document.querySelector('.titlebar');
   function placeSideToggle(collapsed) {
-    // 宽屏没有这颗按钮（见 CSS），否则它会跟收藏星标并排出现在标题栏里
-    if (window.innerWidth >= 901) return;
+    // 宽屏没有这颗按钮（见 CSS），否则它会跟收藏星标并排出现在标题栏里；横屏模式例外，必须留入口
+    if (window.innerWidth >= 901 && !document.body.classList.contains('ls-mode')) return;
     if (!sideBtn) return;
     if (collapsed) {
       if (sideTitleBar && sideBtn.parentElement !== sideTitleBar) {
@@ -25525,7 +25556,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   }
   placeSideToggle($('app').classList.contains('side-collapsed'));
   sideBtn.addEventListener('click', () => {
-    if (window.innerWidth >= 901) return;   // 宽屏不提供收起，避免收起来后没有入口
+    if (window.innerWidth >= 901 && !document.body.classList.contains('ls-mode')) return;   // 宽屏不提供收起；横屏模式保留收起/展开入口
     const collapsed = $('app').classList.toggle('side-collapsed');
     placeSideToggle(collapsed);
     resize();   // 侧栏让出宽度后图表尺寸变了，立刻重算
@@ -29390,6 +29421,135 @@ const ms = merged[sa.i], me = merged[eb.i];
   window.addEventListener('orientationchange', () => { if (pfsOn()) setTimeout(resize, 260); });
   // 别处（比如整页刷新前的清理）也可能想直接退出，留个口子
   try { window.__T = window.__T || {}; window.__T.pfs = setPfs; window.__T.pfsOn = pfsOn; } catch (e) {}
+
+  // ---------- 手机横屏模式：主图右下角「横屏」按钮 + 三栏工作台 ----------
+  // 仅移动端显示按钮；进入时尝试原生全屏 + screen.orientation.lock('landscape')，失败也不影响
+  // 页面自己的 body.ls-mode 布局。退出（再点按钮 / 系统退出全屏 / 旋转回竖屏）恢复普通布局。
+  const lsBtn = $('lsBtn');
+  const lsOn = () => document.body.classList.contains('ls-mode');
+  let lsFsReq = false, lsLeaving = false, lsSeenLandscape = false, lsResizeTm = 0;
+  let lsPrevSide = false, lsPrevWatch = false, lsPrevQs = false;
+  const lsMobile = () => {
+    try {
+      const ua = navigator.userAgent || '';
+      const uaMobile = /Android|iPhone|iPod|Mobile|HarmonyOS|HyperOS/i.test(ua);
+      const coarse = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
+      return uaMobile || (coarse && Math.min(window.innerWidth, window.innerHeight) <= 600);
+    } catch (e) { return false; }
+  };
+  function lsButtonSync() {
+    document.body.classList.toggle('is-mobile-ui', lsMobile());
+    if (!lsBtn) return;
+    const on = lsOn();
+    lsBtn.classList.toggle('on', on);
+    lsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    lsBtn.setAttribute('aria-label', on ? '退出横屏' : '横屏');
+    lsBtn.title = on ? '退出横屏模式（恢复竖屏布局）' : '横屏模式（展开行情列表 / 盘口 / 指标 / 面板）';
+  }
+  function lsTryOrient(mode) {
+    try {
+      const so = window.screen && (screen.orientation || screen.mozOrientation || screen.msOrientation);
+      if (!so) return;
+      if (mode === 'landscape') {
+        if (typeof so.lock === 'function') { const p = so.lock('landscape'); if (p && p.catch) p.catch(() => {}); }
+      } else {
+        if (typeof so.unlock === 'function') so.unlock();
+        const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+        if (standalone && typeof so.lock === 'function') { const p = so.lock('portrait'); if (p && p.catch) p.catch(() => {}); }
+      }
+    } catch (e) {}
+  }
+  function lsResizeBurst() {
+    resize();
+    setTimeout(resize, 60);
+    setTimeout(() => { try { applyLayout(); } catch (e) {} resize(); }, 200);
+    setTimeout(resize, 420);
+  }
+  function setLandscape(on) {
+    if (!!on === lsOn()) return;
+    document.documentElement.classList.toggle('ls-on', !!on);
+    document.body.classList.toggle('ls-mode', !!on);
+    const app = $('app'), wl = $('watchlist');
+    if (on) {
+      if (pfsOn()) setPfs(false);
+      // 工作台默认展开左行情列表与右盘口；图例/日志/持仓/选股的展开状态保持现状不重置
+      lsPrevSide = !!(app && app.classList.contains('side-collapsed'));
+      lsPrevWatch = !!(wl && wl.classList.contains('collapsed'));
+      lsPrevQs = !!(app && app.classList.contains('qs-collapsed'));
+      if (app) app.classList.remove('side-collapsed');
+      if (wl) wl.classList.remove('collapsed');
+      try { placeSideToggle(false); } catch (e) {}
+      if (app && app.classList.contains('qs-collapsed') && typeof setQsCollapsed === 'function') setQsCollapsed(false);
+      lsSeenLandscape = window.innerWidth > window.innerHeight;
+      lsFsReq = false;
+      let pr = null;
+      try {
+        const el = document.documentElement;
+        if (!(document.fullscreenElement || document.webkitFullscreenElement)) {
+          if (el.requestFullscreen) pr = el.requestFullscreen({ navigationUI: 'hide' });
+          else if (el.webkitRequestFullscreen) pr = el.webkitRequestFullscreen();
+        }
+      } catch (e) {}
+      if (pr && pr.then) pr.then(() => lsTryOrient('landscape'), () => lsTryOrient('landscape'));
+      else lsTryOrient('landscape');
+    } else {
+      lsFsReq = false;
+      lsSeenLandscape = false;
+      lsTryOrient('unlock');
+      try {
+        if (document.fullscreenElement) {
+          lsLeaving = true; const p = document.exitFullscreen(); if (p && p.catch) p.catch(() => {});
+          setTimeout(() => { lsLeaving = false; }, 600);
+        } else if (document.webkitFullscreenElement) {
+          lsLeaving = true; document.webkitExitFullscreen();
+          setTimeout(() => { lsLeaving = false; }, 600);
+        }
+      } catch (e) { lsLeaving = false; }
+      if (wl) wl.classList.toggle('collapsed', lsPrevWatch);
+      if (app) {
+        if (app.classList.contains('qs-collapsed') !== lsPrevQs && typeof setQsCollapsed === 'function') setQsCollapsed(lsPrevQs);
+        app.classList.toggle('side-collapsed', lsPrevSide);
+      }
+      try { placeSideToggle(app && app.classList.contains('side-collapsed')); } catch (e) {}
+    }
+    lsButtonSync();
+    lsResizeBurst();
+  }
+  if (lsBtn) lsBtn.addEventListener('click', e => { e.stopPropagation(); setLandscape(!lsOn()); });
+  // 系统退出全屏（返回键 / 下拉退出）时同步退出横屏布局；只响应本按钮发起的全屏
+  function lsOnFsChange() {
+    const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (!lsOn()) { lsFsReq = false; return; }
+    if (fs) { lsFsReq = true; lsResizeBurst(); }
+    else if (lsFsReq && !lsLeaving) setLandscape(false);
+  }
+  document.addEventListener('fullscreenchange', lsOnFsChange);
+  document.addEventListener('webkitfullscreenchange', lsOnFsChange);
+  // 横屏后转回竖屏自动退出；方向锁定失败一直竖屏时保持布局可用，不误退
+  function lsTrackOrientation() {
+    if (!lsOn()) return;
+    if (window.innerWidth > window.innerHeight) { lsSeenLandscape = true; return; }
+    if (lsSeenLandscape) setLandscape(false);
+  }
+  window.addEventListener('orientationchange', () => {
+    if (lsOn()) setTimeout(() => { lsTrackOrientation(); lsResizeBurst(); }, 260);
+  });
+  if (window.screen && screen.orientation && screen.orientation.addEventListener) {
+    screen.orientation.addEventListener('change', () => {
+      if (lsOn()) setTimeout(() => { lsTrackOrientation(); lsResizeBurst(); }, 160);
+    });
+  }
+  window.addEventListener('resize', () => {
+    if (!lsOn()) { lsButtonSync(); return; }
+    clearTimeout(lsResizeTm);
+    lsResizeTm = setTimeout(() => { lsTrackOrientation(); lsResizeBurst(); }, 120);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && lsOn()) { lsTrackOrientation(); lsResizeBurst(); }
+  });
+  window.addEventListener('pageshow', () => { if (lsOn()) lsResizeBurst(); });
+  lsButtonSync();
+  try { window.__T = window.__T || {}; window.__T.ls = setLandscape; window.__T.lsOn = lsOn; } catch (e) {}
 
   // 复权：一颗按钮开合菜单，菜单里三档互斥；点选项、点空白处或 Esc 都收起
   (function bindFq() {
