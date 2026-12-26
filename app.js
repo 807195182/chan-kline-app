@@ -40,8 +40,8 @@
   } catch (e) {}
   /* 版本标识：每发布一次递增。顶栏按钮「更新 vN」直接读取这里，
      点它可强制清缓存拉新版，也能一眼确认当前打开的是不是最新版。 */
-  window.__CHAN_VER = 'v280';
-  window.__CHAN_BUILD = '2026-12-26 10:02';
+  window.__CHAN_VER = 'v281';
+  window.__CHAN_BUILD = '2026-12-26 11:25';
   /* 强制更新：清掉所有 Cache Storage → 触发 SW 更新 → 带破缓存参数重载。
      standalone 没有地址栏、通常也没有下拉刷新，用户只能靠这个入口自救。 */
   window.__chanForceUpdate = function () {
