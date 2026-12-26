@@ -744,7 +744,7 @@
   .live-btn.on::before{content:'';width:5px;height:5px;border-radius:50%;background:var(--c54);flex:none;
     animation:livePulse 1.8s ease-in-out infinite}
   @keyframes livePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 var(--c225)}50%{opacity:.45;box-shadow:0 0 0 4px var(--c227)}}
-  /* 数据来源开关：绿点=本地行情库，蓝点=线上网络源，橙点=本地库异常 */
+  /* 数据来源开关：绿点=通达信离线，蓝点=线上网络源，橙点=异常/降级 */
   .src-btn{display:inline-flex;align-items:center;gap:5px;min-width:64px;justify-content:center}
   .src-btn::before{content:'';width:5px;height:5px;border-radius:50%;background:var(--c77);flex:none}
   .src-btn.local{color:var(--c54);border-color:var(--c30);background:var(--c6)}
@@ -788,7 +788,7 @@
     background:var(--c12);border-left:2px solid var(--c50);padding:5px 7px;border-radius:4px}
   .src-pop .sp-note b{color:var(--c87);font-weight:600}
   .src-pop .sp-note code{color:var(--c117);font-family:inherit;background:var(--c25);padding:0 3px;border-radius:3px}
-  /* 数据源模式三选一：自动 / 本地库 / 线上 */
+  /* 数据源模式：自动 / 通达信离线 / 在线源 / 扩展源 */
   .src-pop .sp-seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:3px 0 6px}
   .src-pop .sp-seg button{min-width:0;padding:5px 1px;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
     color:var(--c104);background:var(--c15);
@@ -816,14 +816,14 @@
   .src-pop .sp-big .bg-1{display:block;font-size:13px;font-weight:700;line-height:1.35}
   .src-pop .sp-big .bg-2{display:block;font-size:10.5px;color:var(--c89);line-height:1.4;margin-top:2px;white-space:normal}
   .src-pop .sp-big .bg-go{flex:none;font-size:11px;color:var(--c120);white-space:nowrap}
-  /* 行情库：stockdb / 通达信离线 / 在线源 三个互斥小页 */
+  /* 源管理小页：离线源（通达信离线）/ 在线源 */
   .src-pop .sp-tabs{display:flex;gap:4px;margin:3px 0 7px}
   .src-pop .sp-tabs button{flex:1;min-width:0;padding:6px 1px;font-size:10.5px;border-radius:7px;cursor:pointer;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
     font-family:inherit;background:var(--c15);border:1px solid var(--c33);color:var(--c104)}
   .src-pop .sp-tabs button:hover{background:var(--c24);color:var(--c117)}
   .src-pop .sp-tabs button.on{background:var(--c26);border-color:var(--c51);color:var(--c120);font-weight:600}
-  /* 云端页面用不了本机行情库：置灰并禁用点击 */
+  /* 云端页面用不了本机离线源：置灰并禁用点击 */
   .src-pop .sp-seg button:disabled{opacity:.4;cursor:not-allowed}
   .src-pop .sp-seg button.on.online-c{background:var(--c11);border-color:var(--c41);color:var(--c87)}
   /* 在线来源指示：当前 K 线实际来自哪个源，就点亮哪个标签 */

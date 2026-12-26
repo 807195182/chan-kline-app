@@ -13,7 +13,7 @@
 | `tools/` | 运维/数据整理脚本、测试 runner、示例配置（`examples/`）、证书、运行配置与当前日志 | 脚本与示例入库；证书/配置/日志不入库 |
 | `data/` | 运行状态：收藏、通知、推送记录等 | 否 |
 | `holdings/` | 持仓账本：`trades.json`、`tzzb.json`、`汇总持仓.xlsx` | 否 |
-| `数据源/` | 大数据与原件：`stockdb/`、通达信离线历史、缠论 PDF/Word/CSV 等 | 否 |
+| `数据源/` | 大数据与原件：通达信离线历史、缠论 PDF/Word/CSV 等 | 否 |
 | `dist/` | `build_single.py` 生成的离线单文件产物 | 否 |
 | `docs/` | 本说明与文档归档 | 是（归档区见下） |
 | `.tmp/` | 临时验证与归档（如 `.tmp/archive_<日期>/`） | 否 |
@@ -32,7 +32,6 @@
 - `3444`：DeepSeek Harness（经 Tailscale Serve 暴露；未配对访问返回 401）。
 - `8444`：WeKnora（Docker；本机回环、局域网与 Tailscale 均可访问）。
 - `8000`：仅当 `KLINE_HTTP=1` 时作为本机回环回归/调试 HTTP 端口，默认不监听。
-- `7899`：`stockdb.exe` 本机 RPC（`server.py` 通过 `stockdb` SDK 连接），非对外端口。
 - `8126`：`tests/smoke.py` 隔离冒烟用的临时端口，不复用 8443。
 
 ## 启动、重启与自检
@@ -68,14 +67,14 @@
 
 ## 数据源自动路由（2026-12-26 实测）
 
-- 本地历史（`fq=0`）：通达信离线（实测日线 5~14ms、5/60 分 0.1~0.2s，覆盖指数/ETF/个股）→ stockdb（日线 8~38ms，修复 3 参读取后可用）→ 在线补最新交易日尾部。
+- 本地历史（`fq=0`）：通达信离线（实测日线 5~14ms、5/60 分 0.1~0.2s，覆盖指数/ETF/个股）→ 在线补最新交易日尾部。
 - 在线复权（`fq=1/2`）：个股/ETF 腾讯优先（~0.2s；日线 800/周 640/月 303 根），东财兜底（本机网络实测直连即断，冷却 300s）；指数先通达信在线（个股标准通道实测解码失败，自动仅用于指数）；取不到统一标「(复权不可用，降级不复权)」。
 - 在线不复权（`fq=0`）：新浪日/周/月优先（0.2~0.4s，日线 6000 根）→ 东财 → 腾讯；5/15/30/60 分新浪→腾讯，1 分腾讯。腾讯后复权若等比一致性抽检不过会被拒绝并降级。
-- stockdb 分钟表全量单次读取超过协议长度（实测 ConnectionError: Invalid data length），分钟线自动路由走通达信离线，不依赖 stockdb 分钟。
+- 分钟线自动路由走通达信离线（`.lc1/.lc5` 聚合）。
 
 ## 数据与配置（禁止误删/误提交）
 
-- `数据源/`：`stockdb/`（含 `data`、`mydb`、`pybao`）、`通达信离线历史/`、通达信 1/5 分钟历史、缠论 PDF/DOCX/MD、券商原始成交表（`东吴.xls` 等）。
+- `数据源/`：`通达信离线历史/`、通达信 1/5 分钟历史、缠论 PDF/DOCX/MD、券商原始成交表（`东吴.xls` 等）。
 - `data/`：`fav.json`、`notify.json`、`notify.json.scan.lock`、`push_recent.json`、`xauusd-5m-100000.csv`。
 - `holdings/`：`trades.json`、`tzzb.json`、`汇总持仓.xlsx`。
 - `tools/`：`certs/`、`dispatcher.json`、`wecom.json`、`datasources.json`、`phone_url.txt`、`chan.txt`、`KlineLocalServer.task.xml`；示例配置在 `tools/examples/`。

@@ -340,8 +340,8 @@
   let csvMore = false;      // 服务端还有更早的分页数据（CSV/外盘/分钟）
   let csvLoading = false;   // 正在追加，避免拖动时并发重复请求
   let csvLastTry = 0;
-  // 数据源模式：auto=本机库 → 通达信 → 在线（取不到自动往后走）/
-  //            local=只读本机库 / tdx=只读通达信离线 / online=只用线上
+  // 数据源模式：auto=通达信离线 → 在线（取不到自动往后走）/
+  //            tdx=只读通达信离线 / online=只用线上
   // 页面右上角「数据源」浮层可随时切换，选择存 localStorage，刷新后仍生效
   let dsrcMode = 'auto';
   // 复权档位：0 不复权 / 1 前复权 / 2 后复权。存本地，刷新后保持上次的选择。
@@ -361,30 +361,26 @@
     // 云端后端没有这个能力（实测 dsrc=tonline 被静默回退成新浪财经），所以云端一律归一到 auto，
     // 免得粘滞在 localStorage 里、每次打开都带一个云端无效的参数。
     if (_m === 'merge') { dsrcMode = 'auto'; try { localStorage.removeItem('chan.dsrc'); } catch (e) {} }
+    else if (_m === 'local') { dsrcMode = 'auto'; try { localStorage.removeItem('chan.dsrc'); } catch (e) {} }
     else if (_m === 'tonline') {
       if (pageIsLocal()) dsrcMode = 'tonline';
       else { dsrcMode = 'auto'; try { localStorage.removeItem('chan.dsrc'); } catch (e) {} }
     }
-    else if (_m === 'local' || _m === 'online' || _m === 'tdx' || _m === 'baostock' || _m === 'akshare') dsrcMode = _m;
+    else if (_m === 'online' || _m === 'tdx' || _m === 'baostock' || _m === 'akshare') dsrcMode = _m;
   } catch (e) {}
-  // 云端页面访问不到本机行情库：即使 localStorage 里记着 local，也按 auto 走在线源，
-  // 否则每个请求都会因为「取不到本地库」直接报错。本机页面照旧。
-  // 另有两类标的本地库根本没有（指数、北交所、外围），见 localCanServe()：
-  // 锁定「本地库」时它们也按 auto 走，否则永远是一张空白图。
-  // 本机库不存的标的（指数/北交所/外围）在 auto 下会自己退到通达信/在线，不用特别降级
-  // 云端页面（非本机服务）根本没有本机库/通达信：存档里是 local/tdx 也归一到 auto 并清掉，
-  // 否则浮层里两个按钮都没了、也没人高亮，看着像坏了。
+  // 云端页面读不到本机通达信目录：即使 localStorage 里记着 tdx，也按 auto 走在线源，
+  // 否则每个请求都会因为「取不到本地数据」直接报错；本机页面照旧。
   try {
-    if (!pageIsLocal() && (dsrcMode === 'local' || dsrcMode === 'tdx')) {
+    if (!pageIsLocal() && dsrcMode === 'tdx') {
       dsrcMode = 'auto';
       localStorage.removeItem('chan.dsrc');
     }
   } catch (e) {}
-  const dsrcQ = (code, cat) => '&dsrc=' + ((dsrcMode === 'local' && !localLocked(code, cat)) ? 'auto' : dsrcMode);
+  const dsrcQ = () => '&dsrc=' + dsrcMode;
   let errState = null;
   let merged = [];          // 包含处理后的K线（按原始索引定位）
   // 参与「包含处理」的原始K线下标集合（由 chanMerge 的结果现算）。
-  // 原先读的是内嵌快照 JSON 里的 b.inc 字段：在线/本地库的数据根本没有这个字段，
+  // 原先读的是内嵌快照 JSON 里的 b.inc 字段：在线/离线数据根本没有这个字段，
   // 于是「包含」开关点了等于没点——「标记参与包含」只在自带快照里能看到。
   let incMask = null;
   let showInc = true;       // 是否用虚线标出参与包含的原始K线
@@ -750,7 +746,7 @@
   // 本机服务端口只在这里定义；对外仍是同一个 8443，8000 仅 KLINE_HTTP=1 回归调试。
   const LOCAL_TLS_PORT = '8443', LOCAL_HTTP_PORT = '8000';
   // 内网 IP（手机同 WiFi 访问本机服务）也当同源：K线优先请求本机服务，
-  // 否则 CANDIDATES 会先打线上免费源，拿不到 stockdb / 通达信的长历史。
+  // 否则 CANDIDATES 会先打线上免费源，拿不到通达信离线的长历史。
   // 只认 IP 字面量（IPv4 + IPv6），避免 127.0.0.1.sslip.io 这类外网域名钻进来（与 pageIsLocal 同口径）。
   // IPv6 字面量一定来自「地址栏直接输入」——域名解析结果不会留下冒号，见到就按本机/内网处理。
   const isLanIp = h => {
@@ -764,7 +760,7 @@
   };
   // 本机服务套 https 隧道后（cloudflared / ngrok / localtunnel / Tailscale…），域名是外网域名，
   // 但背后就是这台机器的 8443 端口。不认这些后缀，页面会把自己当「云端」——
-  // 数据源退回托管后端、行情库整块隐藏，装成应用后功能反而比本机还少。
+  // 数据源退回托管后端、通达信离线整块隐藏，装成应用后功能反而比本机还少。
   // 只认已知隧道后缀：普通网站不会落在这些域名下，比「端口不是 8443 就当隧道」安全。
   // Tailscale 的 MagicDNS 名字（chan-kline.tailXXXX.ts.net）单独认，只认「chan-kline.」开头的：
   // ts.net 是整个 Tailscale 共用的后缀，同一个 tailnet 里别的设备也叫 xxx.ts.net，
@@ -1896,30 +1892,6 @@
     return !!IDX_CODES[String(code || '').replace(/[^0-9]/g, '')];
   }
 
-  // ---------------------------------------------------------------- 本机行情库能供什么
-  // E:\chan-kline-app\数据源 里只有「沪深 A 股个股 + ETF/LOF」（6 位纯数字代码，如 600000、000001 平安银行、510300）。
-  // 它没有下面这三类：
-  //   · 指数：上证 000001 / 000300 / 399006 ……（库里 000001 是平安银行，指数一根都没有）；
-  //   · 北交所与老三板：43 / 83 / 87 / 92 开头（实测 430047、832000 查出来是空数组）；
-  //   · 外围品种：恒生、纳指、金十那一批（走金十 / 新浪外盘，本来就不在 K 线库里）。
-  // 「只用本机库」模式对这三类硬锁是没有意义的：请求必然失败，页面只剩一句报错。
-  // 所以按标的类别提前放行到在线源，并且数据源按钮 / 浮层会如实标成「在线」+ 写清原因，
-  // 不会假装还在用本地库。个股与 ETF 依旧严格只用本地库，取不到就报错（用户的选择）。
-  function localCanServe(code, cat) {
-    const raw = String(code || '').trim();
-    if (!raw || isGlobalCode(raw)) return false;
-    if (cat === 'index' || cat === 'sector') return false;
-    const c = raw.replace(/[^0-9]/g, '');
-    if (!c) return false;
-    if (isIndexCode(c)) return false;
-    if (/^[48]/.test(c)) return false;
-    return true;
-  }
-  // 「只用本机库」对这一只标的是否真的生效（云端页面本来就用不了本机库）
-  function localLocked(code, cat) {
-    return dsrcMode === 'local' && pageIsLocal() && localCanServe(code, cat);
-  }
-
   // 腾讯逐笔的正文位置：正常是 [页码, "正文"]，个别返回是 ["正文"] 或裸字符串
   function txBody(raw) {
     if (raw == null) return '';
@@ -2303,10 +2275,8 @@
                 && barsMatchPeriod(d.bars, currentPeriod));
             } catch (e) { base = null; }
             let tx = null;
-            // 锁死本机库且这一只标的本机能供时才不要腾讯末根；指数 / 北交所 / 外围在
-            // localCanServe() 里已经放行到线上，末根照拿，否则图上会停在昨天
             // 本地 CSV 品种没有对应的腾讯代码，别白等两次超时，也别把无关末根并进来
-            if (!localLocked(code, reqCat) && lastSrc !== 'csv') {
+            if (lastSrc !== 'csv') {
               try { tx = await txKline(code, currentPeriod, reqMarket, reqCat); } catch (e) { tx = null; }
             }
             let out = null;
@@ -2326,9 +2296,7 @@
                 try {
                   out = await emKline(code, currentPeriod, fqMode, reqMarket, reqCat);
                 } catch (eEm) {
-                  throw new Error(localLocked(code, reqCat)
-                    ? '本地行情库没有该周期的分钟K，把数据源切到「自动」或「线上」再看'
-                    : '分钟K线数据不可用');
+                  throw new Error('分钟K线数据不可用');
                 }
               }
             }
@@ -2351,7 +2319,7 @@
                 res = await apiFetch(q, { cache: 'no-store' });
               }
               const d = await resJson(res);
-              // 后端用 200 + {error} 回业务错误（例如「只用本地库」模式下取不到该标的），
+              // 后端用 200 + {error} 回业务错误（例如「通达信离线」取不到该标的），
               // 必须先认 error 再判粒度，否则真实原因会被「粒度不符」覆盖掉
               if (d && d.error) throw new Error(d.error);
               if (!res.ok) throw new Error(d.error || '数据加载失败');
@@ -2363,9 +2331,6 @@
             });
             if (data) klCachePut(q, data);
           } catch (e2) {
-            // 锁定「只用本地库」时不兜底：用户要的就是本地数据，偷偷换源会误导判断
-            // （指数 / 北交所 / 外围除外，它们本来就不在库里，上面已按 auto 请求，不会走到这里）
-            if (localLocked(code, reqCat)) throw e2;
             // 外围标的：hk/us 指数走腾讯直连有完整K线，后端失败后放行到腾讯兜底；
             // hf_ 外盘商品腾讯只给实时价、无K线，兜底无意义，直接抛原错走占位说明。
             // （东方财富的标的用 emKline，上面已单独分支，不会走到这里）
@@ -2448,10 +2413,9 @@
     } catch (e) {
       if (seq !== loadSeq) return;
       // 网络不通时退回页面内置的默认标的日线快照，保证打开即可看（仅日线周期可离线兜底）。
-      // 但「只用本地库」模式不兜底：内置快照是上证指数，个股显示它会串号，也违背用户的选择。
       // 外围 / 申万标的也不兜底：它们的代码在内置数据里没有，硬套上证快照等于把指数画成恒生。
       const isSpecial = lastSrc === 'global' || lastSrc === 'em' || lastSrc === 'sw' || isGlobalCode(code);
-      const fb = (!isSpecial && !localLocked(code, reqCat) && currentPeriod === '4'
+      const fb = (!isSpecial && currentPeriod === '4'
           && reqCat !== 'index' && reqCat !== 'sector' && !isIndexCode(code))
         ? (offlineData(code) || (code !== '000001' ? offlineData('000001') : null)) : null;
       if (fb) {
@@ -2670,9 +2634,8 @@ function sanitizeBars(arr) {
     '新浪财经': '新浪财经', '腾讯财经': '腾讯财经', '东方财富': '东方财富',
     'mootdx(通达信)': '通达信离线', '新浪财经(日线聚合)': '新浪财经',
     '金十数据': '金十', '新浪外盘日线': '新浪外盘',
-    '本地行情库': '行情库', '本地行情库(聚合)': '行情库',
     '通达信日线': '通达信离线', '通达信(聚合)': '通达信离线', '通达信1分': '通达信离线',
-    '本机历史+在线': '行情库+在线' };
+    '本机历史+在线': '离线+在线' };
   // 表里没有的再按前缀归一：通达信在线(不复权) / 通达信在线·前复权 原样保留，
   // 其余「通达信…」（如 通达信(月线聚合)）一律补上「离线」，不能留着模糊的「通达信」。
   const srcDisplayName = raw => {
@@ -3222,7 +3185,7 @@ function sanitizeBars(arr) {
     // 日志栏：记录当前周期状态，并填充多周期总览
     curState = stateOf(r);
     curState.at = Date.now();   // 当前周期是刚拉到的，标上时刻免得后台又重拉一遍
-    curState.src = data.source || '';        // 供「数据源」按钮统计各周期走的是本地库还是线上
+    curState.src = data.source || '';        // 供「数据源」按钮统计各周期走的是离线还是线上
     if (!isTrain) periodStates[currentPeriod] = curState;
     if (!isTrain) try { infoQuote(); } catch (e) {}   // 换标的后重取盘口快照（悬停卡片的换手折算要用）
     try { renderPlan(); } catch (e) { if (window.__chanReport) window.__chanReport('缠论日志渲染失败', e); }   // 换标的/周期后刷新日志里的方案区 / 均线读数
@@ -4557,9 +4520,7 @@ function sanitizeBars(arr) {
           base = await apiTry(q, x => x && Array.isArray(x.bars) && x.bars.length
             && barsMatchPeriod(x.bars, '2'));   // 防止后端把日线当 30 分钟塞回来
         } catch (e) { base = null; }
-        if (!localLocked(code, current && current.cat)) {
-          try { tx = await txKline(code, '2', current && current.market, current && current.cat); } catch (e) { tx = null; }
-        }
+        try { tx = await txKline(code, '2', current && current.market, current && current.cat); } catch (e) { tx = null; }
         if (base && tx) {
           raw = sanitizeBars(mergeTail(base.bars, tx.bars, '2'));
           src = 'api+tx';
@@ -4570,9 +4531,7 @@ function sanitizeBars(arr) {
           raw = sanitizeBars(tx.bars);
           src = 'tx';
         } else {
-          throw new Error(localLocked(code)
-            ? '本地行情库没有 30 分钟线，把数据源切到「自动」或「线上」'
-            : '后端与腾讯都没返回 30 分钟线；可先切到「30分」周期，那里能直接看图');
+          throw new Error('后端与腾讯都没返回 30 分钟线；可先切到「30分」周期，那里能直接看图');
         }
       }
       // 分钟线按日期切出最后一个交易日（d 形如 'YYYY-MM-DD HH:MM'）
@@ -6467,13 +6426,12 @@ function sanitizeBars(arr) {
     if (!total || errState) {
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       if (errState) {
-        // 把真实原因画出来（比如「本地行情库取不到 000001 的日线」），只写「加载失败」等于让人瞎猜
+        // 把真实原因画出来（比如「通达信离线取不到 000001 的日线」），只写「加载失败」等于让人瞎猜
         const reason = String(errState).split('\n').filter(s => s.trim())[0] || '加载失败';
         ctx.fillStyle = '#8b97a8'; ctx.font = '13px -apple-system,sans-serif';
         ctx.fillText(reason.length > 46 ? reason.slice(0, 45) + '…' : reason, W / 2, H / 2 - 14);
         ctx.fillStyle = '#6b7688'; ctx.font = '12px -apple-system,sans-serif';
-        const hint = dsrcMode === 'local' ? 'stockdb 里没有这只票（可能还没同步）· 点右上「数据源」切回自动'
-            : isGlobalCode(lastCode) ? '该品种只有分钟级数据 · 点上方 1分 / 5分 等周期'
+        const hint = isGlobalCode(lastCode) ? '该品种只有分钟级数据 · 点上方 1分 / 5分 等周期'
           : '轻触重试';
         ctx.fillText(hint, W / 2, H / 2 + 12);
       } else {
@@ -29808,13 +29766,11 @@ const ms = merged[sa.i], me = merged[eb.i];
   } catch (e) { liveOn = true; }
   if (!IS_EMBED) liveStart();   // 定时器常驻，关掉时由 liveTick 内部短路
 
-  // ---------- 数据源开关（本地库 / 线上） ----------
-  // 本地行情库(stockdb)只存在于「跑 server.py 的那台机器」上；线上沙箱探不到 7899，
-  // 会自动退化成纯网络源。这个按钮把「这一帧到底吃的是哪一路」摊开给用户看，
-  // 免得他只看到价格却不知道背后是本地 22G 库还是腾讯/新浪。
+  // ---------- 数据源开关（离线通达信 / 线上） ----------
+  // 本机侧只保留通达信离线；这个按钮把「这一帧到底吃的是哪一路」摊开给用户看。
   let lastSrcName = '';        // 当前周期数据源（后端 /api/kline 的 source 字段）
   let lastSrcCached = false;   // 当前周期历史段是否命中服务端缓存
-  let sdState = { probed: false, on: false, ready: false, why: '', build: '', home: '' };
+  let srvBuild = '';           // /api/version 的 build（页面来源条展示用）
   // 免费扩展数据源（baostock / akshare）状态：/api/datasources 返回的启用/限额/用量/最近错误
   let dsAdapters = null;
   let dsSources = null;
@@ -29845,17 +29801,16 @@ const ms = merged[sa.i], me = merged[eb.i];
     const pop = $('srcPop');
     if (pop && pop.classList.contains('on')) { pop.__html = ''; renderSrcPop(); }
   }
-  // 「本地源」= 跑在用户电脑上的数据（stockdb / 通达信离线 vipdoc）。
-  // 通达信在线走 TCP 7709，属于网络源，必须排除——否则 auto 模式下取到在线数据
-  // 也会被标成 stockdb，而且「行情库掉线」的橙色告警会误报。
-  const isLocalSrc = s => !!s && (s.indexOf('本地') === 0 || s.indexOf('本机历史') === 0
+  // 「本地源」= 跑在用户电脑上的通达信离线数据（vipdoc）。
+  // 通达信在线走 TCP 7709，属于网络源，必须排除。
+  const isLocalSrc = s => !!s && (s.indexOf('本机历史') === 0
     || (s.indexOf('通达信') === 0 && !/^通达信在线/.test(s)));
-  // 源管理两页：离线源 / 在线源（兼容旧版 db/tdx/online/ext 记忆）
+  // 源管理两页：离线源（通达信离线）/ 在线源（直连/聚合、专业/特色、免费扩展）。
   let srcLocalTab = 'off';
   try {
     const t = localStorage.getItem('chan.srctab');
     if (t === 'off' || t === 'on') srcLocalTab = t;
-    else if (t === 'db' || t === 'tdx') srcLocalTab = 'off';
+    else if (t === 'tdx' || t === 'db') srcLocalTab = 'off';
     else if (t === 'online' || t === 'ext') srcLocalTab = 'on';
   } catch (e) {}
   const srcOpen = {}, srcCfg = {};
@@ -29883,8 +29838,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     const cloud = !pageIsLocal();
     const name = local ? '本机页面' : (cloud ? '云端页面' : '当前页面');
     const curSrc = lastSrcName ? srcDisplayName(lastSrcName) : SRC_MODE_TXT[dsrcMode];
-    const sub = '当前：' + curSrc + ' · ' + (sdState.build || 'v' + window.__CHAN_VER) + ' · ' + FQ_TXT[fqMode];
-    const lib = local ? '<i class="sp-top-lib">行情库：stockdb / 通达信离线</i>' : '';
+    const sub = '当前：' + curSrc + ' · ' + (srvBuild || 'v' + window.__CHAN_VER) + ' · ' + FQ_TXT[fqMode];
+    const lib = local ? '<i class="sp-top-lib">离线数据：通达信离线</i>' : '';
     const cloudBlocked = local && !canGoCloud();
     const go = inFrame ? '不可跳转' : (local ? (cloudBlocked ? '需分享码' : '切到云端') : '切到本机');
     const tip = local ? (canGoCloud() ? '整页重载到 ' + cloudHostOf(cloudUrl) + '（会重新加载）'
@@ -29896,7 +29851,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       + '<span class="sp-top-dot"></span><span class="sp-top-t"><b>' + name + lib + '</b><em>' + sub + '</em></span>'
       + '<span class="sp-top-go">' + go + ' →</span></button>';
   }
-  // 源管理两页：离线源（stockdb + 通达信离线）、在线源（直连/聚合、专业/特色、免费扩展）。
+  // 源管理两页：离线源（通达信离线）、在线源（直连/聚合、专业/特色、免费扩展）。
   function srcLocalTabsHtml(hostLocal) {
     const mk = (k, t) => '<button type="button" data-ltab="' + k + '" class="'
       + (srcLocalTab === k ? 'on' : '') + '">' + t + '</button>';
@@ -29948,60 +29903,6 @@ const ms = merged[sa.i], me = merged[eb.i];
       + '<button type="button" data-srcact="cfgcancel" data-srcid="' + uiId + '">取消</button></div>'
       + '<div class="sp-cfg-note">' + (isExt ? '限流、缓存、重试与冷却立即生效；保存后重新刷新数据。'
         : '仅可启停；接口、覆盖与自动路由顺序由当前代码决定。') + '</div></form>';
-  }
-  // 离线源卡片：stockdb + 通达信离线；默认只显示摘要，展开后才看细节
-  function srcDbHtml(hostLocal) {
-    const path = sdState.home || 'E:\\chan-kline-app\\数据源';
-    let st = '检测中…', stCls = 'dim';
-    const cfgSt = dsSrcState('stockdb');
-    if (cfgSt && !cfgSt.enabled) { st = '已停用'; stCls = 'dim'; }
-    else if (sdState.probed) {
-      if (sdState.ready) { st = '已启用'; stCls = 'ok'; }
-      else if (sdState.on) { st = '不可用'; stCls = 'warn'; }
-      else { st = '未启用'; stCls = 'dim'; }
-    }
-    const out = ['<div class="sp-card">'
-      + '<div class="sp-card-h"><b>本地行情库</b><span class="sp-card-sub">stockdb</span>'
-      + '<span class="sp-badge ' + stCls + '">' + st + '</span></div>'
-      + '<div class="sp-card-desc">沪深个股与ETF，带成交量，更新勤</div>'
-      + '<div class="sp-card-path">' + escapeHtml(path) + '</div>'];
-    if (hostLocal) {
-      out.push('<div class="sp-card-acts">'
-        + '<button type="button" data-srcact="exp" data-srcid="db">' + (srcOpen.db ? '收起' : '展开') + '</button>'
-        + srcToggleBtn('db', 'stockdb')
-        + '<button type="button" data-srcact="cfg" data-srcid="db">配置</button>'
-        + '</div>');
-    }
-    if (srcOpen.db) {
-      const d = [];
-      d.push('<div class="sp-row"><span class="sp-k">目录</span><span class="sp-v dim">' + escapeHtml(path) + '</span></div>');
-      d.push('<div class="sp-row"><span class="sp-k">服务</span><span class="sp-v dim">'
-        + (hostLocal ? '本机 · ' + escapeHtml(location.hostname || 'localhost') : '云端（本机库不可达）') + '</span></div>');
-      if (!sdState.probed) d.push('<div class="sp-row"><span class="sp-k">状态</span><span class="sp-v dim">检测中…</span></div>');
-      else if (sdState.ready) {
-        d.push('<div class="sp-row"><span class="sp-k">状态</span><span class="sp-v loc">已连接</span></div>');
-        d.push('<div class="sp-why" style="color:var(--c89)">沪深个股与 ETF，带成交量。指数 / 北交所 / 外围不存在这里，'
-          + '那类标的看「通达信离线」或在线源。</div>');
-      } else {
-        d.push('<div class="sp-row"><span class="sp-k">状态</span><span class="sp-v dim">'
-          + (sdState.on ? '未连接' : '未启用') + '</span></div>');
-        if (sdState.why && hostLocal) d.push('<div class="sp-why">' + escapeHtml(sdState.why) + '</div>');
-      }
-      if (sdState.build) d.push('<div class="sp-row"><span class="sp-k">服务版本</span><span class="sp-v dim" style="font-size:10px">'
-        + escapeHtml(sdState.build) + '</span></div>');
-      if (!hostLocal && !sdState.ready) {
-        d.push('<div class="sp-note">云端页面的服务跑在云端，访问不到你电脑上的行情库，所以这里只能走在线源。'
-          + '想看本机库，请在本机双击 <code>启动行情服务.bat</code>，再打开 <b>' + PAGE_LOCAL + '</b>。</div>');
-      } else if (hostLocal && sdState.probed && !sdState.on) {
-        d.push('<div class="sp-note">本机没找到本地行情库目录 <code>' + escapeHtml(path) + '</code>，装好并同步数据后重启服务即可启用。</div>');
-      }
-      out.push('<div class="sp-card-body">' + d.join('') + '</div>');
-    }
-    if (srcCfg.db) {
-      out.push(srcCfgHtml('db', 'stockdb'));
-    }
-    out.push('</div>');
-    return out.join('');
   }
   // 通达信离线卡片：路径 / 状态（用一次真实请求的 source 判定）/ 覆盖范围
   function srcTdxHtml(hostLocal) {
@@ -30056,28 +29957,21 @@ const ms = merged[sa.i], me = merged[eb.i];
     try {
       const res = await apiFetch('/api/version', { cache: 'no-store' });
       const v = await resJson(res);
-      const sd = v.stockdb || {};
-      sdState = { probed: true, on: !!sd.on, ready: !!sd.ready, why: sd.why || '',
-        build: v.build || '', home: sd.home || '' };
-    } catch (e) {
-      sdState = { probed: true, on: false, ready: false, home: '',
-        why: '接口不可达（当前页面可能不是由本地服务提供）', build: '' };
-    }
-    paintSrcBtn();
+      srvBuild = (v && v.build) || '';
+    } catch (e) { srvBuild = ''; }
     const pop = $('srcPop');
     if (pop && pop.classList.contains('on')) renderSrcPop();
   }
 
   // 与「页面来源」区分：这里只换数据，不换页面。
   // 不用「本地版 / 在线版」这类词，免得和上面的页面切换看成一回事。
-  const SRC_MODE_TXT = { auto: '自动', tdx: '通达信离线', tonline: '通达信在线', local: 'stockdb', online: '在线源', baostock: 'baostock', akshare: 'akshare' };
-  // 按钮上只放短标签：本机模式有 5 个按钮，窄屏放不下「通达信在线」这种五字标签会折成两行。
+  const SRC_MODE_TXT = { auto: '自动', tdx: '通达信离线', tonline: '通达信在线', online: '在线源', baostock: 'baostock', akshare: 'akshare' };
+  // 按钮上只放短标签：本机模式有 6 个按钮，窄屏放不下「通达信在线」这种五字标签会折成两行。
   // 完整名称仍用在提示气泡与 toast 里，那里不受宽度限制，写全更好认。
-  const SRC_MODE_SHORT = { auto: '自动', tdx: 'TDX离线', tonline: 'TDX在线', local: 'stockdb', online: '在线源', baostock: 'baostock', akshare: 'akshare' };
+  const SRC_MODE_SHORT = { auto: '自动', tdx: 'TDX离线', tonline: 'TDX在线', online: '在线源', baostock: 'baostock', akshare: 'akshare' };
   const SRC_MODE_DESC = {
-    auto: '历史优先通达信离线 → stockdb；最近交易日在线补尾（指数先通达信在线；个股/ETF 复权走腾讯、不复权走新浪，东财兜底）',
+    auto: '历史优先通达信离线；最近交易日在线补尾（指数先通达信在线；个股/ETF 复权走腾讯、不复权走新浪，东财兜底）',
     tdx: '通达信离线数据（D:\\通达信软件\\通达信自用版\\vipdoc）：日线含指数与北交所、可回到 1990；分钟线截止到最近一次盘后下载',
-    local: '只读 stockdb（E:\\chan-kline-app\\数据源，沪深个股与 ETF），取不到直接报错',
     online: '跳过本机源：指数先打通达信在线（TCP 7709）；个股/ETF 复权优先腾讯、不复权优先新浪，东财兜底',
     tonline: '直连通达信行情服务器（TCP 7709）：历史最深、自带前/后复权、不受网站限流；需本机已装 pytdxdata 且能连外网，云端页面用不了',
     baostock: '免费接口（无 key）：A 股/指数 日/周/月 + 5/15/30/60 分；保守限流（间隔≥1.5s、≤15 次/分、≤600 次/日）+ 缓存 180s + 失败重试/冷却',
@@ -30100,7 +29994,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       ? '后复权：以最早一根为基准向后换算，价格会被放大，适合看长期累计涨幅'
       : (fqMode === 1
         ? '前复权：以最新价为基准向前换算，除权缺口被抹平，适合看形态'
-        : '不复权：原始成交价，除权缺口不抹平；历史最长（行情库 / 通达信离线可回到 1990）');
+        : '不复权：原始成交价，除权缺口不抹平；历史最长（通达信离线可回到 1990）');
     box.title = tip + (fqMode
       ? ((dsrcMode === 'tonline' || dsrcMode === 'online' || dsrcMode === 'auto')
         ? '。复权优先由通达信在线给出（本地除权除息数据算出，覆盖全部历史，不受腾讯 800 根限制）；'
@@ -30158,7 +30052,7 @@ const ms = merged[sa.i], me = merged[eb.i];
                           : '云端页面读不到本机「通达信离线」目录，已按自动走在线源';
     } else if (dsrcMode === 'online') {
       cls = 'online'; label = '在线';
-      tip = '已锁定在线源（跳过行情库）：通达信在线优先，取不到再退腾讯 / 东财 / 新浪';
+      tip = '已锁定在线源（跳过离线源）：通达信在线优先，取不到再退腾讯 / 东财 / 新浪';
     } else if (dsrcMode === 'tonline') {
       cls = 'online'; label = '通达信在线';
       tip = '已锁定通达信在线（TCP 7709 直连，历史深、自带复权），可点开切回自动';
@@ -30169,16 +30063,6 @@ const ms = merged[sa.i], me = merged[eb.i];
       tip = '已锁定免费扩展源 ' + dsrcMode + '（仅免费接口，无 key）'
         + (ad ? ' · 状态：' + ad.stateText + ' · 限流 ' + ad.limits.minIntervalSec + 's/次、≤' + ad.limits.maxPerMinute + ' 次/分、≤' + ad.limits.maxPerDay + ' 次/日' : '')
         + (ad && ad.lastError ? ' · 最近错误：' + ad.lastError : '');
-    } else if (dsrcMode === 'local') {
-      // 云端页面这个模式不生效（dsrcQ 已降级为 auto），按钮跟着显示真实走的路；
-      // 指数 / 北交所 / 外围本机库不存（localCanServe），这一张也确实走的在线源
-      const usable = pageIsLocal();
-      const can = usable && localCanServe(lastCode);
-      cls = can ? 'local' : 'online';
-      label = can ? 'stockdb' : '在线';
-      tip = can ? '已锁定 stockdb，取不到会直接报错，可点开切回自动'
-                : (!usable ? '云端页面用不了行情库，实际按自动走在线源'
-                           : '当前标的是指数 / 北交所 / 外围，行情库不存这类数据，已自动走在线源');
     } else if (lastSrcName) {
       if (/^baostock/i.test(lastSrcName)) {
         cls = 'online'; label = 'baostock';
@@ -30192,15 +30076,12 @@ const ms = merged[sa.i], me = merged[eb.i];
         tip = '当前周期取自通达信在线（TCP 7709 直连，历史深、自带复权）'
           + (lastSrcCached ? ' · 历史段命中服务端缓存' : '');
       } else if (/^本机历史/.test(lastSrcName)) {
-        cls = 'local'; label = '行情库+在线';
-        tip = '当前周期是本机历史 K 线与在线实时快照拼接'
+        cls = 'local'; label = '通达信+在线';
+        tip = '当前周期是通达信离线历史与在线实时快照拼接'
           + (lastSrcCached ? ' · 历史段命中服务端缓存' : '');
       } else if (isLocalSrc(lastSrcName)) {
-        // 剩下两种本地源要分清楚：vipdoc 离线文件 vs stockdb 本机库
-        const isTdx = /^通达信/.test(lastSrcName);
-        cls = 'local'; label = isTdx ? '通达信离线' : 'stockdb';
-        tip = (isTdx ? '当前周期取自通达信离线数据（D:\\通达信软件\\通达信自用版\\vipdoc）'
-                     : '当前周期取自 stockdb（本机行情库）')
+        cls = 'local'; label = '通达信离线';
+        tip = '当前周期取自通达信离线数据（D:\\通达信软件\\通达信自用版\\vipdoc）'
           + (lastSrcCached ? ' · 历史段命中服务端缓存' : '');
       } else if (/金十/.test(lastSrcName)) {
         // 外围标的：分钟级来自金十数据 MCP，日线来自新浪外盘——两者都不是 A 股「线上源」
@@ -30214,30 +30095,22 @@ const ms = merged[sa.i], me = merged[eb.i];
         tip = '当前周期取自在线行情源：' + lastSrcName;
       }
     }
-    // 只有「本机页面 + 本地库掉线 + 本来该走本地库的周期」才提示橙色，
-    // 线上分享链接探不到 7899 是正常的，不该天天报警
-    const hostLocal = pageIsLocal();
-    const dbDown = sdState.probed && sdState.on && !sdState.ready;
-    if (dsrcMode === 'auto' && dbDown && hostLocal && lastSrcName && !isLocalSrc(lastSrcName)
-        && (!isMinPeriod() || !isTradingTime())) {
-      cls = 'warn'; tip += ' · 行情库未连接，已自动走在线源';
-    }
     btn.className = 'legend-btn src-btn' + (cls ? ' ' + cls : '');
-    // 顶栏固定叫「数据源」：不再跟着单周期漂移成「在线 / 本机库 / 外盘」。
+    // 顶栏固定叫「数据源」：不再跟着单周期漂移成「在线 / 通达信离线 / 外盘」。
     // 当前走哪一路靠左侧圆点颜色 + title 说明，浮层里有各周期明细。
     btn.textContent = '数据源';
     btn.title = tip + ' · 当前：' + label + ' · 模式：' + SRC_MODE_TXT[dsrcMode]
-      + (onLocalSite() ? ' · 点开可看本机库状态、切换数据源'
+      + (onLocalSite() ? ' · 点开可查看数据源、切换数据源'
                        : ' · 点开可切换数据源');
   }
 
   // 切换数据源模式：立刻重拉当前标的 + 后台重算 10 个周期
   function setDsrcMode(m, force) {
-    // 可选模式：原有 5 种 + 免费扩展适配器 baostock / akshare
-    if (m !== 'auto' && m !== 'tdx' && m !== 'tonline' && m !== 'local' && m !== 'online'
+    // 可选模式：自动 / 通达信离线 / 通达信在线 / 在线源 + 免费扩展适配器 baostock / akshare
+    if (m !== 'auto' && m !== 'tdx' && m !== 'tonline' && m !== 'online'
         && m !== 'baostock' && m !== 'akshare') return;
     if (m === dsrcMode && !force) return;
-    const lockId = { local: 'stockdb', tdx: 'tdx', tonline: 'tonline', baostock: 'baostock', akshare: 'akshare' }[m];
+    const lockId = { tdx: 'tdx', tonline: 'tonline', baostock: 'baostock', akshare: 'akshare' }[m];
     const lock = lockId && dsSrcState(lockId);
     if (lock && (!lock.implemented || !lock.enabled)) {
       toast('「' + SRC_MODE_TXT[m] + '」已停用，请先在源管理中启用', '', 4000);
@@ -30280,7 +30153,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       dsAdaptersAt = Date.now();
       srcCfg[uiId] = false;
       toast('已保存「' + sourceId + '」配置');
-      const lockId = { local: 'stockdb', tdx: 'tdx', tonline: 'tonline', baostock: 'baostock', akshare: 'akshare' }[dsrcMode];
+      const lockId = { tdx: 'tdx', tonline: 'tonline', baostock: 'baostock', akshare: 'akshare' }[dsrcMode];
       const lockedOff = lockId === sourceId && dsSrcState(sourceId) && !dsSrcState(sourceId).enabled;
       if (lockedOff) setDsrcMode('auto', true);
       else if (dsrcMode === 'auto' || dsrcMode === 'online' || lockId === sourceId) setDsrcMode(dsrcMode, true);
@@ -30295,8 +30168,8 @@ const ms = merged[sa.i], me = merged[eb.i];
 
   // 这个页面是不是跑在本机上（localhost / 内网 IPv4 / 全局 IPv6 / 直接双击文件）
   // 注意不能只判前缀：127.0.0.1.sslip.io 这种域名也以 127.0.0.1 开头，但它是外网域名。
-  // IPv6 走 isLanIp 同一套判定：手机用 https://[2408:…]:8443/ 打开时，本机库/通达信离线
-  // 这些「只在本机服务里才有」的区块必须照常出现，否则会被当成云端页面整块隐藏。
+  // IPv6 走 isLanIp 同一套判定：手机用 https://[2408:…]:8443/ 打开时，通达信离线
+  // 这类「只在本机服务里才有」的区块必须照常出现，否则会被当成云端页面整块隐藏。
   function pageIsLocal() {
     if (location.protocol === 'file:') return true;
     const h = (location.hostname || '').toLowerCase();
@@ -30308,7 +30181,7 @@ const ms = merged[sa.i], me = merged[eb.i];
 
   // 在线源的清单与说明（替代原来的「当前在线来源」只读标签条）。
   // 光列一排名字没用：腾讯/东财/新浪/金十 各自能取什么周期、历史多长都不一样，
-  // 这里按 stockdb 那页的口径（名字 + 接口 + 覆盖范围）一行一个写清楚。
+  // 这里按数据源页的口径（名字 + 接口 + 覆盖范围）一行一个写清楚。
   const ONLINE_SRC_INFO = [
     { id: 'tonline', name: '通达信在线', badge: '免费', api: 'TCP 7709 直连', cover: '指数历史最深、自带复权；个股/ETF 标准通道常解码失败，自动仅用于指数', limit: '需本机装 pytdxdata' },
     { id: 'tx', name: '腾讯', badge: '免费', api: 'qt.gtimg.cn', cover: '实时快照、1 分钟与分钟线；复权日/周/月实测最快（~0.2s）', limit: '日线最多 800 根、周 640、月 303' },
@@ -30330,12 +30203,11 @@ const ms = merged[sa.i], me = merged[eb.i];
       || (id === 'abroad' && /外盘/.test(s));
   }
   function srcRouteText(hostLocal) {
-    if (dsrcMode === 'local') return 'stockdb（已锁定）';
     if (dsrcMode === 'tdx') return '通达信离线（已锁定）';
     if (dsrcMode === 'tonline') return '通达信在线（已锁定）';
     if (dsrcMode === 'online') return hostLocal ? '在线：通达信在线(指数) → 新浪(不复权) / 腾讯(复权) → 东财兜底' : '在线：新浪(不复权) / 腾讯(复权) → 东财兜底';
     if (dsrcMode === 'baostock' || dsrcMode === 'akshare') return dsrcMode + '（已锁定）';
-    return hostLocal ? '历史：通达信离线 → stockdb → 在线补最新（新浪/腾讯优先，东财兜底）' : '新浪(不复权) / 腾讯(复权) → 东财兜底';
+    return hostLocal ? '通达信离线 → 在线（通达信在线优先）' : '在线（通达信在线优先）';
   }
   function srcOnlineCard(x) {
     const s = dsSrcState(x.id);
@@ -30385,10 +30257,10 @@ const ms = merged[sa.i], me = merged[eb.i];
     const hostLocal = pageIsLocal();
     out.push(pageSwitchHtml());
     out.push('<div class="sp-sep"></div><div class="sp-h">数据模式（只换数据，不换页面）</div>');
-    const modeList = hostLocal ? ['auto', 'tdx', 'tonline', 'local', 'online', 'baostock', 'akshare'] : ['auto', 'online', 'baostock', 'akshare'];
+    const modeList = hostLocal ? ['auto', 'tdx', 'tonline', 'online', 'baostock', 'akshare'] : ['auto', 'online', 'baostock', 'akshare'];
     out.push('<div class="sp-seg">' + modeList.map(m => {
       return '<button data-dsrc="' + m + '" class="' + (dsrcMode === m ? 'on' : '')
-        + (m === 'local' || m === 'tdx' ? ' local-c' : ' online-c') + '"'
+        + (m === 'tdx' ? ' local-c' : ' online-c') + '"'
         + '>' + (SRC_MODE_SHORT[m] || SRC_MODE_TXT[m]) + '</button>';
     }).join('') + '</div>');
     out.push('<div class="sp-route"><span class="sp-k">自动路由</span><span class="sp-v">' + escapeHtml(srcRouteText(hostLocal)) + '</span></div>');
@@ -30398,13 +30270,8 @@ const ms = merged[sa.i], me = merged[eb.i];
       + escapeHtml(x.name) + '</span>').join('')
       + ['baostock', 'akshare'].map(id => '<span class="sp-src-tag' + (dsrcMode === id ? ' on' : '')
         + '" title="' + escapeHtml(SRC_MODE_DESC[id]) + '">' + id + '</span>').join('') + '</div>');
-    if (!hostLocal && (dsrcMode === 'local' || dsrcMode === 'tdx')) {
-      out.push('<div class="sp-why" style="color:var(--c139);margin:3px 0 0">云端页面读不到本机的 stockdb 与通达信目录，本页实际按「自动」走在线源。</div>');
-    }
-    if (hostLocal && dsrcMode === 'local' && !localCanServe(lastCode)) {
-      out.push('<div class="sp-why" style="color:var(--c139);margin:3px 0 0">当前标的（'
-        + escapeHtml(isIndexCode(lastCode) ? '指数' : isGlobalCode(lastCode) ? '外围品种' : '北交所 / 三板')
-        + '）不在本机库里，这一张自动走在线源。</div>');
+    if (!hostLocal && dsrcMode === 'tdx') {
+      out.push('<div class="sp-why" style="color:var(--c139);margin:3px 0 0">云端页面读不到本机的通达信离线目录，本页实际按「自动」走在线源。</div>');
     }
     const notes = [];
     notes.push('<div class="sp-why" style="color:var(--c89)">'
@@ -30421,18 +30288,17 @@ const ms = merged[sa.i], me = merged[eb.i];
       if (ad && ad.lastError) notes.push('<div class="sp-why" style="color:var(--c139)">最近错误（'
         + escapeHtml(ad.lastErrorAt || '') + '）：' + escapeHtml(ad.lastError) + '</div>');
     }
-    if (hostLocal && (dsrcMode === 'local' || dsrcMode === 'auto' || dsrcMode === 'tdx')) {
-      notes.push('<div class="sp-why" style="color:var(--c89)">本机有两个源：'
-        + '<b>stockdb</b>（' + escapeHtml(sdState.home || 'E:\\chan-kline-app\\数据源') + '，沪深个股+ETF，带成交量，更新勤）'
-        + '与 <b>通达信离线</b>（D:\\通达信软件\\通达信自用版\\vipdoc，日线含指数/北交所、可回到 1990；分钟线到最近一次盘后下载）。'
-        + '「自动」历史优先通达信离线（实测日线 5~14ms、分钟 0.1~0.2s，含指数/北交所）→ stockdb；最近交易日在线补尾，'
+    if (hostLocal && (dsrcMode === 'auto' || dsrcMode === 'tdx')) {
+      notes.push('<div class="sp-why" style="color:var(--c89)">本机离线源：'
+        + '<b>通达信离线</b>（D:\\通达信软件\\通达信自用版\\vipdoc，日线含指数/北交所、可回到 1990；分钟线到最近一次盘后下载）。'
+        + '「自动」历史优先通达信离线（实测日线 5~14ms、分钟 0.1~0.2s），最近交易日在线补尾；'
         + '在线指数先通达信在线，个股/ETF 复权优先腾讯、不复权优先新浪，东财实测常断连仅作兜底。</div>');
     }
     if (fqMode) {
       notes.push('<div class="sp-why" style="color:var(--c89)">复权序列：指数/可用时优先<b>通达信在线</b>（历史深、自带复权）；'
         + '个股/ETF 实测通达信在线标准通道失败，自动走<b>腾讯</b>前/后复权（日线约 800 根、周 640、月 303），'
         + '腾讯后复权如果等比一致性抽检不过会拒绝并降级为不复权；东财兜底。'
-        + '想看不复权原始价，切回「不复权」走行情库 / 通达信离线，日线可回到 1990。</div>');
+        + '想看不复权原始价，切回「不复权」走通达信离线，日线可回到 1990。</div>');
     }
     if (isGlobalCode(lastCode)) {
       const g = GLOBAL_MAP[String(lastCode).toUpperCase()] || {};
@@ -30442,8 +30308,8 @@ const ms = merged[sa.i], me = merged[eb.i];
         + '全球指数 / 铂钯 / 天然气暂无日线，请用分钟周期看。</div>');
     }
     if (!hostLocal) {
-      notes.push('<div class="sp-note">云端页面用不了本机的 stockdb 与通达信离线：这两个源只在你自己的电脑上。'
-        + '想用它们，双击 <b>启动行情服务.bat</b> 后打开 '
+      notes.push('<div class="sp-note">云端页面用不了本机的通达信离线数据（只在你自己的电脑上）。'
+        + '想用它，双击 <b>启动行情服务.bat</b> 后打开 '
         + '<a class="sp-link" href="' + PAGE_LOCAL + '" target="_blank" rel="noopener">' + PAGE_LOCAL + '</a>。</div>');
     }
     out.push('<details class="sp-more"><summary>查看说明</summary><div class="sp-more-b">' + notes.join('') + '</div></details>');
@@ -30461,8 +30327,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       else if (/^akshare/i.test(src)) { val = 'akshare'; cls = 'net'; }
       else if (/^通达信在线/.test(src)) { val = '通达信在线'; cls = 'net'; }
       else if (/^通达信/.test(src)) { val = '通达信离线'; cls = 'loc'; }
-      else if (/^本机历史/.test(src)) { val = '行情库+在线'; cls = 'loc'; }
-      else if (isLocalSrc(src)) { val = 'stockdb'; cls = 'loc'; }
+      else if (/^本机历史/.test(src)) { val = '通达信+在线'; cls = 'loc'; }
       else if (/金十/.test(src)) { val = '金十'; cls = 'j10'; }
       else if (/外盘/.test(src)) { val = '外盘'; cls = 'abroad'; }
       else {
@@ -30484,7 +30349,6 @@ const ms = merged[sa.i], me = merged[eb.i];
     out.push(srcLocalTabsHtml(hostLocal));
     const tab = hostLocal ? srcLocalTab : 'on';
     if (tab === 'off') {
-      out.push(srcDbHtml(true));
       out.push(srcTdxHtml(true));
     } else {
       out.push(srcOnlineListHtml(hostLocal));
@@ -30601,7 +30465,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   $('srcBtn').addEventListener('click', e => {
     e.stopPropagation();
     toggleSrcPop();
-    if (!sdState.probed) probeServer();    // 首次点开时补一次服务端探测
+    if (!srvBuild) probeServer();    // 首次点开时补一次服务端版本探测
   });
   // 本机服务跟着命令行窗口活：窗口一关，页面还开着、接口全断。连续两次取不到数据就
   // 提示检查服务，不再自动切到在线版——云端只有免费源，跳过去反而丢掉本机历史数据。
@@ -30809,7 +30673,7 @@ const ms = merged[sa.i], me = merged[eb.i];
   probeServer();
   // 存句柄：单页常驻时影响有限，但页面一旦被做成可卸载的组件/嵌入到别的宿主里，
   // 这个无法 clear 的 2 分钟心跳就会一直对着已销毁的 DOM 跑（probeServer 里会改提示条）。
-  let probeTimer = setInterval(probeServer, 120000);   // 本地库开关是静态的，两分钟探一次足够
+  let probeTimer = setInterval(probeServer, 120000);   // 服务版本探测两分钟一次足够
   function stopProbeServer() { if (probeTimer) { clearInterval(probeTimer); probeTimer = 0; } }
 
   // ---------- 周期切换 ----------
@@ -31136,7 +31000,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       setView: (a2, b2) => { view.start = a2; view.count = b2; clampView(); drawSoon(); },
       lgApply: (k, v) => lgApply(k, v),
       // 页面把自己当「本机版」还是「云端版」——手机走 https 8443 时必须仍是本机版，
-      // 否则行情库/通达信离线整块消失，这个口留着方便以后回归验证。
+      // 否则通达信离线整块消失，这个口留着方便以后回归验证。
       onLocalSite: () => onLocalSite(),
       getBarsLen: () => (bars ? bars.length : 0),
       // 盘口快照（换手折算要用流通市值）：卡片上写「取不到流通市值」时先看这里是不是请求失败
