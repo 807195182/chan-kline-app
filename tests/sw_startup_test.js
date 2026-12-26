@@ -16,7 +16,7 @@ async function run() {
   const listeners = {};
   const cacheEntries = new Map();
   const browserEntries = new Map();
-  const server = new Map([['/app.js', { body: 'v278-app', etag: 'v278', status: 200 }]]);
+  const server = new Map([['/app.js', { body: 'v-prev-app', etag: 'v-prev', status: 200 }]]);
   const stats = { full: 0, notModified: 0 };
   let online = true;
   const caches = {
@@ -57,20 +57,20 @@ async function run() {
   };
 
   const first = await fetchThroughWorker(request('/app.js'));
-  assert.strictEqual(first.body, 'v278-app');
+  assert.strictEqual(first.body, 'v-prev-app');
   await new Promise(resolve => setImmediate(resolve));
   const second = await fetchThroughWorker(request('/app.js'));
-  assert.strictEqual(second.body, 'v278-app');
+  assert.strictEqual(second.body, 'v-prev-app');
   assert.deepStrictEqual(stats, { full: 1, notModified: 1 });
 
-  server.set('/app.js', { body: 'v279-app', etag: 'v279', status: 200 });
+  server.set('/app.js', { body: 'v280-app', etag: 'v280', status: 200 });
   const updated = await fetchThroughWorker(request('/app.js'));
-  assert.strictEqual(updated.body, 'v279-app');
+  assert.strictEqual(updated.body, 'v280-app');
   assert.strictEqual(stats.full, 2);
 
   online = false;
   const offline = await fetchThroughWorker(request('/app.js'));
-  assert.strictEqual(offline.body, 'v279-app');
+  assert.strictEqual(offline.body, 'v280-app');
   assert.strictEqual(await fetchThroughWorker(request('/api/kline')), null);
 
   const scripts = [...html.matchAll(/<script\b[^>]*\bsrc="\.\/(chan|strategy|app)\.js"[^>]*>/g)];

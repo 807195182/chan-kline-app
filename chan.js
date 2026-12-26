@@ -18,7 +18,7 @@
 (function (root) {
   // 缠论核心算法/数据结构版本：仅当判笔/线段/中枢/买卖点口径或快照、结果结构发生不兼容变化时递增；
   // 与页面 UI 版本（app.js 的 window.__CHAN_VER）解耦，避免无关 UI 更新导致历史快照全部失效。
-  const CHAN_ALGO_VER = '2';
+  const CHAN_ALGO_VER = '3';
   // 缠论K线包含处理（与后端 kline_inclusion 同规则）：
   // 向上取「高高」，向下取「低低」；方向由前两根非包含K线判定，首根默认向上。
   function chanMerge(list) {

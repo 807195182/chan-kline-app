@@ -44,7 +44,7 @@
 
 ## PWA 与证书
 
-- PWA 入口为 `kline.html`；`app.js` 内 `window.__CHAN_VER` 为应用/UI 版本（当前 `v279`），注册 `sw.js?v=<版本>`，旧缓存按版本清理；`chan.js` 的 `CHAN_ALGO_VER` 为算法版本，与 UI 版本解耦。
+- PWA 入口为 `kline.html`；`app.js` 内 `window.__CHAN_VER` 为应用/UI 版本（当前 `v280`），注册 `sw.js?v=<版本>`，旧缓存按版本清理；`chan.js` 的 `CHAN_ALGO_VER` 为算法版本（当前 `3`），与 UI 版本解耦。
 - 局域网自签证书：`tools/make_cert.py` 在 `tools/certs/` 生成 CA 与服务器证书。
   - 首次或换机器：`python tools/make_cert.py --force`（手机会要求重新安装 `tools/certs/ca.crt`）。
   - 仅换网段/加 IPv6：`python tools/make_cert.py --srv-only`（手机无需重装 CA）。
@@ -57,14 +57,14 @@
 - 语法检查：
   - `node --check app.js chan.js tests/chan.test.js strategy.js notify_scan.js boot.js sw.js`
   - `python -m py_compile server.py dispatcher.py source_adapters.py build_single.py`
-- 回归测试：`node tools/run_jest_lite.js tests/chan.test.js`（当前基线 111/111 通过）。
+- 回归测试：`node tools/run_jest_lite.js tests/chan.test.js`（当前基线 112/112 通过）。
 - 通知回归：`python tests/notify_scan_test.py`（当前基线 12/12 通过，可直接在仓库根执行，无需设置 `PYTHONPATH`）。
 - 证书续期回归：`python tests/cert_renew_test.py`（当前基线 4/4 通过，仅用临时目录，不触碰生产证书）。
 - SW/启动专项：`node tests/sw_startup_test.js`（通过；核对 SW 条件缓存/更新/离线回退与 `chan→strategy→app` 的 `defer` 顺序）。
 - 单文件构建：`python build_single.py --check`，再 `python build_single.py`，产物 `dist/kline.single.html`。构建会把 `holdings/trades.json` 最新快照内联进产物，**该产物含个人账本数据，勿公开分发**；当前运行中的 8443 服务不依赖 `dist/`。
 - 隔离冒烟：`python tests/smoke.py`（以 `KLINE_PORT=8126`、`KLINE_HTTP=1` 启动临时实例，不占用 8443、不发企业微信）。
 - 服务端安全回归：`python tests/sectest.py`（临时端口 8124/8125，不触碰 8443）。
-- 线上只读冒烟：`curl -k https://127.0.0.1:8443/api/version`、`/kline.html`、`/app.js`、`/api/sdstate` 等只读 GET；当前版本应为 `v279`（`/api/trades` 在无同源鉴权上下文时返回 403 属预期）。
+- 线上只读冒烟：`curl -k https://127.0.0.1:8443/api/version`、`/kline.html`、`/app.js`、`/api/sdstate` 等只读 GET；当前版本应为 `v280`（`/api/trades` 在无同源鉴权上下文时返回 403 属预期）。
 
 ## 数据与配置（禁止误删/误提交）
 

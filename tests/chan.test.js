@@ -1680,7 +1680,7 @@ describe('⑪ app 历史快照与走势重建回归', () => {
 
   test('线段快照按算法版本隔离：UI 版本不影响读取，新算法不覆盖旧快照', () => {
     const r = CC.computeSummary(BARS, 1);
-    expect(CC.CHAN_ALGO_VER).toBe('2');
+    expect(CC.CHAN_ALGO_VER).toBe('3');
     expect(typeof CC.CHAN_ALGO_VER).toBe('string');
     const store = makeStore();
     const app = loadHistoryApp(store, { ver: VER });
@@ -1691,13 +1691,17 @@ describe('⑪ app 历史快照与走势重建回归', () => {
       + '|algo=' + encodeURIComponent(CC.CHAN_ALGO_VER);
     const oldAlgoKey = app.segmentHistoryStorageKey(DATA, {}, '1');
     const oldAlgoRaw = JSON.stringify({ v: 2, ver: '1', records: [{ startDate: '2024-01-01', endDate: '2024-01-02', dir: 'up', case: 'gap', level: 2 }] });
+    const prevAlgoKey = app.segmentHistoryStorageKey(DATA, {}, '2');
+    const prevAlgoRaw = JSON.stringify({ v: 2, ver: '2', records: [{ startDate: '2024-06-01', endDate: '2024-06-02', dir: 'down', case: 'nogap', level: 2 }] });
     store.setItem(legacyKeyV1, legacyRaw);
     store.setItem(legacyKeyV2, legacyRaw);
     store.setItem(oldAlgoKey, oldAlgoRaw);
+    store.setItem(prevAlgoKey, prevAlgoRaw);
     app.freezeSegmentHistory(r, DATA, {});
     expect(store.map.get(legacyKeyV1)).toBe(legacyRaw);
     expect(store.map.get(legacyKeyV2)).toBe(legacyRaw);
     expect(store.map.get(oldAlgoKey)).toBe(oldAlgoRaw);
+    expect(store.map.get(prevAlgoKey)).toBe(prevAlgoRaw);
     const key = app.segmentHistoryStorageKey(DATA, {}, CC.CHAN_ALGO_VER);
     const p1 = JSON.parse(store.map.get(key));
     expect(key.indexOf('chan.segment.history.v3:')).toBe(0);

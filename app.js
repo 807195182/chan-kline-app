@@ -40,8 +40,8 @@
   } catch (e) {}
   /* 版本标识：每发布一次递增。顶栏按钮「更新 vN」直接读取这里，
      点它可强制清缓存拉新版，也能一眼确认当前打开的是不是最新版。 */
-  window.__CHAN_VER = 'v279';
-  window.__CHAN_BUILD = '2026-12-26 08:25';
+  window.__CHAN_VER = 'v280';
+  window.__CHAN_BUILD = '2026-12-26 10:02';
   /* 强制更新：清掉所有 Cache Storage → 触发 SW 更新 → 带破缓存参数重载。
      standalone 没有地址栏、通常也没有下拉刷新，用户只能靠这个入口自救。 */
   window.__chanForceUpdate = function () {
@@ -2756,7 +2756,7 @@ function sanitizeBars(arr) {
   const SEG_HISTORY_PREFIX = 'chan.segment.history.v3:';
   // 算法版本：读取 chan.js 的 CHAN_ALGO_VER（与 UI 版本 window.__CHAN_VER 解耦）。
   // Node 等无 window 环境或旧核心未导出时回退到当前算法版本，避免直接访问 window 抛错。
-  const CHAN_ALGO_FALLBACK = '2';
+  const CHAN_ALGO_FALLBACK = '3';
   function chanAlgoVer() {
     try {
       const cc = (typeof ChanCore !== 'undefined' && ChanCore)

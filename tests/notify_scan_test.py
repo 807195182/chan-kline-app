@@ -38,7 +38,7 @@ class NotifyScanGuardTests(unittest.TestCase):
     def run_scan(self, events, send_result=None, fresh_side_effect=None):
         item = {'key': self.stock_key + '|' + self.period, 'stock': self.stock_key,
                 'period': self.period, 'bars': [{'d': self.now.strftime('%Y-%m-%d 00:00')}]}
-        output = {'ok': True, 'algoVersion': '2', 'results': [
+        output = {'ok': True, 'algoVersion': '3', 'results': [
             {'key': item['key'], 'stock': self.stock_key, 'period': self.period, 'events': events}
         ]}
         calls = []
@@ -49,7 +49,7 @@ class NotifyScanGuardTests(unittest.TestCase):
             calls.append((args, dict(marks)))
             return send_result or {'ok': True}
 
-        patches = [patch.object(server, '_notify_algo_version', return_value='2'),
+        patches = [patch.object(server, '_notify_algo_version', return_value='3'),
                    patch.object(server, '_notify_node', return_value='node'),
                    patch.object(server, '_notify_fetch', return_value=(item, '')),
                    patch.object(server.subprocess, 'run', return_value=type('P', (), {
@@ -71,7 +71,7 @@ class NotifyScanGuardTests(unittest.TestCase):
                 'confirm_at': at, 'fresh_at': self.now.strftime('%Y-%m-%d %H:%M'),
                 'seq': seq, 'pending': False, 'cats': ['b2'], 'body': 'test'}
 
-    def seen(self, marks, algo='2'):
+    def seen(self, marks, algo='3'):
         return {self.stock_key: {self.period: {'v': 3, 'a': algo, 'm': marks}}}
 
     def test_historical_event_cannot_use_latest_fresh_at(self):
