@@ -2151,7 +2151,7 @@ def agg_minute(bars, mins):
     return out
 
 
-_FQ_CACHE = {}          # (code, period, fq) -> (ts, bars, source)；腾讯对同一 URL 高频请求会回 501
+_FQ_CACHE = {}          # (sym, period, fq) -> (ts, bars, source)；腾讯对同一 URL 高频请求会回 501
 _FQ_TTL = 45.0
 
 
@@ -2168,7 +2168,7 @@ def kline_tx_fq(code, market, period, fq):
     fqn = 'qfq' if int(fq) == 1 else 'hfq'
     # 腾讯对日线只给到约 800 根（传更大值反而被截到 641），周/月各 640/303 根；
     # 想要更长历史的复权序列得靠东财 fqt，它在本机网络常被断连，所以这里按上限取。
-    ckey = (code, period, int(fq))
+    ckey = (sym, period, int(fq))
     hit = _FQ_CACHE.get(ckey)
     if hit and (time.time() - hit[0]) < _FQ_TTL:
         return hit[1], '', hit[2]
@@ -2992,9 +2992,9 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
     skip_stockdb = str(market) == '1' and str(code).startswith('000')
     local_err = None
     dsrc_req = dsrc
-    if fq and dsrc not in ('tonline', 'auto'):
-        # 复权序列只有线上东财 / 通达信在线给（本机库、通达信离线都是原始成交价），
-        # 所以请求复权时跳过本机优先链；拿不到再退不复权并标注。
+    if fq and dsrc != 'tonline':
+        # 复权序列只有线上东财 / 腾讯 / 通达信在线给（本机库、通达信离线都是原始成交价），
+        # 所以请求复权时跳过本机优先链（含 auto）；拿不到再退不复权并标注。
         dsrc = 'online'
     if dsrc == 'tonline':
         if not _src_on('tonline'):
@@ -3085,8 +3085,10 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
         name = lookup_name(code, market) or code
     if fq and not ('前复权' in (source or '') or '后复权' in (source or '')):
         # 指数没有复权序列（腾讯/东财都不给），线上取到的仍是原始价；
-        # 这时按原模式重走一遍，换来更长的历史与本机库口径，别为了「复权」缩成 800 根。
-        return get_kline(code, market, period, dsrc_req, 0)
+        # 这时按原模式重走一遍，换来更长的历史与本机库口径，别为了「复权」缩成 800 根，
+        # 并在来源里明确标出降级，不冒充复权成功。
+        bars, name, source = get_kline(code, market, period, dsrc_req, 0)
+        return bars, name, (source or '') + '(复权不可用，降级不复权)'
     return bars, name, source
 
 

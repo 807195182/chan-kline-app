@@ -328,6 +328,11 @@
   // 复权档位：0 不复权 / 1 前复权 / 2 后复权。存本地，刷新后保持上次的选择。
   let fqMode = 0;
   try { const _f = parseInt(localStorage.getItem('chan.fq') || '0', 10); if (_f === 1 || _f === 2) fqMode = _f; } catch (e) {}
+  // 多周期窗格按宿主统一的 fq 初始化，不各读 localStorage
+  if (IS_EMBED) {
+    const _q = parseInt(new URLSearchParams(location.search).get('fq') || '0', 10);
+    if (_q === 0 || _q === 1 || _q === 2) fqMode = _q;
+  }
   const FQ_TXT = ['不复权', '前复权', '后复权'];
   const fqQ = () => (fqMode ? '&fq=' + fqMode : '');
   try {
@@ -6048,7 +6053,18 @@ function sanitizeBars(arr) {
   }
   function multiFrameUrl(code, period) {
     return multiPageBase() + '?embed=1&code=' + encodeURIComponent(code || lastCode)
-      + '&period=' + encodeURIComponent(period || '4');
+      + '&period=' + encodeURIComponent(period || '4') + fqQ();
+  }
+  function multiPaneTitle(period) {
+    const nm = (PERIOD_MAP[period] || {}).name || period;
+    return period === 'fs' ? nm : nm + ' · ' + FQ_TXT[fqMode];
+  }
+  function multiPaneLabel(pane, period) {
+    const t = multiPaneTitle(period);
+    const h = pane.querySelector('.multi-pane-head');
+    if (h) h.textContent = t;
+    const f = pane.querySelector('iframe');
+    if (f) f.title = t;
   }
   const MULTI_PICK = ['4', '3', '2', '1', '0', '7', '12', '5', '6', '10', '11', 'fs'];
   // 工具栏 / 图例 / 日志里的按钮在单周期下的点击逻辑保持原样；多周期里把这串点击原样重放给每个窗格，
@@ -6131,10 +6147,14 @@ function sanitizeBars(arr) {
     const pane = document.createElement('section');
     pane.className = 'multi-pane';
     pane.dataset.code = code; pane.dataset.period = period;
+    const head = document.createElement('div');
+    head.className = 'multi-pane-head';
+    head.textContent = multiPaneTitle(period);
     const f = document.createElement('iframe');
     f.className = 'multi-frame';
-    f.title = 'K线图 · ' + ((PERIOD_MAP[period] || {}).name || period);
+    f.title = multiPaneTitle(period);
     f.src = multiFrameUrl(code, period);
+    pane.appendChild(head);
     pane.appendChild(f);
     host.appendChild(pane);
     return pane;
@@ -6155,6 +6175,14 @@ function sanitizeBars(arr) {
   window.addEventListener('message', e => {
     const d = e.data;
     if (!d) return;
+    if (IS_EMBED && d.type === 'chan-multi-fq') {
+      if (d.fq === 0 || d.fq === 1 || d.fq === 2) setFqMode(d.fq);
+      return;
+    }
+    if (!IS_EMBED && d.type === 'chan-pane-fq') {
+      if (d.fq === 0 || d.fq === 1 || d.fq === 2) setFqMode(d.fq);
+      return;
+    }
     if (d.type === 'chan-pane-ready') {
       const host = document.getElementById('multiHost');
       if (!host) return;
@@ -6214,7 +6242,10 @@ function sanitizeBars(arr) {
     if (!host) return;
     [...host.children].forEach(p => {
       const f = p.querySelector('iframe');
-      if (f && f.contentWindow === e.source) p.dataset.period = d.period;
+      if (f && f.contentWindow === e.source) {
+        p.dataset.period = d.period;
+        multiPaneLabel(p, d.period);
+      }
     });
   });
   function clearMultiLayout() {
@@ -29484,7 +29515,7 @@ const ms = merged[sa.i], me = merged[eb.i];
       } else {
         let data = null;
         const q = '/api/kline?code=' + encodeURIComponent(code) + '&period=' + per
-          + '&market=' + mk + '&cat=' + encodeURIComponent(cat || '') + dsrcQ(code, cat) + (src ? '&src=' + encodeURIComponent(src) : '') + CSV_PAGE_Q;
+          + '&market=' + mk + '&cat=' + encodeURIComponent(cat || '') + dsrcQ(code, cat) + fqQ() + (src ? '&src=' + encodeURIComponent(src) : '') + CSV_PAGE_Q;
         if (TX_MIN_STEP[per]) {
           // 分钟周期：后端拿深度历史，腾讯拿实时末根，合并后既是最新 K 线又不丢历史
           let base = null, tx = null;
@@ -29909,6 +29940,19 @@ const ms = merged[sa.i], me = merged[eb.i];
       else localStorage.removeItem('chan.fq');
     } catch (e) {}
     fqSync();
+    if (multiN > 1) {
+      const host = document.getElementById('multiHost');
+      if (host) [...host.children].forEach(p => {
+        multiPaneLabel(p, p.dataset.period);
+        try {
+          const f = p.querySelector('iframe');
+          if (f && f.contentWindow) f.contentWindow.postMessage({ type: 'chan-multi-fq', fq: m }, '*');
+        } catch (e) {}
+      });
+    }
+    if (IS_EMBED) {
+      try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'chan-pane-fq', fq: m }, '*'); } catch (e) {}
+    }
     for (const k in periodStates) delete periodStates[k];
     periodSeq++;
     periodGen = '';
