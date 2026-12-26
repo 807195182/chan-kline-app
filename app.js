@@ -5,7 +5,7 @@
      ① PWA 安装（manifest 与图标内联为 data-URI，运行时补 start_url/scope）
      ② 主程序：K线渲染、缠论、取数回退链、行情列表、数据源浮层…
    依赖 DOM：index/kline.html 的骨架与 #embed-data（离线兜底 JSON）必须在它之前存在，
-   因此以 <script src> 放在 </body> 前，按普通脚本（非 defer）同步执行。
+   因此以 defer 脚本放在 </body> 前，待完整 DOM（含 #embed-data）解析后按顺序执行。
    ============================================================ */
 
 
