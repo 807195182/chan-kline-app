@@ -11,13 +11,12 @@ r"""
                                           K 线主体（日/周/月/季/年 + 5/15/30/60 分 + 1 分）
 
 数据来源：
-    · dsrc=auto    历史（两天前）优先通达信离线 → stockdb；最近 2 个交易日一律走在线，
-                   按「通达信在线 → 东财 → 新浪 → 腾讯」退让，两截按重叠日收盘价对齐后拼接。
-                   在线整段取不到时退回旧逻辑（本地数据 + 落后才补尾巴），宁可旧不要空。
-    · dsrc=online  「在线源」这一路的顺序：通达信在线（TCP 7709）→ 东财 → 新浪 → 腾讯。
-                   通达信在线历史最深、自带前/后复权，只有在它取不到时才退 HTTP 源。
-    · 日/周/月     东方财富 push2his（能拿到全历史，上证日线 8760 根）
-    · 季/年        由东财月线聚合（3 根一季、12 根一年）
+    · dsrc=auto    历史（两天前）实测优先通达信离线（日线 5~14ms）→ stockdb；最近 2 个交易日走在线补尾。
+                   在线：指数先通达信在线；个股/ETF 复权先腾讯、东财兜底，不复权先新浪、东财/腾讯兜底。
+    · dsrc=online  「在线源」：分钟 1 分腾讯、其余新浪→腾讯；日/周/月复权腾讯→东财，
+                   不复权新浪→东财→腾讯。东财实测直连即断，失败冷却 300s，只作兜底。
+    · 日/周/月     新浪 money.finance（不复权约 6000 根，实测 0.2~0.4s）；腾讯复权（0.2s，日线 800/周 640/月 303 根）
+    · 季/年        由月线聚合（3 根一季、12 根一年）
     · 5/15/30/60 分 新浪 money.finance（datalen 可到 5011，够缠论结构用）
     · 1 分         腾讯 ifzq（1 分钟只有它给，约 800 根）
     · 外盘期货     /api/hf?code=hf_CL&period=4，源顺序由环境变量 KLINE_HF_SOURCES 决定，
@@ -1237,7 +1236,7 @@ def norm_day(d):
 
 
 # ---------------- 数据源 ----------------
-_EM_FAIL = {'until': 0.0}   # 东财断连后冷却 60s：别每次都重试三轮拖慢新浪/腾讯兜底
+_EM_FAIL = {'until': 0.0}   # 东财断连后冷却 300s：实测直连多次 0.1s 即断，别周期性拖慢兜底
 
 
 def kline_em(code, market, period, fqt=0):
@@ -1253,15 +1252,15 @@ def kline_em(code, market, period, fqt=0):
            + '&fqt=' + str(fqt) + '&beg=0&end=20500101&lmt=1000000')
     j = None
     last_err = None
-    for _try in range(3):                       # 东财偶发直接断连，重试两次能救回大半
+    for _try in range(2):                       # 东财偶发断连；实测多失败在 0.1s 即返回，最多重试一次
         try:
             j = json.loads(http_get(url))
             break
         except Exception as e:
             last_err = e
-            time.sleep(0.25 * (_try + 1))
+            time.sleep(0.1 * (_try + 1))
     if j is None:
-        _EM_FAIL['until'] = time.time() + 60
+        _EM_FAIL['until'] = time.time() + 300
         raise last_err or RuntimeError('东财无响应')
     data = j.get('data') or {}
     out = []
@@ -1708,7 +1707,9 @@ def _sd_rows(table, code):
         _SD_DOWN_UNTIL = time.time() + 5.0
         raise RuntimeError('本机行情库 stockdb 未启动（127.0.0.1:7899 无监听）')
     from stockdb import rd
-    return list(rd.vals(table, str(code) + '*'))
+    # stockdb 新版 2 参通配（code*）全表查询会取回超长数据并报 Invalid data length；
+    # 3 参前缀（code, '*'）实测日线 6071 根 28ms，分钟表按上述前缀分页也只走 3 参。
+    return list(rd.vals(table, str(code), '*'))
 
 
 def _sd_date(d):
@@ -2155,6 +2156,35 @@ _FQ_CACHE = {}          # (sym, period, fq) -> (ts, bars, source)；腾讯对同
 _FQ_TTL = 45.0
 
 
+def _tx_hfq_ok(bars, code, market, kind):
+    """腾讯后复权等比一致性抽检：纯等比复权在无除权区间 hfq/raw 比值恒定；
+    实测 600519 / 601808 该比值逐日漂移（中位 0.16%~0.24%/日，属等差/其他口径），
+    抽检不过就抛错让上层走东财或降级，不把异常后复权当正常结果。"""
+    try:
+        raw = tx_raw_bars(code, market, kind, 160)
+    except Exception:
+        return True
+    rm = {}
+    for b in raw or []:
+        d = str(b.get('d') or '')[:10]
+        c = b.get('c')
+        if d and c and c > 0:
+            rm[d] = c
+    ratios = []
+    for b in bars[-120:]:
+        d = str(b.get('d') or '')[:10]
+        rc = rm.get(d); c = b.get('c')
+        if rc and c:
+            ratios.append(c / rc)
+    if len(ratios) < 20:
+        return True
+    drift = 0
+    for i in range(1, len(ratios)):
+        if ratios[i - 1] and abs(ratios[i] / ratios[i - 1] - 1) > 0.0008:
+            drift += 1
+    return drift <= 4
+
+
 def kline_tx_fq(code, market, period, fq):
     """腾讯复权序列：fq=1 前复权（qfq）/ fq=2 后复权（hfq）。
 
@@ -2199,6 +2229,8 @@ def kline_tx_fq(code, market, period, fq):
         out.append({'d': norm_day(r[0]), 'o': float(r[1]), 'c': float(r[2]),
                     'h': float(r[3]), 'l': float(r[4]), 'v': float(r[5])})
     out = repair_fq_tail(out, code, market, kind, fq)
+    if fq == 2 and out and not _tx_hfq_ok(out, code, market, kind):
+        raise RuntimeError('腾讯后复权等比一致性抽检未通过（非等比口径，已拒绝）')
     return out, '', ('腾讯' + ('前复权' if fqn == 'qfq' else '后复权'))
 
 
@@ -2454,50 +2486,50 @@ def kline_online(code, market, period, fq=0):
         except Exception as e:
             return [], '', '新浪/腾讯分钟线都取不到：%s' % e
     if period in ('4', '5', '6'):
-        # 顺序按用户口径：东财 → 新浪 → 腾讯（复权时腾讯能给出真复权序列，
-        # 新浪没有复权接口，所以它排在腾讯之前、取到后标明「不复权」）。
+        # 实测：腾讯复权 ~0.2s 稳定、新浪不复权 ~0.2~0.4s（日线 6000 根）、东财直连 0.1s 即断
+        # （连试三轮约 1.8s 失败），所以自动路由把东财降为兜底。复权先腾讯、东财其次；
+        # 不复权先新浪、东财其次、腾讯兜底。复权取不到时退不复权并带「(不复权)」，由上层统一标降级。
         if fq:
+            try:
+                bars, name, source = kline_tx_fq(code, market, period, fq)
+            except Exception:
+                bars, name, source = [], '', ''
+            if bars:
+                return bars, name, source
             try:
                 bars, name, source = kline_em(code, market, period, fq)
             except Exception:
                 bars, name, source = [], '', ''
-            if not bars:
-                try:
-                    bars, name, source = kline_tx_fq(code, market, period, fq)
-                except Exception:
-                    bars, name, source = [], '', ''
             if bars:
                 return bars, name, source
+        sc = {'4': 240, '5': 1200, '6': 7200}[period]
         try:
-            bars, name, source = kline_em(code, market, period, fq)
+            bars, name, source = kline_sina_daily(code, market, sc)
         except Exception:
             bars, name, source = [], '', ''
-        if not bars and fq:                # 复权取不到时退成不复权，并在来源里写明，别冒充
-            try:
-                bars, name, source = kline_em(code, market, period, 0)
-                if bars:
-                    source = (source or '') + '(不复权)'
-            except Exception:
-                bars, name, source = [], '', ''
-        if not bars:                      # 东财整段拒连时退新浪（scale 240/1200/7200）
-            sc = {'4': 240, '5': 1200, '6': 7200}[period]
-            try:
-                bars, name, source = kline_sina_daily(code, market, sc)
-            except Exception:
-                bars, name, source = [], '', ''
-            if bars and fq:
+        if bars:
+            if fq:
                 source = (source or '') + '(不复权)'
-        if not bars:                      # 新浪也不通，腾讯不复权日/周/月兜底
-            try:
-                kind = {'4': 'day', '5': 'week', '6': 'month'}[period]
-                bars = tx_raw_bars(code, market, kind, 800)
-                if bars:
-                    name, source = '', '腾讯财经'
-                    if fq:
-                        source += '(不复权)'
-            except Exception:
-                bars, name, source = [], '', ''
-        return bars, name, source
+            return bars, name, source
+        try:
+            bars, name, source = kline_em(code, market, period, 0)
+        except Exception:
+            bars, name, source = [], '', ''
+        if bars:
+            if fq:
+                source = (source or '') + '(不复权)'
+            return bars, name, source
+        try:
+            kind = {'4': 'day', '5': 'week', '6': 'month'}[period]
+            bars = tx_raw_bars(code, market, kind, 800)
+            if bars:
+                name, source = '', '腾讯财经'
+                if fq:
+                    source += '(不复权)'
+                return bars, name, source
+        except Exception:
+            pass
+        return [], '', ''
     if period in ('10', '11'):
         if fq:
             m1, src1 = [], ''
@@ -2892,7 +2924,7 @@ def _latest_done_trade_day():
 
 
 def kline_online_pref(code, market, period, fq=0, count=None):
-    """「在线源」这一路：指数优先通达信在线，个股走东财/新浪/腾讯；取不到再互相兜底。
+    """「在线源」这一路：指数优先通达信在线；个股/ETF 走在线源（复权腾讯、不复权新浪，东财兜底）。
     通达信在线放最前是因为它走 TCP 7709、不吃 HTTP 限流且自带复权；个股标准通道已知
     整体故障会白等十几秒，所以个股直接走 HTTP 在线源，需要强制通达信在线时用 dsrc=tonline。
     """
@@ -3040,7 +3072,7 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
         local_err = source
     elif dsrc == 'auto':
         # 2026-11-25 口径：历史（两天前）优先通达信离线 → stockdb；
-        # 最近 2 个交易日一律换在线源，顺序「通达信在线 → 东财 → 新浪 → 腾讯」。
+        # 最近 2 个交易日一律换在线源（指数先通达信在线；复权腾讯、不复权新浪，东财兜底）。
         # 在线整段取不到时退回旧逻辑（本地 + 落后才补尾），宁可旧不要空。
         for fn in ((kline_tdx,) if skip_stockdb else (kline_tdx, kline_local)):
             bars, name, source = fn(code, period, market)
@@ -3072,7 +3104,7 @@ def _get_kline_raw(code, market, period, dsrc, fq=0):
     if period == 'fs':
         return None, None, '分时请走 /api/trends'
     # 线上取数统一走 kline_online_pref：先试通达信在线（TCP 7709，历史深、自带复权），
-    # 取不到再走 kline_online（内含腾讯 → 东财 → 新浪的退让逻辑）
+    # 取不到再走 kline_online（内含新浪/腾讯优先、东财兜底的退让逻辑）
     if period not in PERIOD_MIN and period not in ('4', '5', '6', '10', '11'):
         return None, None, '不支持的周期：%s' % period
     try:

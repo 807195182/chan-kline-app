@@ -30075,10 +30075,10 @@ const ms = merged[sa.i], me = merged[eb.i];
   // 完整名称仍用在提示气泡与 toast 里，那里不受宽度限制，写全更好认。
   const SRC_MODE_SHORT = { auto: '自动', tdx: 'TDX离线', tonline: 'TDX在线', local: 'stockdb', online: '在线源', baostock: 'baostock', akshare: 'akshare' };
   const SRC_MODE_DESC = {
-    auto: '依次试：stockdb → 通达信离线 → 在线源（在线源内部优先走通达信在线）',
+    auto: '历史优先通达信离线 → stockdb；最近交易日在线补尾（指数先通达信在线；个股/ETF 复权走腾讯、不复权走新浪，东财兜底）',
     tdx: '通达信离线数据（D:\\通达信软件\\通达信自用版\\vipdoc）：日线含指数与北交所、可回到 1990；分钟线截止到最近一次盘后下载',
     local: '只读 stockdb（E:\\chan-kline-app\\数据源，沪深个股与 ETF），取不到直接报错',
-    online: '跳过本机源：先打通达信在线（TCP 7709，历史最深、自带复权），取不到再退腾讯 / 东财 / 新浪',
+    online: '跳过本机源：指数先打通达信在线（TCP 7709）；个股/ETF 复权优先腾讯、不复权优先新浪，东财兜底',
     tonline: '直连通达信行情服务器（TCP 7709）：历史最深、自带前/后复权、不受网站限流；需本机已装 pytdxdata 且能连外网，云端页面用不了',
     baostock: '免费接口（无 key）：A 股/指数 日/周/月 + 5/15/30/60 分；保守限流（间隔≥1.5s、≤15 次/分、≤600 次/日）+ 缓存 180s + 失败重试/冷却',
     akshare: '免费接口白名单（东财公开接口，无 key）：A 股/ETF 日线与 1/5/15/30/60 分；限流（间隔≥1s、≤30 次/分、≤1500 次/日）+ 缓存 300s + 失败重试/冷却',
@@ -30310,10 +30310,10 @@ const ms = merged[sa.i], me = merged[eb.i];
   // 光列一排名字没用：腾讯/东财/新浪/金十 各自能取什么周期、历史多长都不一样，
   // 这里按 stockdb 那页的口径（名字 + 接口 + 覆盖范围）一行一个写清楚。
   const ONLINE_SRC_INFO = [
-    { id: 'tonline', name: '通达信在线', badge: '免费', api: 'TCP 7709 直连', cover: '在线源默认先走它：历史最深、自带前/后复权', limit: '需本机装 pytdxdata' },
-    { id: 'tx', name: '腾讯', badge: '免费', api: 'qt.gtimg.cn', cover: '实时快照 + 1 分钟 + 日线', limit: '日线最多 800 根' },
-    { id: 'em', name: '东财', badge: '免费', api: 'push2his', cover: '日线全历史、前/后复权最全，分钟线也走它', limit: '' },
-    { id: 'sina', name: '新浪', badge: '免费', api: 'money.finance', cover: '5/15/30/60 分钟与日线', limit: '分钟最长 5011 根' },
+    { id: 'tonline', name: '通达信在线', badge: '免费', api: 'TCP 7709 直连', cover: '指数历史最深、自带复权；个股/ETF 标准通道常解码失败，自动仅用于指数', limit: '需本机装 pytdxdata' },
+    { id: 'tx', name: '腾讯', badge: '免费', api: 'qt.gtimg.cn', cover: '实时快照、1 分钟与分钟线；复权日/周/月实测最快（~0.2s）', limit: '日线最多 800 根、周 640、月 303' },
+    { id: 'em', name: '东财', badge: '免费', api: 'push2his', cover: '日线全历史、前/后复权最全；本机网络实测直连被断（~1.8s 失败），仅作兜底并冷却 300s', limit: '' },
+    { id: 'sina', name: '新浪', badge: '免费', api: 'money.finance', cover: '5/15/30/60 分钟与日/周/月；不复权实测快（~0.2-0.4s）、日线 6000 根', limit: '分钟最长 5011 根' },
     { id: 'ifind', name: 'iFinD', badge: '专业', api: '同花顺接口', cover: '备用通道，需账号授权', limit: '需账号授权' },
     { id: 'j10', name: '金十', badge: '免费', api: '金十数据', cover: '外围标的分钟级行情', limit: '近 24 小时 1 分钟 K 聚合' },
     { id: 'abroad', name: '外盘', badge: '免费', api: '新浪外盘期货', cover: 'hf_ 开头的商品日线', limit: '' },
@@ -30333,9 +30333,9 @@ const ms = merged[sa.i], me = merged[eb.i];
     if (dsrcMode === 'local') return 'stockdb（已锁定）';
     if (dsrcMode === 'tdx') return '通达信离线（已锁定）';
     if (dsrcMode === 'tonline') return '通达信在线（已锁定）';
-    if (dsrcMode === 'online') return hostLocal ? '在线：通达信在线 → 腾讯 → 东财 → 新浪' : '在线：腾讯 → 东财 → 新浪';
+    if (dsrcMode === 'online') return hostLocal ? '在线：通达信在线(指数) → 新浪(不复权) / 腾讯(复权) → 东财兜底' : '在线：新浪(不复权) / 腾讯(复权) → 东财兜底';
     if (dsrcMode === 'baostock' || dsrcMode === 'akshare') return dsrcMode + '（已锁定）';
-    return hostLocal ? 'stockdb → 通达信离线 → 在线（通达信在线优先）' : '腾讯 → 东财 → 新浪';
+    return hostLocal ? '历史：通达信离线 → stockdb → 在线补最新（新浪/腾讯优先，东财兜底）' : '新浪(不复权) / 腾讯(复权) → 东财兜底';
   }
   function srcOnlineCard(x) {
     const s = dsSrcState(x.id);
@@ -30410,8 +30410,8 @@ const ms = merged[sa.i], me = merged[eb.i];
     notes.push('<div class="sp-why" style="color:var(--c89)">'
       + (hostLocal ? SRC_MODE_DESC[dsrcMode]
         : (dsrcMode === 'online'
-          ? '只走在线源：通达信在线 → 腾讯 → 东财 → 新浪（按周期自动挑，下表写的是各周期实际取到的源）'
-          : '云端页面只能走在线源：腾讯 → 东财 → 新浪（云端连不到通达信 7709，下表写的是各周期实际取到的源）'))
+          ? '只走在线源：指数先通达信在线；个股/ETF 复权腾讯、不复权新浪，东财兜底（按周期自动挑，下表写的是各周期实际取到的源）'
+          : '云端页面只能走在线源：新浪(不复权) / 腾讯(复权) 优先，东财兜底（下表写的是各周期实际取到的源）'))
       + '</div>');
     if (dsrcMode === 'baostock' || dsrcMode === 'akshare') {
       const ad = dsAdapters && dsAdapters[dsrcMode];
@@ -30425,12 +30425,14 @@ const ms = merged[sa.i], me = merged[eb.i];
       notes.push('<div class="sp-why" style="color:var(--c89)">本机有两个源：'
         + '<b>stockdb</b>（' + escapeHtml(sdState.home || 'E:\\chan-kline-app\\数据源') + '，沪深个股+ETF，带成交量，更新勤）'
         + '与 <b>通达信离线</b>（D:\\通达信软件\\通达信自用版\\vipdoc，日线含指数/北交所、可回到 1990；分钟线到最近一次盘后下载）。'
-        + '「自动」按 stockdb → 通达信离线 → 在线的顺序取；走到「在线」这一路时，又先打通达信在线再退腾讯 / 东财 / 新浪。</div>');
+        + '「自动」历史优先通达信离线（实测日线 5~14ms、分钟 0.1~0.2s，含指数/北交所）→ stockdb；最近交易日在线补尾，'
+        + '在线指数先通达信在线，个股/ETF 复权优先腾讯、不复权优先新浪，东财实测常断连仅作兜底。</div>');
     }
     if (fqMode) {
-      notes.push('<div class="sp-why" style="color:var(--c89)">复权序列优先来自<b>通达信在线</b>（本地除权除息数据算出）：'
-        + '覆盖全部历史，日线默认 4000 根。它不可用时才退腾讯的前/后复权（日线约 800 根、周 640、月 303）；'
-        + '想看不复权的原始价，切回「不复权」走行情库 / 通达信离线，日线可回到 1990。</div>');
+      notes.push('<div class="sp-why" style="color:var(--c89)">复权序列：指数/可用时优先<b>通达信在线</b>（历史深、自带复权）；'
+        + '个股/ETF 实测通达信在线标准通道失败，自动走<b>腾讯</b>前/后复权（日线约 800 根、周 640、月 303），'
+        + '腾讯后复权如果等比一致性抽检不过会拒绝并降级为不复权；东财兜底。'
+        + '想看不复权原始价，切回「不复权」走行情库 / 通达信离线，日线可回到 1990。</div>');
     }
     if (isGlobalCode(lastCode)) {
       const g = GLOBAL_MAP[String(lastCode).toUpperCase()] || {};
