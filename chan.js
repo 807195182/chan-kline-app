@@ -1424,9 +1424,11 @@
     const items = o.items || parts;
     const eps = 1e-9;
     const relOf = (a, b) => {
-      // 走势向中枢的非重叠按波动区间 [DD,GG] 判（定理二口径）
-      const aDD = a.DD != null && Number.isFinite(+a.DD) ? +a.DD : a.ZD, aGG = a.GG != null && Number.isFinite(+a.GG) ? +a.GG : a.ZG;
-      const bDD = b.DD != null && Number.isFinite(+b.DD) ? +b.DD : b.ZD, bGG = b.GG != null && Number.isFinite(+b.GG) ? +b.GG : b.ZG;
+      // 未合并档（plain/up9）中枢的构建、框区间与三买三卖结束都用核心区间 [ZD,ZG]，走势分组同口径，
+      // 避免延伸外波动界 GG/DD 把相邻中枢全部判重叠并 skip；expand（已按定理二合并波动重叠中枢）与未标档仍按 [DD,GG] 判。
+      const core = a.alg === 'plain' || a.alg === 'up9';
+      const aDD = !core && a.DD != null && Number.isFinite(+a.DD) ? +a.DD : a.ZD, aGG = !core && a.GG != null && Number.isFinite(+a.GG) ? +a.GG : a.ZG;
+      const bDD = !core && b.DD != null && Number.isFinite(+b.DD) ? +b.DD : b.ZD, bGG = !core && b.GG != null && Number.isFinite(+b.GG) ? +b.GG : b.ZG;
       if (bDD > aGG + eps) return 'up';
       if (bGG < aDD - eps) return 'down';
       return 'over';
