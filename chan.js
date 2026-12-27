@@ -1261,7 +1261,11 @@
   // 线段划分入口：判定 → 后处理 → 不变量校验。
   function buildSegments(bis, m) {
     const raw = judgeSegments(bis, m);
+    // 进行中的尾笔可以参与确认前面的笔，但不能自身成为正式线段的端点。
+    const touchesPending = s => bis[s.start].pending || bis[s.end].pending;
+    for (const s of raw) if (touchesPending(s)) s.prov = true;
     const out = postProcessSegments(bis, raw);
+    for (const s of out) if (touchesPending(s)) s.prov = true;
     // 结构不变量被破坏说明后处理写出了非法段：不静默吞掉，交给日志与测试。
     if (out.inv.hard.length) console.warn('[chan] 线段结构不变量被破坏: ' + out.inv.hard.join('; '));
     Object.defineProperty(out, 'rawCount', { value: raw.length, enumerable: false });
@@ -1327,22 +1331,28 @@
     }
     const out = bis.slice();
     const eM = m.length - 1;
+    const atM = k => {
+      for (let q = last.e + 1; q < m.length; q++) if (k <= m[q].e) return q;
+      return eM;
+    };
+    const hiM = atM(hiAt), loM = atM(loAt);
+    hi = m[hiM].h; lo = m[loM].l;
     if (last.dir === 'up') {
       if (hi > last.hi) {
-        out[out.length - 1] = { dir: 'up', lo: last.lo, hi, s: last.s, e: eM };
+        out[out.length - 1] = { dir: 'up', lo: last.lo, hi, s: last.s, e: hiM, pending: true };
         // 新高之后若还有回落，补一笔反向的进行中笔：否则新高的那根 K 线整体被并进
         // 「最后一笔」里，段终点永远停在旧高点、也不会随突破更新。
-        let rl = Infinity;
-        for (let k = hiAt + 1; k < bars.length; k++) if (bars[k].l < rl) rl = bars[k].l;
-        if (rl < Infinity) out.push({ dir: 'down', hi, lo: rl, s: last.e, e: eM });
-      } else out.push({ dir: 'down', hi: last.hi, lo, s: last.e, e: eM });
+        let rl = Infinity, rlM = -1;
+        for (let q = hiM + 1; q < m.length; q++) if (m[q].l < rl) { rl = m[q].l; rlM = q; }
+        if (rlM >= 0) out.push({ dir: 'down', hi, lo: rl, s: hiM, e: rlM, pending: true });
+      } else out.push({ dir: 'down', hi: last.hi, lo, s: last.e, e: loM, pending: true });
     } else {
       if (lo < last.lo) {
-        out[out.length - 1] = { dir: 'down', lo, hi: last.hi, s: last.s, e: eM };
-        let rh = -Infinity;
-        for (let k = loAt + 1; k < bars.length; k++) if (bars[k].h > rh) rh = bars[k].h;
-        if (rh > -Infinity) out.push({ dir: 'up', lo, hi: rh, s: last.e, e: eM });
-      } else out.push({ dir: 'up', lo: last.lo, hi, s: last.e, e: eM });
+        out[out.length - 1] = { dir: 'down', lo, hi: last.hi, s: last.s, e: loM, pending: true };
+        let rh = -Infinity, rhM = -1;
+        for (let q = loM + 1; q < m.length; q++) if (m[q].h > rh) { rh = m[q].h; rhM = q; }
+        if (rhM >= 0) out.push({ dir: 'up', lo, hi: rh, s: loM, e: rhM, pending: true });
+      } else out.push({ dir: 'up', lo: last.lo, hi, s: last.e, e: hiM, pending: true });
     }
     return out;
   }
@@ -1947,7 +1957,7 @@
   const lastSeg0 = segRaw0[segRaw0.length - 1];
   const lastProv = !!(lastSeg0 && lastSeg0.prov);
   const segArr = lastProv ? segRaw0.slice(0, -1) : segRaw0;
-    const pendSeg = lastProv
+    const pendSeg = lastProv && segBis.length - lastSeg0.start >= 3
       ? { start: lastSeg0.start, ext: lastSeg0.end, dir: lastSeg0.dir, level: 2 }
       : pendingSegment(segBis, segArr);
     const segZsRaw0 = buildSegZs(segArr, segBis, false, null);

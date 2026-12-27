@@ -40,8 +40,8 @@
   } catch (e) {}
   /* 版本标识：每发布一次递增。顶栏按钮「更新 vN」直接读取这里，
      点它可强制清缓存拉新版，也能一眼确认当前打开的是不是最新版。 */
-  window.__CHAN_VER = 'v285';
-  window.__CHAN_BUILD = '2026-12-27 10:59';
+  window.__CHAN_VER = 'v286';
+  window.__CHAN_BUILD = '2026-12-27 19:19';
   /* 强制更新：清掉所有 Cache Storage → 触发 SW 更新 → 带破缓存参数重载。
      standalone 没有地址栏、通常也没有下拉刷新，用户只能靠这个入口自救。 */
   window.__chanForceUpdate = function () {
@@ -7592,17 +7592,8 @@ function sanitizeBars(arr) {
         const xMid = m => (xAt(m.s) + xAt(m.e) + cw) / 2;
         const x1 = xMid(m0);
         const y1 = y(dirUp ? b0.lo : b0.hi);
-        let eBar = null, ePx = dirUp ? -Infinity : Infinity;
-        const kEnd = Math.min(be.e, merged.length - 1);
-        for (let k = b0.s; k <= kEnd; k++) {
-          const mm = merged[k];
-          if (!mm) continue;
-          if (dirUp ? mm.h > ePx : mm.l < ePx) { ePx = dirUp ? mm.h : mm.l; eBar = mm; }
-        }
-        if (!eBar) { eBar = m1; ePx = dirUp ? m1.h : m1.l; }
-        // 价格用「这根笔自己的极值」，避免扫描时混进后面延伸出来的新高/新低
-        ePx = dirUp ? be.hi : be.lo;
-        const x2 = xMid(eBar);
+        const ePx = dirUp ? be.hi : be.lo;
+        const x2 = xMid(m1);
         const y2 = y(ePx);
         if (x2 > x1 + 0.5 && !((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW))) {
           ctx.save();
@@ -8775,9 +8766,9 @@ const ms = merged[sa.i], me = merged[eb.i];
       const ma = a && merged[a.s], mb = b && merged[b.e];
       if (!ma || !mb) continue;
       const x1 = (xAt(ma.s) + xAt(ma.e) + cw) / 2;
-      const y1 = a.dir === 'up' ? y(ma.l) : y(ma.h);
+      const y1 = a.dir === 'up' ? y(a.lo) : y(a.hi);
       const x2 = (xAt(mb.s) + xAt(mb.e) + cw) / 2;
-      const y2 = b.dir === 'up' ? y(mb.h) : y(mb.l);
+      const y2 = b.dir === 'up' ? y(b.hi) : y(b.lo);
       if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
       // prov 表示该段终点尚未得到理论确认；无论它是否位于序列末端，都用虚线提示
       const prov = !!seg.prov;
