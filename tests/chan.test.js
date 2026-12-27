@@ -207,6 +207,24 @@ describe('走势（线段中枢层级）', () => {
     expect(r.length).toBe(1);
     expect(r[0].kind).toBe('trend');
     expect(r[0].dir).toBe('up');
+
+    // 未合并档（plain/up9）按核心区间 [ZD,ZG] 判递进，不被延伸外波动界 DD/GG 重叠全部 skip；
+    // 核心区间本身仍重叠则跳过，expand 档与未标档仍按波动区间 DD/GG（定理二）判。
+    const zA = { ...Z(1, 3, 9.9, 10.1, 9.8, 12.5), endBy: 'B3' };
+    const zB = { ...Z(4, 6, 11, 11.2, 10.9, 12.8), endBy: 'tail' };
+    for (const alg of ['plain', 'up9']) {
+      const t1 = { ...zA, alg }, t2 = { ...zB, alg };
+      const rt = CC.buildTrends([t1, t2], p);
+      expect(rt.length).toBe(1);
+      expect(rt[0].kind).toBe('trend');
+      expect(rt[0].dir).toBe('up');
+      expect(rt[0].confirmed).toBe(false);
+      expect(rt[0].status).toBe('未离开');
+      expect(CC.buildTrends([t1, { ...t2, endBy: 'B3' }], p)[0].confirmed).toBe(true);
+      expect(CC.buildTrends([{ ...t1, ZG: 11.1 }, t2], p).length).toBe(0);
+    }
+    expect(CC.buildTrends([{ ...zA, alg: 'expand' }, { ...zB, alg: 'expand' }], p).length).toBe(0);
+    expect(CC.buildTrends([zA, zB], p).length).toBe(0);
   });
 
   test('已离开中枢的走势端点取离开段末端', () => {
