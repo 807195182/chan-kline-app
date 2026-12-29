@@ -139,6 +139,8 @@ describe('交易计算：卖出盈亏以卖出前摊薄成本为基准', () => {
     close(r.buy.costPx, 10.0501);
     const beforeSell = (1000 + r.buy.pay) / 200;
     close(beforeSell, 10.02505);
+    close(r.sell.net, 594.694);
+    close(r.sell.pnl, 93.4415);
     close(r.sell.pnl, r.sell.net - beforeSell * 50);
     close(r.pos.cost, (1000 + r.buy.pay - r.sell.net) / 150);
     noBadNumbers(r);
