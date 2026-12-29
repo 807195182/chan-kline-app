@@ -22924,8 +22924,7 @@ const ms = merged[sa.i], me = merged[eb.i];
     }
     return (pay + (rc > 0 ? f.minComm : 0) + f.otherFee) / rest / qty;
   }
-  // 统一口径：最新成本＝(原持仓成本金额 + 本次买入实付 − 本次卖出净收入) ÷ 最新数量（摊薄成本）。
-  // 卖出盈亏、收益率、最新盈亏全部以该成本为基准，禁止一部分摊薄、一部分按买入/持仓价逐笔。
+  // 统一口径：持仓成本按摊薄成本计算；卖出盈亏以卖出前摊薄成本为基准，最新持仓成本再扣除本次卖出净收入。
   function tcPosition(h, hq, paid, bq, sold, net) {
     const qty = hq + bq - sold;
     const holdAmt = hq > 0 && h && h.cost != null ? hq * h.cost : 0;
@@ -22956,9 +22955,11 @@ const ms = merged[sa.i], me = merged[eb.i];
       else {
         const samt = spx * sqty, fs = tcFees(f, samt, 'sell');
         const net = samt - fs.total;
-        const pos = tcPosition(h, hq, out.buy ? out.buy.pay : 0, out.buy ? out.buy.qty : 0, sqty, net);
+        const paid = out.buy ? out.buy.pay : 0, bq = out.buy ? out.buy.qty : 0;
+        const beforeSell = tcPosition(h, hq, paid, bq, 0, 0);
+        const pos = tcPosition(h, hq, paid, bq, sqty, net);
         out.pos = pos;
-        const cost = pos.cost != null ? pos.cost * sqty : 0;
+        const cost = beforeSell.cost != null ? beforeSell.cost * sqty : 0;
         out.sell = Object.assign({ amt: samt, net, pnl: cost > 0 ? net - cost : null,
           pct: cost > 0 ? (net - cost) / cost : null, qty: sqty }, fs);
       }
