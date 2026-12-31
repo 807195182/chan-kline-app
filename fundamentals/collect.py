@@ -94,15 +94,25 @@ def collect_statement(conn, spec, code, statement, rows, target_periods):
     return raw_ids, raw_by_period
 
 
+ANN_TITLE_PATTERNS = {
+    'FY': ('%s年年度报告', '%s年度报告'),
+    'H1': ('%s年半年度报告',),
+    'Q1': ('%s年第一季度报告', '%s年一季度报告'),
+    'Q3': ('%s年第三季度报告', '%s年三季度报告'),
+}
+ANN_EXCLUDE_WORDS = ('摘要', 'H股', '英文', '修订稿', '更正', '已取消')
+
+
 def match_announcement(period, ann_rows):
     rtype = {'03-31': 'Q1', '06-30': 'H1', '09-30': 'Q3', '12-31': 'FY'}.get(period[5:10])
-    kw = {'FY': '年度报告', 'H1': '半年度报告', 'Q1': '第一季度报告', 'Q3': '第三季度报告'}.get(rtype)
-    if not kw:
+    pats = ANN_TITLE_PATTERNS.get(rtype)
+    if not pats:
         return None
-    needle = '%s年%s' % (period[:4], kw)
-    cands = [a for a in ann_rows if a.get('category') == rtype and needle in (a.get('title') or '')
-             and '摘要' not in a.get('title', '') and 'H股' not in a.get('title', '')
-             and '英文' not in a.get('title', '') and a.get('announcement_id') and a.get('announce_date')]
+    year = period[:4]
+    needles = [p % year for p in pats]
+    cands = [a for a in ann_rows if a.get('category') == rtype and a.get('announcement_id')
+             and a.get('announce_date') and any(n in (a.get('title') or '') for n in needles)
+             and not any(x in (a.get('title') or '') for x in ANN_EXCLUDE_WORDS)]
     cands.sort(key=lambda a: a['announce_date'])
     return cands[0] if cands else None
 

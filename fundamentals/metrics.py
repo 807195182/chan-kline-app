@@ -17,7 +17,7 @@ GROUP_LABELS = {
     'operation': '营运能力', 'cashflow': '现金流',
 }
 INDUSTRY_MIN_SAMPLES = 5
-INDUSTRY_NOTE = '同业样本不足（阶段三仅 601808 单样本，未采集行业同业样本）'
+INDUSTRY_NOTE = '未计算出行业分位（同业样本不足或未登记行业样本池）'
 
 
 def prev_period(p):

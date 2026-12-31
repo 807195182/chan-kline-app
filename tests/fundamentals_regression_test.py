@@ -80,7 +80,7 @@ check('guard.py 仅 import importlib + 单一 dispatch', imports == ['importlib'
 
 # 4) 分析层/接口层不依赖第三方 SDK、不碰禁碰名称
 STDLIB_OK = {'json', 'os', 're', 'sqlite3', 'time', 'datetime', 'hashlib', 'urllib', 'uuid', 'importlib',
-             'argparse', 'sys', 'dataclasses', 'copy', 'threading'}
+             'argparse', 'sys', 'dataclasses', 'copy', 'threading', 'statistics'}
 fund_files = []
 for base, _dirs, files in os.walk(os.path.join(ROOT, 'fundamentals')):
     for f in files:

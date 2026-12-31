@@ -13,7 +13,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from fundamentals import coverage, metrics, normalize, risks, store, timegate  # noqa: E402
+from fundamentals import coverage, industry, metrics, normalize, risks, store, timegate  # noqa: E402
 from fundamentals.sources import registry  # noqa: E402
 
 PASS, FAIL = 0, []
@@ -436,6 +436,66 @@ check('指标缺失 → 规则进入 skipped 并带六类标签',
       'CFO_WEAK_CONVERSION' in sk4 and sk4['CFO_WEAK_CONVERSION']['disclosure_status'] == '历史覆盖不足')
 check('缺失不当正常（不产生该规则命中）', all(f['rule_id'] != 'CFO_WEAK_CONVERSION' for f in ev4['findings']))
 
+
+
+# --- 9. 行业分位扩充样本（同业横截面，同一时点闸门） ---
+ind_db = os.path.join(TMP, 'ind.db')
+ic = store.init_db(ind_db)
+registry.register_all(ic)
+MEMBERS = ['600100', '600101', '600102', '600103', '600104']
+for i, cd in enumerate(MEMBERS):
+    raw = {'REPORT_DATE': '2025-12-31', 'REPORT_TYPE': '年报', 'NOTICE_DATE': '2026-03-27',
+           'UPDATE_DATE': '2026-03-27', 'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0,
+           'OPERATE_COST': 600.0 + i * 50.0, 'OPERATE_PROFIT': 100.0, 'NETPROFIT': 100.0 - i * 20.0,
+           'PARENT_NETPROFIT': (100.0 - i * 20.0) * 0.9, 'SECURITY_NAME_ABBR': '样本%d' % i}
+    chash = store.content_hash(raw)
+    rid = store.raw_id_for(AK_INC, 'income', cd, '2025-12-31', '2025-12-31', '2026-03-27', chash)
+    store.insert_raw_record(ic, {
+        'raw_id': rid, 'source_id': AK_INC, 'provider_key': 'akshare_em', 'dataset': 'income', 'code': cd,
+        'period_key': '2025-12-31', 'source_record_id': '2025-12-31', 'raw_version': '2026-03-27',
+        'content_hash': chash, 'raw_json': json.dumps(raw, ensure_ascii=False), 'fetched_at': '2026-12-01 09:00:00',
+        'announce_date': '2026-03-27', 'announce_date_status': 'known', 'quality_status': 'ok',
+        'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(ic, normalize.normalize_statement('income', raw, {
+        'code': cd, 'source_id': AK_INC, 'source_record_id': '2025-12-31', 'provider_key': 'akshare_em',
+        'raw_ref': rid, 'raw_version': '2026-03-27', 'data_version': 1, 'fetched_at': '2026-12-01 09:00:00'}))
+ic.commit()
+ind_cfg = {'groups': [{'industry_code': 'test_ind', 'industry_name': '测试行业', 'codes': MEMBERS, 'source': 'test'}]}
+sels_t = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
+ind_res = metrics.compute(sels_t)
+industry.attach_industry(ic, '600100', ind_res, '2026-12-31', 'public_information', cfg=ind_cfg)
+irecs = {r['metric_key']: r for recs in ind_res['groups'].values() for r in recs}
+check('行业分位：5 家样本横截面计算（net_margin 90 分位）',
+      irecs['net_margin']['industry_percentile'] == 90.0 and irecs['net_margin']['industry_sample_size'] == 5
+      and irecs['net_margin']['industry_status'] == '已披露数据'
+      and irecs['net_margin']['industry_median'] == 6.0 and irecs['net_margin']['industry_mean'] == 6.0,
+      json.dumps({k: irecs['net_margin'][k] for k in ('industry_percentile', 'industry_sample_size', 'industry_median')}))
+check('行业分位：gross_margin 同步计算（中位 30 / 均值 30）',
+      irecs['gross_margin']['industry_percentile'] == 90.0
+      and irecs['gross_margin']['industry_median'] == 30.0 and irecs['gross_margin']['industry_mean'] == 30.0)
+check('行业信息与汇总计数回填', ind_res['industry']['industry_code'] == 'test_ind'
+      and ind_res['industry']['universe_size'] == 5 and ind_res['industry']['status'] == '已披露数据'
+      and ind_res['summary']['industry_available'] >= 2)
+small_cfg = {'groups': [{'industry_code': 'test_ind', 'industry_name': '测试行业', 'codes': MEMBERS[:3]}]}
+sels_t2 = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
+res_small = metrics.compute(sels_t2)
+industry.attach_industry(ic, '600100', res_small, '2026-12-31', 'public_information', cfg=small_cfg)
+rs = {r['metric_key']: r for recs in res_small['groups'].values() for r in recs}
+check('行业样本不足 3<5 → null/历史覆盖不足',
+      rs['net_margin']['industry_percentile'] is None and rs['net_margin']['industry_sample_size'] == 3
+      and rs['net_margin']['industry_status'] == '历史覆盖不足')
+sels_t3 = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
+res_unreg = metrics.compute(sels_t3)
+industry.attach_industry(ic, '699999', res_unreg, '2026-12-31', 'public_information', cfg=ind_cfg)
+ru = {r['metric_key']: r for recs in res_unreg['groups'].values() for r in recs}
+check('未登记行业样本池 → 不计算分位并说明',
+      res_unreg['industry']['industry_code'] is None and ru['net_margin']['industry_percentile'] is None
+      and '未登记' in ru['net_margin']['industry_note'])
+# 同业某期未公告（announce_date > as_of）→ 不进入该期横截面样本
+sels_t4 = timegate.select_many(ic, 'financial_reports', '600100', '2026-03-26', 'public_information')
+res_before = metrics.compute(sels_t4)
+check('公告日前目标公司不得计算（横截面不外推）', res_before['period'] is None)
+ic.close()
 
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n单元测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))

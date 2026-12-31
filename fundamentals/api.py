@@ -10,7 +10,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from . import coverage, metrics, risks, store, timegate
+from . import coverage, industry, metrics, risks, store, timegate
 
 CODE_RE = re.compile(r'^\d{6}$')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -401,6 +401,8 @@ def _handle_metrics(conn, code, as_of, mode, one):
     group = _opt_enum(one, 'group', metrics.GROUPS)
     sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
     res = metrics.compute(sels, group=group)
+    if res.get('period'):
+        industry.attach_industry(conn, code, res, as_of, mode)
     cov = coverage.build_data_coverage(conn, code, as_of, mode, sels=sels)
     any_conflict = any(s['status'] == 'conflict' for s in sels)
     if res['period'] is None:
