@@ -38,6 +38,48 @@ SPECS = [
         'rate_limit_json': '{"min_interval_ms": 800}', 'notes': 'P1 结构化主源（东财 F10，非官方授权 API）',
     },
     {
+        'source_id': 'akshare_em:stock_zh_a_gdhs_detail_em', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/东财 股东户数明细', 'dataset': 'shareholder_counts',
+        'endpoint': 'stock_zh_a_gdhs_detail_em', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：股东人数（统计截止日与公告日分离）',
+    },
+    {
+        'source_id': 'akshare_em:stock_gdfx_top_10_em', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/东财 十大股东', 'dataset': 'shareholder_holdings',
+        'endpoint': 'stock_gdfx_top_10_em', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：十大股东（按报告期；公告日取定期报告公告日）',
+    },
+    {
+        'source_id': 'akshare_em:stock_institute_hold_detail', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/新浪 机构持股明细', 'dataset': 'institutional_holdings',
+        'endpoint': 'stock_institute_hold_detail', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：机构持仓明细（季度；持股数原始单位万股）',
+    },
+    {
+        'source_id': 'akshare_em:stock_share_hold_change_sse', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/上交所 董监高持股变动', 'dataset': 'shareholder_transactions',
+        'endpoint': 'stock_share_hold_change_sse', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：沪市董监高增减持（含填报日期）',
+    },
+    {
+        'source_id': 'akshare_em:stock_share_hold_change_szse', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/深交所 董监高持股变动', 'dataset': 'shareholder_transactions',
+        'endpoint': 'stock_share_hold_change_szse', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：深市董监高增减持（无公告日，按 §6.4 待核验）',
+    },
+    {
+        'source_id': 'akshare_em:stock_gpzy_pledge_ratio_em', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/东财 股权质押比例快照', 'dataset': 'equity_pledges',
+        'endpoint': 'stock_gpzy_pledge_ratio_em', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：质押快照（交易日，质押股数原始单位万股，比例分母=总股本）',
+    },
+    {
+        'source_id': 'akshare_em:stock_restricted_release_queue_em', 'provider_key': 'akshare_em',
+        'source_name': 'AkShare/东财 限售解禁批次', 'dataset': 'share_unlocks',
+        'endpoint': 'stock_restricted_release_queue_em', 'priority': 1, 'enabled': 1,
+        'rate_limit_json': '{"min_interval_ms": 800}', 'notes': '阶段四：解禁批次（数据源无公告日，按 §6.4 仅列待核验）',
+    },
+    {
         'source_id': 'baostock:query_profit_data', 'provider_key': 'baostock', 'source_name': 'BaoStock 盈利指标',
         'dataset': 'financial_reports:income', 'endpoint': 'query_profit_data', 'priority': 2, 'enabled': 1,
         'rate_limit_json': '{"min_interval_ms": 300}', 'notes': 'P2 交叉校验源（净利/营收）',

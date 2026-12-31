@@ -17,11 +17,11 @@ STATUS_LABELS = ('已披露数据', '历史覆盖不足', '该期未披露', '�
 EXCLUDED_LABELS = ('未到期', '无披露义务', '不适用', '无披露事项', '披露义务不可判定', '未核验')
 CORE_FIELDS = normalize.KEY_FIELDS
 MODULE_PENDING_NOTE = {
-    'shareholder_count': '阶段四实现（尚未采集股东人数模块）',
-    'top_shareholders': '阶段四实现（尚未采集十大股东模块）',
-    'institutional': '阶段四实现（尚未采集机构持股模块）',
-    'shareholder_events': '阶段四实现（尚未采集股东事件模块）',
-    'risk_events': '公告事件类风险尚未采集（阶段四/五扩展）',
+    'shareholder_count': '阶段四已接入采集；披露义务目录未接入，覆盖率不可计算（披露义务不可判定）',
+    'top_shareholders': '阶段四已接入采集；披露义务目录未接入，覆盖率不可计算（披露义务不可判定）',
+    'institutional': '阶段四已接入采集；机构持股仅部分机构有强制披露义务，覆盖率不可计算（披露义务不可判定）',
+    'shareholder_events': '阶段四已接入采集；事件驱动披露无固定应披露目录，覆盖率不可计算（披露义务不可判定）',
+    'risk_events': '公告事件类风险尚未采集（阶段五扩展）',
 }
 
 
@@ -62,25 +62,51 @@ def _empty_excluded():
     return {k: 0 for k in EXCLUDED_LABELS}
 
 
+def _minus_years(d, n):
+    try:
+        return d.replace(year=d.year - n)
+    except ValueError:
+        return d.replace(year=d.year - n, day=28)
+
+
+def _window_start(conn, code, as_date):
+    """固定 5 年窗口：max(上市日, as_of 前 5 年)；库内采集起点不参与决定分母。"""
+    start = _minus_years(as_date, 5)
+    row = conn.execute('SELECT list_date FROM companies WHERE code = ?', (code,)).fetchone()
+    ld = (row['list_date'] or '')[:10] if row else ''
+    if len(ld) == 10 and ld[4] == '-' and ld[7] == '-':
+        try:
+            ldate = date(int(ld[:4]), int(ld[5:7]), int(ld[8:10]))
+            if ldate > start:
+                start = ldate
+        except ValueError:
+            pass
+    return start
+
+
 def financial_coverage(conn, code, as_of, mode, sels=None):
-    """财务模块覆盖率：应披露核心字段数（分母） vs 可见且已核验核心字段数（分子）。"""
+    """财务模块覆盖率：应披露核心字段数（分母） vs 已核验的可见核心字段数（分子，严格）。
+
+    另返回 disclosed（已披露字段数，含未核验）与 unverified（已披露未核验字段数）；
+    分子只计已通过采用记录的已核验字段，未核验字段标「待核验」且进 excluded_counts['未核验']。
+    """
     if sels is None:
         sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
     sel_map = {(s['period_key'], s['group'].get('statement_type')): s for s in sels}
     rows = conn.execute(
         "SELECT DISTINCT report_period, statement_type, announce_date IS NULL AS ann_null "
         "FROM financial_reports WHERE code = ?", (code,)).fetchall()
-    if not rows:
-        return {'numerator': 0, 'denominator': 0, 'overall': None, 'status_counts': {},
-                'excluded_counts': _empty_excluded(), 'coverage_rule_version': COVERAGE_RULE_VERSION,
-                'due_periods': 0, 'note': 'N/A（无应披露项）'}
-    all_periods = sorted({r['report_period'] for r in rows})
-    unverified_pairs = {(r['report_period'], r['statement_type']) for r in rows if r['ann_null']}
     as_date = date(int(as_of[:4]), int(as_of[5:7]), int(as_of[8:10]))
-    periods = _quarter_ends(all_periods[0], as_date)
+    if not rows:
+        return {'numerator': 0, 'denominator': 0, 'overall': None, 'disclosed': 0, 'unverified': 0,
+                'disclosed_overall': None, 'status_counts': {}, 'excluded_counts': _empty_excluded(),
+                'coverage_rule_version': COVERAGE_RULE_VERSION, 'due_periods': 0, 'window_start': None,
+                'note': 'N/A（无应披露项）'}
+    periods = _quarter_ends(_window_start(conn, code, as_date).strftime('%Y-%m-%d'), as_date)
+    unverified_pairs = {(r['report_period'], r['statement_type']) for r in rows if r['ann_null']}
     status_counts = {k: 0 for k in STATUS_LABELS}
     excluded = _empty_excluded()
-    numerator = denominator = due_count = 0
+    numerator = denominator = disclosed = unverified = due_count = 0
     for p in periods:
         due = disclosure_deadline(p) < as_date
         for stmt, fields in CORE_FIELDS.items():
@@ -103,25 +129,35 @@ def financial_coverage(conn, code, as_of, mode, sels=None):
                 status_counts['数据存在差异'] += n
                 continue
             if sel['status'] != 'ok' or not sel.get('chosen'):
-                status_counts[sel.get('disclosure_status') or '数据暂不可获取'] = \
-                    status_counts.get(sel.get('disclosure_status') or '数据暂不可获取', 0) + n
+                lab = sel.get('disclosure_status') or '数据暂不可获取'
+                status_counts[lab] = status_counts.get(lab, 0) + n
                 continue
             try:
                 items = json.loads(sel['chosen'].get('items_json') or '{}')
             except ValueError:
                 items = {}
             present = sum(1 for k in fields if items.get(k) is not None)
-            numerator += present
-            status_counts['已披露数据'] += present
+            disclosed += present
+            verified = bool(sel.get('adopted')) and (sel.get('adopted') or {}).get('status') == 'adopted'
+            if verified:
+                numerator += present
+                status_counts['已披露数据'] += present
+            else:
+                unverified += present
+                excluded['未核验'] += present
+                status_counts['待核验'] += present
             if present < n:
                 status_counts['该期未披露'] += (n - present)
     overall = round(numerator / denominator, 4) if denominator else None
+    disclosed_overall = round(disclosed / denominator, 4) if denominator else None
     note = 'N/A（无应披露项）' if not denominator else (
-        '按 §3.6 财务模块口径：应披露核心字段数为分母，已披露且已核验字段数为分子；'
-        '未核验记录既不计入分子也不计入分母')
+        '按 §3.6 财务模块口径：窗口为 max(上市日, as_of 前 5 年)；分母为应披露核心字段数，'
+        '分子只计已核验（有采用记录）的可见字段；已披露未核验字段计入 disclosed 并列「待核验」')
     return {'numerator': numerator, 'denominator': denominator, 'overall': overall,
+            'disclosed': disclosed, 'unverified': unverified, 'disclosed_overall': disclosed_overall,
             'status_counts': status_counts, 'excluded_counts': excluded,
-            'coverage_rule_version': COVERAGE_RULE_VERSION, 'due_periods': due_count, 'note': note}
+            'coverage_rule_version': COVERAGE_RULE_VERSION, 'due_periods': due_count,
+            'window_start': _window_start(conn, code, as_date).strftime('%Y-%m-%d'), 'note': note}
 
 
 def build_data_coverage(conn, code, as_of, mode, sels=None):

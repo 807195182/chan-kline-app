@@ -2,7 +2,9 @@
 
 仅依赖标准库；不 import 任何供应商 SDK（SDK 只在 sources/ 采集层函数内延迟导入）。
 """
+import hashlib
 import json
+import re
 
 NORMALIZE_VERSION = 'norm-1.0'
 REPORT_TYPES = {'一季报': 'Q1', '中报': 'H1', '半年报': 'H1', '三季报': 'Q3', '年报': 'FY'}
@@ -30,7 +32,10 @@ def parse_date(v):
     s = str(v).strip()
     if not s or s.lower() in ('nan', 'nat', 'none', 'null'):
         return None
-    return s[:10]
+    d = s[:10]
+    if len(d) == 10 and d[4] == '-' and d[7] == '-' and (d[:4] + d[5:7] + d[8:10]).isdigit():
+        return d
+    return None
 
 
 def report_type_of(v):
@@ -50,7 +55,9 @@ def _clean(v):
 def normalize_statement(statement, raw_row, meta):
     """把一行东财报表原始行映射为 financial_reports 记录（含审计血缘列）。"""
     period = parse_date(raw_row.get('REPORT_DATE'))
-    rtype = report_type_of(raw_row.get('REPORT_TYPE'))
+    rtype = report_type_of(raw_row.get('REPORT_TYPE')) or _quarter_type(period)
+    if not rtype:
+        raise ValueError('未知报告类型且无法由报告期推导：%r' % raw_row.get('REPORT_TYPE'))
     announce = parse_date(raw_row.get('NOTICE_DATE'))
     update = parse_date(raw_row.get('UPDATE_DATE'))
     items = {k: _clean(v) for k, v in raw_row.items() if k not in _META_COLS}
@@ -111,9 +118,7 @@ def normalize_baostock_profit(raw_row, meta):
     period = parse_date(raw_row.get('statDate'))
     announce = parse_date(raw_row.get('pubDate'))
     items = {}
-    rev = _num(raw_row.get('MBRevenue'))
-    if rev is not None:
-        items['TOTAL_OPERATE_INCOME'] = rev
+    # MBRevenue 是主营业务收入，与东财营业总收入口径不同，不映射以免制造假冲突
     npf = _num(raw_row.get('netProfit'))
     if npf is not None:
         items['NETPROFIT'] = npf
@@ -158,7 +163,7 @@ def _quarter_type(period):
 def insert_financial_report(conn, rec):
     """追加标准化行；主键冲突（同源同版本同内容）时幂等忽略。返回是否新插入。"""
     cols = list(rec.keys())
-    sql = 'INSERT OR IGNORE INTO financial_reports (%s) VALUES (%s)' % (
+    sql = 'INSERT INTO financial_reports (%s) VALUES (%s) ON CONFLICT DO NOTHING' % (
         ', '.join('"%s"' % c for c in cols), ', '.join('?' for _ in cols))
     cur = conn.execute(sql, [rec[c] for c in cols])
     return cur.rowcount > 0
@@ -176,3 +181,172 @@ def upsert_company(conn, code, name, exchange, market, is_ah=None):
         'ON CONFLICT(code) DO UPDATE SET name=COALESCE(excluded.name, companies.name), '
         'exchange=COALESCE(excluded.exchange, companies.exchange)',
         (code, name, market, exchange, is_ah))
+
+
+# ---------- 阶段四：股东深度分析标准化 ----------
+
+def text(v):
+    """空白/NaN 归一为 None；用于供应商文本字段。"""
+    s = str(v).strip() if v is not None else ''
+    if not s or s.lower() in ('nan', 'nat', 'none', 'null'):
+        return None
+    return s
+
+
+def holder_key(kind, key):
+    """与供应商无关的稳定身份键：kind ∈ {name, inst}；不依赖原始名称大小写与空白。"""
+    norm = re.sub(r'\s+', '', str(key or ''))
+    return '%s_%s' % (kind, hashlib.sha1(('%s|%s' % (kind, norm)).encode('utf-8')).hexdigest()[:16])
+
+
+def ensure_shareholder(conn, name, holder_type=None, key_kind='name', id_key=None, source_ref=None, seen_date=None):
+    """维护可变身份主数据 shareholders（不覆盖历史证据，source_refs 只增）。返回 holder_id。"""
+    name = str(name or '').strip()
+    hid = holder_key(key_kind, id_key or name)
+    old = conn.execute('SELECT source_refs_json, first_seen, last_seen FROM shareholders WHERE holder_id=?',
+                       (hid,)).fetchone()
+    refs = []
+    if old and old['source_refs_json']:
+        try:
+            refs = json.loads(old['source_refs_json']) or []
+        except ValueError:
+            refs = []
+    if source_ref and source_ref not in refs:
+        refs.append(source_ref)
+    dates = [d for d in ((old['first_seen'] if old else None), (old['last_seen'] if old else None), seen_date) if d]
+    conn.execute(
+        'INSERT INTO shareholders (holder_id, current_name, holder_type, id_basis, confidence, manual_review, '
+        'source_refs_json, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?) '
+        'ON CONFLICT(holder_id) DO UPDATE SET current_name=excluded.current_name, '
+        'holder_type=COALESCE(shareholders.holder_type, excluded.holder_type), '
+        'source_refs_json=excluded.source_refs_json, first_seen=excluded.first_seen, last_seen=excluded.last_seen',
+        (hid, name, holder_type, key_kind, 0.9 if key_kind == 'inst' else 0.7, 0,
+         json.dumps(refs, ensure_ascii=False), min(dates) if dates else None, max(dates) if dates else None))
+    return hid
+
+
+def insert_fact(conn, table, rec):
+    """阶段四事实表通用追加写：主键/唯一键冲突幂等忽略（含只追加触发器 RAISE(IGNORE)）。"""
+    cols = list(rec.keys())
+    sql = 'INSERT INTO "%s" (%s) VALUES (%s) ON CONFLICT DO NOTHING' % (
+        table, ', '.join('"%s"' % c for c in cols), ', '.join('?' for _ in cols))
+    return conn.execute(sql, [rec[c] for c in cols]).rowcount > 0
+
+
+def _fact_audit(code, meta, announce, quality='ok'):
+    return {
+        'code': code, 'source_id': meta['source_id'], 'source_record_id': meta.get('source_record_id') or '',
+        'provider_key': meta.get('provider_key'), 'source_endpoint': meta.get('source_endpoint'),
+        'source_version': meta.get('source_version'), 'fetch_run_id': meta.get('fetch_run_id'),
+        'raw_ref': meta['raw_ref'], 'raw_version': meta.get('raw_version') or '',
+        'data_version': int(meta.get('data_version', 1)), 'normalize_version': NORMALIZE_VERSION,
+        'fetched_at': meta.get('fetched_at'), 'is_restated': 0, 'quality_status': quality,
+        'disclosure_status': None if announce else '待核验', 'announce_date': announce,
+        'announce_date_status': 'known' if announce else 'missing',
+    }
+
+
+def normalize_shareholder_count(row, meta):
+    """东财股东户数：统计截止日与公告日分离，不互相顶替。"""
+    stat_date = parse_date(row.get('股东户数统计截止日'))
+    announce = parse_date(row.get('股东户数公告日期'))
+    holder_count = _num(row.get('股东户数-本次'))
+    rec = {
+        'code': meta['code'], 'stat_date': stat_date,
+        'holder_count': int(holder_count) if holder_count is not None else None,
+        'avg_shares': _num(row.get('户均持股数量')), 'avg_mkt_value': _num(row.get('户均持股市值')),
+        'mkt_value_date': stat_date, 'mkt_value_basis': '统计截止日收盘（东财）',
+        'total_shares': _num(row.get('总股本')), 'share_change_reason': text(row.get('股本变动原因')),
+    }
+    rec.update(_fact_audit(meta['code'], meta, announce,
+                           'ok' if (stat_date and announce and holder_count is not None) else 'partial'))
+    return rec
+
+
+def normalize_shareholder_holding(row, report_period, announce, meta):
+    """十大股东：classify 由接口跨期按实际持股数比较（不按排名推断），入库留空。"""
+    name = text(row.get('股东名称'))
+    shares = _num(row.get('持股数'))
+    chg = row.get('增减')
+    if isinstance(chg, str) and '不变' in chg:
+        holding_change = 0.0
+    else:
+        holding_change = _num(chg)
+    rec = {
+        'code': meta['code'], 'holder_id': meta['holder_id'], 'report_period': report_period,
+        'shares': shares, 'ratio': _num(row.get('占总股本持股比例')), 'rank': int(_num(row.get('名次')) or 0) or None,
+        'holding_change': holding_change, 'classify': None, 'name_as_reported': name,
+    }
+    rec.update(_fact_audit(meta['code'], meta, announce,
+                           'ok' if (name and shares is not None and announce) else 'partial'))
+    return rec
+
+
+def normalize_institution_holding(row, report_period, announce, meta):
+    """机构持股：新浪原始持股数单位为万股，统一换算为股；类型不合并。"""
+    shares_wan = _num(row.get('持股数'))
+    rec = {
+        'code': meta['code'], 'holder_id': meta['holder_id'],
+        'inst_type': text(row.get('持股机构类型')) or '未分类', 'report_period': report_period,
+        'shares': round(shares_wan * 10000.0, 2) if shares_wan is not None else None,
+        'ratio': _num(row.get('持股比例')), 'fund_count': None, 'disclosure_scope': '机构持仓明细（季度）',
+    }
+    rec.update(_fact_audit(meta['code'], meta, announce,
+                           'ok' if (announce and shares_wan is not None) else 'partial'))
+    return rec
+
+
+def normalize_holder_transaction(row, meta):
+    """董监高持股变动：填报日期为公告日；变动数正负决定增持/减持；交易所披露为已完成变动。"""
+    person = text(row.get('姓名')) or text(row.get('董监高姓名')) or text(row.get('股份变动人姓名'))
+    event_date = parse_date(row.get('变动日期'))
+    shares = _num(row.get('变动数'))
+    if shares is None:
+        shares = _num(row.get('变动股份数量'))
+    announce = parse_date(row.get('填报日期'))
+    if not person or not event_date or shares is None or shares == 0:
+        return None
+    price = _num(row.get('变动平均价格'))
+    if price is None:
+        price = _num(row.get('成交均价'))
+    rec = {
+        'code': meta['code'], 'holder_id': meta.get('holder_id'), 'person_name': person,
+        'role': text(row.get('职务')), 'event_date': event_date,
+        'event_type': '增持' if shares > 0 else '减持', 'plan_status': 'completed',
+        'shares': abs(shares), 'price': price, 'currency': text(row.get('货币种类')) or 'CNY',
+    }
+    rec.update(_fact_audit(meta['code'], meta, announce, 'ok' if announce else 'partial'))
+    return rec
+
+
+def normalize_pledge(row, meta):
+    """质押快照：质押股数原始单位万股，换算为股；分母口径=总股本；公告日取快照交易日（保守口径）。"""
+    stat_date = parse_date(row.get('交易日期'))
+    wan = _num(row.get('质押股数'))
+    rec = {
+        'code': meta['code'], 'holder_id': meta.get('holder_id') or 'agg_total', 'stat_date': stat_date,
+        'pledge_shares': round(wan * 10000.0, 2) if wan is not None else None,
+        'pledge_ratio': _num(row.get('质押比例')), 'denominator_basis': '总股本（东财质押比例快照）',
+        'new_pledge': None, 'released_pledge': None,
+    }
+    rec.update(_fact_audit(meta['code'], meta, stat_date, 'ok' if (stat_date and wan is not None) else 'partial'))
+    if stat_date:
+        rec['announce_date_status'] = 'derived_snapshot'
+    return rec
+
+
+def normalize_unlock(row, meta, announce=None):
+    """解禁批次：预计（解禁数量）与实际（实际解禁数量）分列；数据源无公告日时不填公告日。"""
+    unlock_date = parse_date(row.get('解禁时间'))
+    shares = _num(row.get('解禁数量'))
+    if not unlock_date or shares is None:
+        return None
+    rec = {
+        'code': meta['code'], 'unlock_date': unlock_date,
+        'unlock_type': text(row.get('限售股类型')) or '未分类', 'shares': shares,
+        'actual_list_date': None, 'actual_unlock_shares': _num(row.get('实际解禁数量')),
+        'ratio_total': _num(row.get('占总市值比例')), 'ratio_float': _num(row.get('占流通市值比例')),
+        'holder_type': None,
+    }
+    rec.update(_fact_audit(meta['code'], meta, announce, 'ok' if announce else 'partial'))
+    return rec

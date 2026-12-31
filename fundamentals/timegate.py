@@ -47,43 +47,43 @@ DATASETS = {
     'shareholder_holdings': {
         'table': 'shareholder_holdings',
         'period_col': 'report_period',
-        'group_cols': (),
-        'adoption_dataset': lambda row: 'shareholder_holdings',
+        'group_cols': ('holder_id',),
+        'adoption_dataset': lambda row: 'shareholder_holdings:%s' % row['holder_id'],
         'core_fields': lambda row: ('shares', 'ratio'),
     },
     'institutional_holdings': {
         'table': 'institutional_holdings',
         'period_col': 'report_period',
-        'group_cols': ('inst_type',),
-        'adoption_dataset': lambda row: 'institutional_holdings:%s' % row['inst_type'],
+        'group_cols': ('inst_type', 'holder_id'),
+        'adoption_dataset': lambda row: 'institutional_holdings:%s:%s' % (row['inst_type'], row['holder_id']),
         'core_fields': lambda row: ('shares', 'ratio'),
     },
     'shareholder_transactions': {
         'table': 'shareholder_transactions',
         'period_col': 'event_date',
-        'group_cols': (),
-        'adoption_dataset': lambda row: 'shareholder_transactions',
+        'group_cols': ('person_name', 'event_type'),
+        'adoption_dataset': lambda row: 'shareholder_transactions:%s:%s' % (row['person_name'], row['event_type']),
         'core_fields': lambda row: ('shares', 'event_type'),
     },
     'equity_pledges': {
         'table': 'equity_pledges',
         'period_col': 'stat_date',
-        'group_cols': (),
-        'adoption_dataset': lambda row: 'equity_pledges',
+        'group_cols': ('holder_id',),
+        'adoption_dataset': lambda row: 'equity_pledges:%s' % row['holder_id'],
         'core_fields': lambda row: ('pledge_shares', 'pledge_ratio'),
     },
     'equity_freezes': {
         'table': 'equity_freezes',
         'period_col': 'start_date',
-        'group_cols': (),
-        'adoption_dataset': lambda row: 'equity_freezes',
+        'group_cols': ('holder_id',),
+        'adoption_dataset': lambda row: 'equity_freezes:%s' % row['holder_id'],
         'core_fields': lambda row: ('freeze_shares',),
     },
     'share_unlocks': {
         'table': 'share_unlocks',
         'period_col': 'unlock_date',
-        'group_cols': (),
-        'adoption_dataset': lambda row: 'share_unlocks',
+        'group_cols': ('unlock_type',),
+        'adoption_dataset': lambda row: 'share_unlocks:%s' % row['unlock_type'],
         'core_fields': lambda row: ('shares',),
     },
     'financial_risks': {
@@ -135,14 +135,27 @@ def _pick_latest(rows):
 
 
 def _pick_by_priority(rows):
-    return min(rows, key=lambda r: (r.get('_priority') if r.get('_priority') is not None else 99,
-                                    _neg(_date10(r.get('announce_date'))), r.get('raw_version') or '',
-                                    -(r.get('data_version') or 1)))
+    ordered = sorted(rows, key=lambda r: ((r.get('data_version') or 1), _date10(r.get('announce_date')),
+                                          r.get('raw_version') or ''), reverse=True)
+    return min(ordered, key=lambda r: r.get('_priority') if r.get('_priority') is not None else 99)
 
 
-def _neg(s):
-    # 字符串取反用于 min() 中实现「announce_date 最新优先」
-    return tuple(-ord(c) for c in s)
+def collect_refs(obj, raw_ids=None, adopted_ids=None):
+    """递归收集响应/结果中的 raw_ref 与 adopted_id，供 input_hash 使用。"""
+    if raw_ids is None:
+        raw_ids, adopted_ids = set(), set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == 'raw_ref' and isinstance(v, str) and v:
+                raw_ids.add(v)
+            elif k == 'adopted_id' and isinstance(v, str) and v:
+                adopted_ids.add(v)
+            else:
+                collect_refs(v, raw_ids, adopted_ids)
+    elif isinstance(obj, (list, tuple)):
+        for x in obj:
+            collect_refs(x, raw_ids, adopted_ids)
+    return raw_ids, adopted_ids
 
 
 def _group_id(cfg, row):
@@ -170,7 +183,19 @@ def _resolve_group(cfg, rows, adopted, mode, as_of, has_blocked_announce):
         if matched:
             adopted_row = adopted
             chosen = _pick_latest(matched)
-            return {'status': 'ok', 'chosen': chosen, 'candidates': _dedupe(rows), 'adopted': adopted_row,
+            candidates = _dedupe(rows)
+            fields = cfg['core_fields'](chosen)
+            diffs = {}
+            for other in [r for r in candidates if r.get('source_id') != chosen.get('source_id')]:
+                diffs.update(_field_diffs(chosen, other, fields))
+            if adopted.get('status') != 'adopted':
+                return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
+                        'field_diffs': diffs, 'reason': 'adoption_conflict', 'disclosure_status': '数据存在差异'}
+            if diffs and adopted.get('adoption_basis') != 'authority':
+                return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
+                        'field_diffs': diffs, 'reason': 'multi_source_conflict',
+                        'disclosure_status': '数据存在差异'}
+            return {'status': 'ok', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
                     'field_diffs': {}, 'reason': 'adopted', 'disclosure_status': None}
 
     if mode == 'system_known':
@@ -201,9 +226,12 @@ def _dedupe(rows):
 
 
 def _fetch_adopted(conn, code, as_of):
-    """返回 {(adoption_dataset, period_key): adopted_row(row dict)}，仅含 adopted_at<=as_of 且已采用。"""
+    """返回 {(adoption_dataset, period_key): 最新 adopted_row(dict)}，含 adopted_at<=as_of 的各状态记录。
+
+    取每键最新一条（adopted_at, rowid）后再由调用方判断状态：后续追加的 conflict 记录可撤销旧采用。
+    """
     cur = conn.execute(
-        "SELECT * FROM adopted_records WHERE code=? AND status='adopted' AND substr(adopted_at,1,10) <= ? "
+        "SELECT * FROM adopted_records WHERE code=? AND substr(adopted_at,1,10) <= ? "
         "ORDER BY adopted_at, rowid", (code, as_of))
     out = {}
     for row in cur.fetchall():
@@ -244,6 +272,9 @@ def select_many(conn, dataset, code, as_of, mode, period_key=None):
         else:
             visible = announce_visible
         res = _resolve_group(cfg, visible, adopted, mode, as_of, bool(rows) and not announce_visible)
+        ch = res.get('chosen')
+        if ch and ch.get('is_restated') and _date10(ch.get('update_date')) > as_of:
+            res['restated_after_as_of'] = True
         res.update({'period_key': period,
                     'group': {c: grp.get(c) for c in cfg['group_cols']},
                     'adoption_dataset': adoption_ds})
@@ -263,7 +294,7 @@ def select(conn, dataset, code, as_of, mode, period_key):
 
 
 def input_hash(code, as_of, mode, params=None, raw_ids=(), adopted_ids=(), rule_version='',
-               coverage_rule_version=''):
+               coverage_rule_version='', formula_version='', industry_version=''):
     """统一输入哈希：必须包含 query_mode/as_of/code/参数/引用 raw_id+adopted_id/规则版本。"""
     validate_mode(mode)
     payload = {
@@ -275,6 +306,8 @@ def input_hash(code, as_of, mode, params=None, raw_ids=(), adopted_ids=(), rule_
         'adopted_ids': sorted(str(x) for x in adopted_ids),
         'rule_version': rule_version or '',
         'coverage_rule_version': coverage_rule_version or '',
+        'formula_version': formula_version or '',
+        'industry_version': industry_version or '',
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()

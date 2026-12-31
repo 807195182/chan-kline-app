@@ -54,3 +54,60 @@ def fetch_statement(statement, code):
                     dataset='financial_reports:%s' % statement,
                     rows=dataframe_to_rows(df), endpoint=FUNCS[statement],
                     params={'symbol': em_symbol(code)})
+
+
+def fetch_shareholder_counts(code):
+    """东财股东户数明细（统计截止日与公告日分离）。"""
+    import akshare as ak
+    df = ak.stock_zh_a_gdhs_detail_em(symbol=code)
+    return RawBatch(source_id='akshare_em:stock_zh_a_gdhs_detail_em', dataset='shareholder_counts',
+                    rows=dataframe_to_rows(df), endpoint='stock_zh_a_gdhs_detail_em', params={'symbol': code})
+
+
+def fetch_top_holders(code, report_period):
+    """东财十大股东（按报告期）。"""
+    import akshare as ak
+    sym = em_symbol(code)
+    df = ak.stock_gdfx_top_10_em(symbol=sym, date=report_period.replace('-', ''))
+    return RawBatch(source_id='akshare_em:stock_gdfx_top_10_em', dataset='shareholder_holdings',
+                    rows=dataframe_to_rows(df), endpoint='stock_gdfx_top_10_em',
+                    params={'symbol': sym, 'date': report_period})
+
+
+def fetch_institution_holdings(code, quarter):
+    """新浪机构持股明细（quarter = 年份 + 1/2/3/4 季报序号；持股数单位万股）。"""
+    import akshare as ak
+    df = ak.stock_institute_hold_detail(symbol=code, quarter=quarter)
+    return RawBatch(source_id='akshare_em:stock_institute_hold_detail', dataset='institutional_holdings',
+                    rows=dataframe_to_rows(df), endpoint='stock_institute_hold_detail',
+                    params={'symbol': code, 'quarter': quarter})
+
+
+def fetch_holder_transactions(code):
+    """交易所董监高持股变动（沪市/深市分别对应 SSE/SZSE 接口）。"""
+    import akshare as ak
+    if code.startswith('6'):
+        df = ak.stock_share_hold_change_sse(symbol=code)
+        ep = 'stock_share_hold_change_sse'
+    else:
+        df = ak.stock_share_hold_change_szse(symbol=code)
+        ep = 'stock_share_hold_change_szse'
+    return RawBatch(source_id='akshare_em:%s' % ep, dataset='shareholder_transactions',
+                    rows=dataframe_to_rows(df), endpoint=ep, params={'symbol': code})
+
+
+def fetch_pledges(code, stat_date):
+    """东财股权质押比例快照（按交易日全市场，过滤出目标公司）。"""
+    import akshare as ak
+    df = ak.stock_gpzy_pledge_ratio_em(date=stat_date.replace('-', ''))
+    rows = [r for r in dataframe_to_rows(df) if str(r.get('股票代码') or '').zfill(6) == code]
+    return RawBatch(source_id='akshare_em:stock_gpzy_pledge_ratio_em', dataset='equity_pledges',
+                    rows=rows, endpoint='stock_gpzy_pledge_ratio_em', params={'date': stat_date, 'code': code})
+
+
+def fetch_unlocks(code):
+    """东财限售解禁批次（数据源不含公告日）。"""
+    import akshare as ak
+    df = ak.stock_restricted_release_queue_em(symbol=code)
+    return RawBatch(source_id='akshare_em:stock_restricted_release_queue_em', dataset='share_unlocks',
+                    rows=dataframe_to_rows(df), endpoint='stock_restricted_release_queue_em', params={'symbol': code})

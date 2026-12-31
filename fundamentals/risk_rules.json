@@ -1,5 +1,5 @@
 {
-  "rule_version": "1.0",
+  "rule_version": "1.1",
   "rules": [
     {
       "rule_id": "SOLV_HIGH_DEBT",
@@ -7,9 +7,18 @@
       "metric": "debt_ratio",
       "op": "above",
       "thresholds": [
-        {"level": "watch", "value": 55.0},
-        {"level": "medium", "value": 65.0},
-        {"level": "high", "value": 75.0}
+        {
+          "level": "watch",
+          "value": 55.0
+        },
+        {
+          "level": "medium",
+          "value": 65.0
+        },
+        {
+          "level": "high",
+          "value": 75.0
+        }
       ],
       "trigger": "资产负债率 ≥ 阈值",
       "calculation": "debt_ratio = TOTAL_LIABILITIES / TOTAL_ASSETS × 100"
@@ -20,9 +29,18 @@
       "metric": "current_ratio",
       "op": "below",
       "thresholds": [
-        {"level": "watch", "value": 1.2},
-        {"level": "medium", "value": 1.0},
-        {"level": "high", "value": 0.8}
+        {
+          "level": "watch",
+          "value": 1.2
+        },
+        {
+          "level": "medium",
+          "value": 1.0
+        },
+        {
+          "level": "high",
+          "value": 0.8
+        }
       ],
       "trigger": "流动比率 ≤ 阈值",
       "calculation": "current_ratio = TOTAL_CURRENT_ASSETS / TOTAL_CURRENT_LIAB"
@@ -33,7 +51,10 @@
       "metric": "net_margin",
       "op": "below_strict",
       "thresholds": [
-        {"level": "high", "value": 0.0}
+        {
+          "level": "high",
+          "value": 0.0
+        }
       ],
       "trigger": "销售净利率 < 0（净亏损）",
       "calculation": "net_margin = NETPROFIT / TOTAL_OPERATE_INCOME × 100"
@@ -42,26 +63,44 @@
       "rule_id": "GROWTH_REVENUE_DROP",
       "name": "营业收入同比下滑",
       "metric": "revenue_yoy",
-      "op": "below",
+      "op": "below_strict",
       "thresholds": [
-        {"level": "watch", "value": 0.0},
-        {"level": "medium", "value": -10.0},
-        {"level": "high", "value": -25.0}
+        {
+          "level": "watch",
+          "value": 0.0
+        },
+        {
+          "level": "medium",
+          "value": -10.0
+        },
+        {
+          "level": "high",
+          "value": -25.0
+        }
       ],
-      "trigger": "营业收入同比 ≤ 阈值",
+      "trigger": "营业收入同比 < 阈值",
       "calculation": "revenue_yoy = (TOTAL_OPERATE_INCOME_t - TOTAL_OPERATE_INCOME_{t-1y}) / abs(TOTAL_OPERATE_INCOME_{t-1y}) × 100"
     },
     {
       "rule_id": "GROWTH_PROFIT_DROP",
       "name": "归母净利润同比下滑",
       "metric": "parent_net_profit_yoy",
-      "op": "below",
+      "op": "below_strict",
       "thresholds": [
-        {"level": "watch", "value": 0.0},
-        {"level": "medium", "value": -15.0},
-        {"level": "high", "value": -35.0}
+        {
+          "level": "watch",
+          "value": 0.0
+        },
+        {
+          "level": "medium",
+          "value": -15.0
+        },
+        {
+          "level": "high",
+          "value": -35.0
+        }
       ],
-      "trigger": "归母净利润同比 ≤ 阈值",
+      "trigger": "归母净利润同比 < 阈值",
       "calculation": "parent_net_profit_yoy = (PARENT_NETPROFIT_t - PARENT_NETPROFIT_{t-1y}) / abs(PARENT_NETPROFIT_{t-1y}) × 100"
     },
     {
@@ -70,7 +109,10 @@
       "metric": "ocf_to_revenue",
       "op": "below_strict",
       "thresholds": [
-        {"level": "medium", "value": 0.0}
+        {
+          "level": "medium",
+          "value": 0.0
+        }
       ],
       "trigger": "经营现金流/营业收入 < 0（经营现金流净额为负）",
       "calculation": "ocf_to_revenue = NETCASH_OPERATE / TOTAL_OPERATE_INCOME × 100"
@@ -81,25 +123,55 @@
       "metric": "ocf_to_net_profit",
       "op": "below",
       "thresholds": [
-        {"level": "watch", "value": 0.8},
-        {"level": "medium", "value": 0.5}
+        {
+          "level": "watch",
+          "value": 0.8
+        },
+        {
+          "level": "medium",
+          "value": 0.5
+        }
       ],
-      "applies_when": {"metric": "net_margin", "op": "above", "value": 0.0},
-      "trigger": "盈利为正时 经营现金流/净利润 ≤ 阈值",
+      "applies_when": [
+        {
+          "metric": "net_margin",
+          "op": "above_strict",
+          "value": 0.0
+        },
+        {
+          "metric": "ocf_to_revenue",
+          "op": "above_strict",
+          "value": 0.0
+        }
+      ],
+      "trigger": "盈利为正且经营现金流为正时 经营现金流/净利润 ≤ 阈值",
       "calculation": "ocf_to_net_profit = NETCASH_OPERATE / NETPROFIT"
     },
     {
       "rule_id": "WC_RECEIVABLE_FASTER_THAN_REVENUE",
       "name": "应收账款增速显著快于营业收入",
-      "spread": ["receivable_yoy", "revenue_yoy"],
+      "spread": [
+        "receivable_yoy",
+        "revenue_yoy"
+      ],
       "op": "above",
       "thresholds": [
-        {"level": "watch", "value": 10.0},
-        {"level": "medium", "value": 20.0},
-        {"level": "high", "value": 30.0}
+        {
+          "level": "watch",
+          "value": 10.0
+        },
+        {
+          "level": "medium",
+          "value": 20.0
+        },
+        {
+          "level": "high",
+          "value": 30.0
+        }
       ],
       "trigger": "(应收账款同比 - 营业收入同比) ≥ 阈值",
       "calculation": "receivable_yoy - revenue_yoy（百分点）"
     }
-  ]
+  ],
+  "note": "阈值为经验默认值，未按行业校准；CFO_WEAK_CONVERSION 仅在经营现金流为正时评估以避免与 CFO_NEGATIVE 重复计分"
 }

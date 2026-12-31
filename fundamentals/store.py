@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DB_PATH = os.path.join(BASE_DIR, 'data', 'fundamentals.db')
+DEFAULT_DB_PATH = os.path.join(BASE_DIR, 'tools', 'fundamentals.db')
 
 _AUDIT = (
     ('source_id', 'TEXT NOT NULL'),
@@ -450,19 +450,39 @@ INDEXES = '\n'.join([
     'CREATE INDEX IF NOT EXISTS idx_conflict_open ON source_conflicts(code, dataset, period_key, resolution_status);',
 ])
 
-APPEND_ONLY_TABLES = ('raw_records', 'source_fetch_runs', 'adopted_records',
-                      'analysis_snapshots', 'financial_reports')
+MUTABLE_TABLES = ('companies', 'shareholders', 'source_registry')
+APPEND_ONLY_TABLES = (
+    'raw_records', 'source_fetch_runs', 'adopted_records', 'analysis_snapshots', 'financial_reports',
+    'company_profiles', 'earnings_forecasts', 'equity_freezes', 'equity_pledges', 'financial_metrics',
+    'financial_risks', 'fundamental_scores', 'industry_metrics', 'institutional_holdings', 'share_unlocks',
+    'shareholder_counts', 'shareholder_holdings', 'shareholder_identity_links', 'shareholder_transactions',
+    'source_conflicts', 'valuation_results',
+)
 
-def _trigger_sql(t):
-    return (
-        'CREATE TRIGGER IF NOT EXISTS trg_%s_no_update BEFORE UPDATE ON "%s" '
-        "BEGIN SELECT RAISE(ABORT, '%s is append-only'); END;\n"
-        'CREATE TRIGGER IF NOT EXISTS trg_%s_no_delete BEFORE DELETE ON "%s" '
-        "BEGIN SELECT RAISE(ABORT, '%s is append-only'); END;" % (t, t, t, t, t, t)
-    )
+def _append_only_tables(conn):
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    return [n for n in names if n not in MUTABLE_TABLES]
 
 
-TRIGGERS = '\n'.join(_trigger_sql(t) for t in APPEND_ONLY_TABLES)
+def _pk_columns(conn, t):
+    info = conn.execute('PRAGMA table_info("%s")' % t).fetchall()
+    return [r[1] for r in sorted((r for r in info if r[5] > 0), key=lambda r: r[5])]
+
+
+def _ensure_triggers(conn):
+    """除 MUTABLE_TABLES 外的全部表加只追加触发器；BEFORE INSERT 幂等忽略同主键，挡住 REPLACE 改写。"""
+    for t in _append_only_tables(conn):
+        conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_update BEFORE UPDATE ON "%s" '
+                     "BEGIN SELECT RAISE(ABORT, '%s is append-only'); END" % (t, t, t))
+        conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_delete BEFORE DELETE ON "%s" '
+                     "BEGIN SELECT RAISE(ABORT, '%s is append-only'); END" % (t, t, t))
+        pk = _pk_columns(conn, t)
+        if pk:
+            cond = ' AND '.join('"%s" IS NEW."%s"' % (c, c) for c in pk)
+            conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_replace BEFORE INSERT ON "%s" '
+                         'WHEN EXISTS (SELECT 1 FROM "%s" WHERE %s) BEGIN SELECT RAISE(IGNORE); END'
+                         % (t, t, t, cond))
 
 
 def db_path(path=None):
@@ -489,6 +509,7 @@ def connect(path=None, readonly=False):
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA busy_timeout=3000')
         conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('PRAGMA recursive_triggers=ON')
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -497,7 +518,7 @@ def init_db(path=None):
     conn = connect(path, readonly=False)
     conn.executescript(SCHEMA)
     conn.executescript(INDEXES)
-    conn.executescript(TRIGGERS)
+    _ensure_triggers(conn)
     conn.commit()
     return conn
 

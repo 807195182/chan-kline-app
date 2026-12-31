@@ -6,11 +6,11 @@
 - 缺失字段存 NULL（指标 value=None）并在 missing_reason/disclosure_status 给出六类标签；
   分母为零返回 null + quality='partial' + '分母为零（不适用）'，不填 0、不给 inf。
 - 报表口径：利润表/现金流量表为报告期累计（YTD），资产负债表为期末时点；周转率/ROE/ROA 的
-  平均余额取（期末+期初)/2（期初=上一报告期末）；未做年化，口径随响应返回。
+  平均余额取（期末+上年末)/2（期初=上年 12-31，与年初至今累计区间匹配）；未做年化，口径随响应返回。
 """
 import json
 
-FORMULA_VERSION = '1.0'
+FORMULA_VERSION = '1.1'
 GROUPS = ('profitability', 'growth', 'solvency', 'operation', 'cashflow')
 GROUP_LABELS = {
     'profitability': '盈利能力', 'growth': '成长能力', 'solvency': '偿债能力',
@@ -33,6 +33,10 @@ def prev_period(p):
 
 def yoy_period(p):
     return '%d-%s' % (int(p[:4]) - 1, p[5:10])
+
+
+def avg_base_period(p):
+    return '%d-12-31' % (int(p[:4]) - 1)
 
 
 def _num(items, key):
@@ -114,11 +118,11 @@ def _req(items, key, stmt, period, aux=False):
 
 
 def _avg_balance(ctx, period, key, cur_items):
-    """返回 (平均余额, err)；期初=上一报告期末。"""
+    """返回 (平均余额, err)；期初=上年末（与年初至今累计口径匹配）。"""
     cur_v, e = _req(cur_items, key, 'balance', period)
     if e:
         return None, e
-    pp = prev_period(period)
+    pp = avg_base_period(period)
     prev_items, e = _pick(ctx, pp, 'balance', aux=True)
     if e:
         return None, e
@@ -195,6 +199,8 @@ def _m_roe(ctx, p):
     avg, e = _avg_balance(ctx, p, 'TOTAL_PARENT_EQUITY', bal)
     if e:
         return None, e
+    if avg <= 0:
+        return None, _err('平均归母权益≤0（不适用）', '已披露数据', 'partial')
     return _ratio(np_, avg, 100.0)
 
 
@@ -368,6 +374,8 @@ def _m_ocf_to_net_profit(ctx, p):
     np_, e = _req(inc, 'NETPROFIT', 'income', p)
     if e:
         return None, e
+    if np_ <= 0:
+        return None, _err('净利润≤0（不适用）', '已披露数据', 'partial')
     return _ratio(ocf, np_)
 
 
@@ -434,12 +442,12 @@ METRICS = (
     _m('parent_net_margin', '归母净利率', 'profitability', '%',
        'PARENT_NETPROFIT / TOTAL_OPERATE_INCOME * 100',
        ('income',), {'income': ('PARENT_NETPROFIT', 'TOTAL_OPERATE_INCOME')}, _m_parent_net_margin),
-    _m('roe', '净资产收益率 ROE（加权期初期末，累计未年化）', 'profitability', '%',
-       'PARENT_NETPROFIT / ((TOTAL_PARENT_EQUITY_t + TOTAL_PARENT_EQUITY_{t-1}) / 2) * 100',
+    _m('roe', '平均净资产收益率（年初至今，未年化）', 'profitability', '%',
+       'PARENT_NETPROFIT / ((TOTAL_PARENT_EQUITY_t + TOTAL_PARENT_EQUITY_上年末) / 2) * 100',
        ('income', 'balance'), {'income': ('PARENT_NETPROFIT',), 'balance': ('TOTAL_PARENT_EQUITY',)},
        _m_roe, avg=True),
     _m('roa', '总资产收益率 ROA（平均总资产，累计未年化）', 'profitability', '%',
-       'NETPROFIT / ((TOTAL_ASSETS_t + TOTAL_ASSETS_{t-1}) / 2) * 100',
+       'NETPROFIT / ((TOTAL_ASSETS_t + TOTAL_ASSETS_上年末) / 2) * 100',
        ('income', 'balance'), {'income': ('NETPROFIT',), 'balance': ('TOTAL_ASSETS',)}, _m_roa, avg=True),
     _m('revenue_yoy', '营业收入同比', 'growth', '%',
        '(TOTAL_OPERATE_INCOME_t - TOTAL_OPERATE_INCOME_{t-1y}) / abs(TOTAL_OPERATE_INCOME_{t-1y}) * 100',
@@ -475,19 +483,19 @@ METRICS = (
        'TOTAL_ASSETS / TOTAL_EQUITY',
        ('balance',), {'balance': ('TOTAL_ASSETS', 'TOTAL_EQUITY')}, _m_equity_multiplier),
     _m('asset_turnover', '总资产周转率（累计未年化）', 'operation', 'x',
-       'TOTAL_OPERATE_INCOME / avg(TOTAL_ASSETS)',
+       'TOTAL_OPERATE_INCOME / avg(TOTAL_ASSETS, 期初=上年末)',
        ('income', 'balance'), {'income': ('TOTAL_OPERATE_INCOME',), 'balance': ('TOTAL_ASSETS',)},
        _m_asset_turnover, avg=True),
     _m('inventory_turnover', '存货周转率（累计未年化）', 'operation', 'x',
-       'OPERATE_COST / avg(INVENTORY)',
+       'OPERATE_COST / avg(INVENTORY, 期初=上年末)',
        ('income', 'balance'), {'income': ('OPERATE_COST',), 'balance': ('INVENTORY',)},
        _m_inventory_turnover, avg=True),
     _m('receivable_turnover', '应收账款周转率（累计未年化）', 'operation', 'x',
-       'TOTAL_OPERATE_INCOME / avg(ACCOUNTS_RECE)',
+       'TOTAL_OPERATE_INCOME / avg(ACCOUNTS_RECE, 期初=上年末)',
        ('income', 'balance'), {'income': ('TOTAL_OPERATE_INCOME',), 'balance': ('ACCOUNTS_RECE',)},
        _m_receivable_turnover, avg=True),
     _m('fixed_asset_turnover', '固定资产周转率（累计未年化）', 'operation', 'x',
-       'TOTAL_OPERATE_INCOME / avg(FIXED_ASSET)',
+       'TOTAL_OPERATE_INCOME / avg(FIXED_ASSET, 期初=上年末)',
        ('income', 'balance'), {'income': ('TOTAL_OPERATE_INCOME',), 'balance': ('FIXED_ASSET',)},
        _m_fixed_asset_turnover, avg=True),
     _m('ocf_to_net_profit', '经营现金流/净利润', 'cashflow', 'x',
@@ -498,7 +506,7 @@ METRICS = (
        ('cashflow', 'income'), {'cashflow': ('NETCASH_OPERATE',), 'income': ('TOTAL_OPERATE_INCOME',)},
        _m_ocf_to_revenue),
     _m('ocf_to_assets', '经营现金流/平均总资产', 'cashflow', '%',
-       'NETCASH_OPERATE / avg(TOTAL_ASSETS) * 100',
+       'NETCASH_OPERATE / avg(TOTAL_ASSETS, 期初=上年末) * 100',
        ('cashflow', 'balance'), {'cashflow': ('NETCASH_OPERATE',), 'balance': ('TOTAL_ASSETS',)},
        _m_ocf_to_assets, avg=True),
     _m('free_cash_flow', '自由现金流（经营现金流-购建长期资产）', 'cashflow', 'CNY',
@@ -513,7 +521,8 @@ def formula_table():
     return [{'metric_key': m['key'], 'name': m['name'], 'group': m['group'], 'unit': m['unit'],
              'formula': m['formula'], 'statements': list(m['stmts']),
              'items': {k: list(v) for k, v in m['items'].items()},
-             'uses_avg_balance': m['avg'], 'uses_yoy_base': m['yoy'], 'formula_version': FORMULA_VERSION}
+             'uses_avg_balance': m['avg'], 'uses_yoy_base': m['yoy'], 'formula_version': FORMULA_VERSION,
+             'period_basis': 'YTD' if any(s in ('income', 'cashflow') for s in m['stmts']) else 'point_in_time'}
             for m in METRICS]
 
 
@@ -533,7 +542,7 @@ def percentile_rank(value, peers, min_samples=INDUSTRY_MIN_SAMPLES):
 def _inputs(ctx, mdef, period):
     periods = [period]
     if mdef['avg']:
-        periods.append(prev_period(period))
+        periods.append(avg_base_period(period))
     if mdef['yoy']:
         periods.append(yoy_period(period))
     out = []
@@ -604,7 +613,8 @@ def compute(sels, group=None, period=None):
         rec = {
             'metric_key': mdef['key'], 'name': mdef['name'], 'group': mdef['group'],
             'unit': mdef['unit'], 'formula': mdef['formula'], 'formula_version': FORMULA_VERSION,
-            'period': period, 'value': cur['value'],
+            'period': period, 'period_basis': 'YTD' if any(s in ('income', 'cashflow') for s in mdef['stmts'])
+            else 'point_in_time', 'value': cur['value'],
             'quality': cur['quality'], 'disclosure_status': cur['disclosure_status'],
             'missing_reason': cur['missing_reason'],
             'applicable': cur['value'] is not None,

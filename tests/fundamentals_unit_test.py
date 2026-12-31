@@ -13,7 +13,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from fundamentals import coverage, industry, metrics, normalize, risks, store, timegate  # noqa: E402
+from fundamentals import collect, coverage, industry, metrics, normalize, risks, store, timegate  # noqa: E402
 from fundamentals.sources import registry  # noqa: E402
 
 PASS, FAIL = 0, []
@@ -180,8 +180,37 @@ store.insert_adopted(conn, {
 conn.commit()
 pi_after = timegate.select(conn, 'financial_reports', '600001', '2026-12-31', 'public_information', '2022-09-30')
 sk_after = timegate.select(conn, 'financial_reports', '600001', '2026-12-31', 'system_known', '2022-09-30')
-check('采用指针决议选主（PI/SK 均 ok）', pi_after['status'] == 'ok' and sk_after['status'] == 'ok'
-      and pi_after['chosen']['raw_ref'] == raw_ak2)
+check('priority_rule 采用不掩盖多源数值冲突（PI/SK 均 conflict）',
+      pi_after['status'] == 'conflict' and sk_after['status'] == 'conflict'
+      and 'NETPROFIT' in pi_after['field_diffs'] and pi_after['chosen']['raw_ref'] == raw_ak2)
+store.insert_adopted(conn, {
+    'adopted_id': store.new_id('adopt'), 'code': '600001', 'dataset': 'financial_reports:income',
+    'period_key': '2022-09-30', 'as_of': '2026-12-31', 'adoption_rule_version': 'adopt-1.1',
+    'chosen_raw_ref': raw_ak2, 'candidate_raw_refs_json': json.dumps([raw_ak2, raw_bs2]),
+    'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted', 'adopted_by': 'test',
+    'adopted_at': '2026-12-31 11:00:00', 'announce_date': '2022-10-28',
+})
+conn.commit()
+pi_auth = timegate.select(conn, 'financial_reports', '600001', '2026-12-31', 'public_information', '2022-09-30')
+check('authority 采用（科目级核对通过）可决议冲突', pi_auth['status'] == 'ok'
+      and pi_auth['reason'] == 'adopted' and pi_auth['chosen']['raw_ref'] == raw_ak2)
+# 后续追加的 conflict 采用可撤销旧采用；晚于 as_of 不可见
+store.insert_adopted(conn, {
+    'adopted_id': store.new_id('adopt'), 'code': '600001', 'dataset': 'financial_reports:income',
+    'period_key': '2022-12-31', 'as_of': '2026-12-31', 'adoption_rule_version': 'adopt-1.1',
+    'chosen_raw_ref': raw_t, 'adoption_basis': 'priority_rule', 'confidence': 0.5, 'status': 'conflict',
+    'adopted_by': 'test', 'adopted_at': '2026-12-31 12:00:00', 'announce_date': '2023-03-24',
+})
+conn.commit()
+revoked = timegate.select(conn, 'financial_reports', '600001', '2026-12-31', 'system_known', '2022-12-31')
+check('后续 conflict 采用撤销旧采用', revoked['status'] == 'conflict' and revoked['reason'] == 'adoption_conflict')
+# 同源重述版本排序：同优先级取 data_version/更新日最新
+raw_r1, _ = add_raw_and_fact('600001', '2021-12-31', '2022-03-25', '2026-01-10 09:00:00', 100.0, rtype='年报')
+raw_r2, _ = add_raw_and_fact('600001', '2021-12-31', '2022-03-25', '2026-01-10 09:00:00', 200.0, rtype='年报', data_version=2)
+conn.commit()
+rest = timegate.select(conn, 'financial_reports', '600001', '2026-12-31', 'public_information', '2021-12-31')
+check('同源内容变化取最新 data_version', rest['status'] == 'ok' and rest['chosen']['data_version'] == 2
+      and rest['chosen']['raw_ref'] == raw_r2)
 
 # --- 5. 快照与 input_hash：含 query_mode、补录不改旧哈希 ---
 h_pi = timegate.input_hash('600001', '2025-06-30', 'public_information', {'statement': 'income'},
@@ -289,13 +318,13 @@ SELS = [
 mres = metrics.compute(SELS)
 mrecs = {r['metric_key']: r for recs in mres['groups'].values() for r in recs}
 check('指标公式表 25 项 / 5 组 / 版本号', len(metrics.METRICS) == 25 and len(metrics.formula_table()) == 25
-      and set(metrics.GROUPS) == set(mres['groups']) and mres['formula_version'] == '1.0')
+      and set(metrics.GROUPS) == set(mres['groups']) and mres['formula_version'] == '1.1')
 formula_expect = {
     'gross_margin': 40.0, 'operating_margin': 15.0, 'net_margin': 9.0, 'parent_net_margin': 8.0,
-    'roe': 9.1429, 'roa': 4.7368, 'debt_ratio': 50.0, 'current_ratio': 2.0, 'quick_ratio': 1.5,
-    'equity_multiplier': 2.0, 'asset_turnover': 0.5263, 'inventory_turnover': 3.1579,
-    'receivable_turnover': 4.2553, 'fixed_asset_turnover': 2.0408, 'ocf_to_net_profit': 1.3333,
-    'ocf_to_revenue': 12.0, 'ocf_to_assets': 6.3158, 'free_cash_flow': 70.0,
+    'roe': 8.8889, 'roa': 4.6154, 'debt_ratio': 50.0, 'current_ratio': 2.0, 'quick_ratio': 1.5,
+    'equity_multiplier': 2.0, 'asset_turnover': 0.5128, 'inventory_turnover': 3.4286,
+    'receivable_turnover': 4.4444, 'fixed_asset_turnover': 2.0619, 'ocf_to_net_profit': 1.3333,
+    'ocf_to_revenue': 12.0, 'ocf_to_assets': 6.1538, 'free_cash_flow': 70.0,
     'revenue_yoy': 11.1111, 'parent_net_profit_yoy': 14.2857, 'net_profit_yoy': 20.0,
     'total_assets_yoy': 5.2632, 'ocf_yoy': 20.0, 'receivable_yoy': 25.0, 'inventory_yoy': 33.3333,
 }
@@ -378,12 +407,23 @@ for period, stmt, ann in (('2024-12-31', 'income', '2025-03-27'), ('2025-03-31',
     normalize.insert_financial_report(c2, normalize.normalize_statement('income', raw, {
         'code': '600009', 'source_id': AK_INC, 'source_record_id': period, 'provider_key': 'akshare_em',
         'raw_ref': rid, 'raw_version': ann or '', 'data_version': 1, 'fetched_at': '2026-01-01 09:00:00'}))
+    if ann:
+        store.insert_adopted(c2, {
+            'adopted_id': store.new_id('adopt'), 'code': '600009', 'dataset': 'financial_reports:income',
+            'period_key': period, 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-1.1',
+            'chosen_raw_ref': rid, 'adoption_basis': 'priority_rule', 'confidence': 0.9, 'status': 'adopted',
+            'adopted_by': 'test', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': ann})
 c2.commit()
 cov = coverage.financial_coverage(c2, '600009', '2025-06-30', 'public_information')
-check('覆盖率分母/分子（6/26）', cov['numerator'] == 6 and cov['denominator'] == 26
-      and near(cov['overall'], 0.2308), json.dumps({k: cov[k] for k in ('numerator', 'denominator', 'overall')}))
-check('未核验既不计分子不计分母', cov['excluded_counts']['未核验'] == 6
-      and cov['status_counts']['待核验'] == 6 and cov['excluded_counts']['未到期'] == 16)
+check('覆盖率固定 5 年窗口/已核验分子（6/314）', cov['numerator'] == 6 and cov['denominator'] == 314
+      and cov['due_periods'] == 1 and cov['window_start'] == '2020-06-30'
+      and near(cov['overall'], 0.0191), json.dumps({k: cov[k] for k in ('numerator', 'denominator', 'overall', 'due_periods')}))
+check('未核验不计入分子并标待核验', cov['unverified'] == 0 and cov['excluded_counts']['未核验'] == 6
+      and cov['status_counts']['待核验'] == 6 and cov['excluded_counts']['未到期'] == 16
+      and cov['status_counts']['已披露数据'] == 6)
+cov_noadopt = coverage.financial_coverage(c2, '600009', '2025-06-30', 'system_known')
+check('SK 已披露未采用不计分子', cov_noadopt['numerator'] == 0 and cov_noadopt['overall'] == 0.0
+      and cov_noadopt['disclosed'] == 0)
 check('覆盖率六类状态分布键齐全', set(cov['status_counts']) == set(coverage.STATUS_LABELS))
 check('覆盖率排除项键齐全', set(cov['excluded_counts']) == set(coverage.EXCLUDED_LABELS))
 cov_sk = coverage.financial_coverage(c2, '600009', '2025-06-30', 'system_known')
@@ -442,7 +482,7 @@ check('缺失不当正常（不产生该规则命中）', all(f['rule_id'] != 'C
 ind_db = os.path.join(TMP, 'ind.db')
 ic = store.init_db(ind_db)
 registry.register_all(ic)
-MEMBERS = ['600100', '600101', '600102', '600103', '600104']
+MEMBERS = ['600100', '600101', '600102', '600103', '600104', '600105']
 for i, cd in enumerate(MEMBERS):
     raw = {'REPORT_DATE': '2025-12-31', 'REPORT_TYPE': '年报', 'NOTICE_DATE': '2026-03-27',
            'UPDATE_DATE': '2026-03-27', 'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0,
@@ -465,25 +505,36 @@ sels_t = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', '
 ind_res = metrics.compute(sels_t)
 industry.attach_industry(ic, '600100', ind_res, '2026-12-31', 'public_information', cfg=ind_cfg)
 irecs = {r['metric_key']: r for recs in ind_res['groups'].values() for r in recs}
-check('行业分位：5 家样本横截面计算（net_margin 90 分位）',
-      irecs['net_margin']['industry_percentile'] == 90.0 and irecs['net_margin']['industry_sample_size'] == 5
+check('行业分位：不含目标公司 5 家同业（net_margin 100 分位）',
+      irecs['net_margin']['industry_percentile'] == 100.0 and irecs['net_margin']['industry_sample_size'] == 5
       and irecs['net_margin']['industry_status'] == '已披露数据'
-      and irecs['net_margin']['industry_median'] == 6.0 and irecs['net_margin']['industry_mean'] == 6.0,
+      and irecs['net_margin']['industry_median'] == 4.0 and irecs['net_margin']['industry_mean'] == 4.0,
       json.dumps({k: irecs['net_margin'][k] for k in ('industry_percentile', 'industry_sample_size', 'industry_median')}))
-check('行业分位：gross_margin 同步计算（中位 30 / 均值 30）',
-      irecs['gross_margin']['industry_percentile'] == 90.0
-      and irecs['gross_margin']['industry_median'] == 30.0 and irecs['gross_margin']['industry_mean'] == 30.0)
+check('行业分位：gross_margin 同步计算（中位 25 / 均值 25）',
+      irecs['gross_margin']['industry_percentile'] == 100.0
+      and irecs['gross_margin']['industry_median'] == 25.0 and irecs['gross_margin']['industry_mean'] == 25.0)
 check('行业信息与汇总计数回填', ind_res['industry']['industry_code'] == 'test_ind'
       and ind_res['industry']['universe_size'] == 5 and ind_res['industry']['status'] == '已披露数据'
       and ind_res['summary']['industry_available'] >= 2)
+check('自由现金流绝对额不计算行业分位', irecs['free_cash_flow']['industry_percentile'] is None
+      and irecs['free_cash_flow']['industry_status'] == '不适用')
 small_cfg = {'groups': [{'industry_code': 'test_ind', 'industry_name': '测试行业', 'codes': MEMBERS[:3]}]}
 sels_t2 = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
 res_small = metrics.compute(sels_t2)
 industry.attach_industry(ic, '600100', res_small, '2026-12-31', 'public_information', cfg=small_cfg)
 rs = {r['metric_key']: r for recs in res_small['groups'].values() for r in recs}
-check('行业样本不足 3<5 → null/历史覆盖不足',
-      rs['net_margin']['industry_percentile'] is None and rs['net_margin']['industry_sample_size'] == 3
+check('行业样本不足 2<5（不含目标公司）→ null/历史覆盖不足',
+      rs['net_margin']['industry_percentile'] is None and rs['net_margin']['industry_sample_size'] == 2
       and rs['net_margin']['industry_status'] == '历史覆盖不足')
+ind_old = {'groups': [dict(ind_cfg['groups'][0], valid_from='2027-01-01')]}
+sels_t5 = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
+res_old = metrics.compute(sels_t5)
+industry.attach_industry(ic, '600100', res_old, '2026-12-31', 'public_information', cfg=ind_old)
+ro = {r['metric_key']: r for recs in res_old['groups'].values() for r in recs}
+check('样本池 valid_from 晚于 as_of → partial + 事后选样警告',
+      res_old['industry']['status'] == 'partial' and '事后选定' in res_old['industry'].get('warning', '')
+      and '事后选定' in ro['net_margin']['industry_note']
+      and ro['net_margin']['industry_percentile'] == 100.0)
 sels_t3 = timegate.select_many(ic, 'financial_reports', '600100', '2026-12-31', 'public_information')
 res_unreg = metrics.compute(sels_t3)
 industry.attach_industry(ic, '699999', res_unreg, '2026-12-31', 'public_information', cfg=ind_cfg)
@@ -496,6 +547,274 @@ sels_t4 = timegate.select_many(ic, 'financial_reports', '600100', '2026-03-26', 
 res_before = metrics.compute(sels_t4)
 check('公告日前目标公司不得计算（横截面不外推）', res_before['period'] is None)
 ic.close()
+
+# --- 10. 只追加：INSERT OR REPLACE 不可篡改；全部规则跳过 max_level=None ---
+try:
+    conn.execute("INSERT OR REPLACE INTO raw_records (raw_id, source_id, provider_key, dataset, code, period_key, "
+                 "content_hash, raw_json, fetched_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                 (raw1, AK_INC, 'akshare_em', 'income', '600001', '2023-12-31', 'x', 'TAMPERED', '2026-01-01'))
+    tampered = conn.execute('SELECT raw_json FROM raw_records WHERE raw_id=?', (raw1,)).fetchone()['raw_json']
+    check('INSERT OR REPLACE 不可篡改 raw_records', 'TAMPERED' not in tampered, tampered[:30])
+except sqlite3.DatabaseError as e:
+    check('INSERT OR REPLACE 被只追加保护拒绝', True, str(e)[:40])
+trg_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+trg_cov = {r[1] for r in conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type='trigger' AND name LIKE '%no_update'")}
+check('只追加 UPDATE 触发器覆盖全部非可变表', trg_cov == trg_tables - set(store.MUTABLE_TABLES),
+      str(sorted(trg_tables - set(store.MUTABLE_TABLES) - trg_cov)))
+ev_none = risks.evaluate([], cfg_default)
+check('全部规则跳过 → max_level=None（不当 normal）', ev_none['max_level'] is None and ev_none['evaluated_rules'] == 0)
+mod3 = dict(mrecs)
+mod3['ocf_to_net_profit'] = dict(mod3['ocf_to_net_profit'], value=0.3)
+mod3['ocf_to_revenue'] = dict(mod3['ocf_to_revenue'], value=-5.0)
+mod3['net_margin'] = dict(mod3['net_margin'], value=5.0)
+ev5 = risks.evaluate(list(mod3.values()), cfg_default)
+ids5 = [f['rule_id'] for f in ev5['findings']]
+check('经营现金流为负且盈利：仅 CFO_NEGATIVE，不重复计分', 'CFO_NEGATIVE' in ids5 and 'CFO_WEAK_CONVERSION' not in ids5,
+      str(ids5))
+SELS_NEG = [mk_sel('2025-12-31', 'income', dict(INC_25, PARENT_NETPROFIT=-100.0, NETPROFIT=-100.0)),
+            mk_sel('2025-12-31', 'balance', dict(BAL_25, TOTAL_PARENT_EQUITY=-200.0)),
+            mk_sel('2024-12-31', 'balance', dict(BAL_24, TOTAL_PARENT_EQUITY=-300.0)),
+            mk_sel('2025-12-31', 'cashflow', CF_25)]
+mneg = {r['metric_key']: r for recs in metrics.compute(SELS_NEG)['groups'].values() for r in recs}
+check('负权益 ROE / 净利润≤0 现金流比 → null 不适用',
+      mneg['roe']['value'] is None and mneg['roe']['quality'] == 'partial'
+      and '≤0' in (mneg['roe']['missing_reason'] or '')
+      and mneg['ocf_to_net_profit']['value'] is None
+      and '≤0' in (mneg['ocf_to_net_profit']['missing_reason'] or ''))
+
+# --- 11. 采集链路：公告标题匹配 / 公告日核对采用 / 抓取失败留痕 ---
+ann_rows = [
+    {'category': 'FY', 'announcement_id': 'a1', 'title': '关于2022年年度报告的补充公告', 'announce_date': '2023-05-01'},
+    {'category': 'FY', 'announcement_id': 'a2', 'title': '关于2022年年度报告问询函的回复公告', 'announce_date': '2023-06-01'},
+    {'category': 'FY', 'announcement_id': 'a3', 'title': '2022年年度报告（修订版）', 'announce_date': '2023-07-01'},
+    {'category': 'FY', 'announcement_id': 'a4', 'title': '2022 年年度报告（全文）', 'announce_date': '2023-03-24'},
+]
+check('公告标题匹配：去空白 + 锚定正文，排除补充/问询/修订',
+      collect.match_announcement('2022-12-31', ann_rows)['announcement_id'] == 'a4')
+
+col_db = os.path.join(TMP, 'collect.db')
+k = store.init_db(col_db)
+registry.register_all(k)
+
+
+def add_ak(code, period, announce, npf):
+    raw = {'REPORT_DATE': period, 'REPORT_TYPE': '年报', 'NOTICE_DATE': announce, 'UPDATE_DATE': announce,
+           'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_INCOME': 1000.0, 'OPERATE_PROFIT': 100.0,
+           'TOTAL_PROFIT': 100.0, 'NETPROFIT': npf, 'PARENT_NETPROFIT': npf * 0.8}
+    chash = store.content_hash(raw)
+    srid = '%s|%s' % (period, announce)
+    rid = store.raw_id_for(AK_INC, 'income', code, period, srid, announce, chash)
+    store.insert_raw_record(k, {
+        'raw_id': rid, 'source_id': AK_INC, 'provider_key': 'akshare_em', 'dataset': 'income', 'code': code,
+        'period_key': period, 'source_record_id': srid, 'raw_version': announce, 'content_hash': chash,
+        'raw_json': json.dumps(raw), 'fetched_at': '2026-01-01 09:00:00', 'announce_date': announce,
+        'announce_date_status': 'known', 'quality_status': 'ok', 'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(k, normalize.normalize_statement('income', raw, {
+        'code': code, 'source_id': AK_INC, 'source_record_id': srid, 'provider_key': 'akshare_em',
+        'raw_ref': rid, 'raw_version': announce, 'data_version': 1, 'fetched_at': '2026-01-01 09:00:00'}))
+    return rid
+
+
+r_ak = add_ak('601808', '2022-12-31', '2023-03-24', 50.0)
+def add_bs(code, period, announce, npf):
+    raw = {'statDate': period, 'pubDate': announce, 'netProfit': npf}
+    chash = store.content_hash(raw)
+    sid = 'baostock:query_profit_data'
+    rid = store.raw_id_for(sid, 'income', code, period, '', announce, chash)
+    store.insert_raw_record(k, {
+        'raw_id': rid, 'source_id': sid, 'provider_key': 'baostock', 'dataset': 'income', 'code': code,
+        'period_key': period, 'source_record_id': '', 'source_record_id_basis': 'derived', 'raw_version': announce,
+        'content_hash': chash, 'raw_json': json.dumps(raw), 'fetched_at': '2026-01-01 09:00:00',
+        'announce_date': announce, 'announce_date_status': 'known', 'quality_status': 'ok',
+        'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(k, normalize.normalize_baostock_profit(raw, {
+        'code': code, 'source_id': sid, 'source_record_id': '', 'provider_key': 'baostock', 'raw_ref': rid,
+        'raw_version': announce, 'data_version': 1, 'fetched_at': '2026-01-01 09:00:00'}))
+    return rid
+
+
+r_bs = add_bs('601808', '2022-12-31', '2023-03-24', 55.0)
+store.record_conflict(k, {'code': '601808', 'dataset': 'financial_reports:income', 'period_key': '2022-12-31',
+                          'raw_id_a': r_ak, 'raw_id_b': r_bs, 'provider_a': 'akshare_em', 'provider_b': 'baostock',
+                          'field_diffs_json': json.dumps({'NETPROFIT': [50.0, 55.0]}), 'conflict_type': 'value_differ'})
+k.commit()
+
+
+class _Batch:
+    def __init__(self, rows):
+        self.rows = rows
+        self.endpoint = 'https://cninfo'
+        self.params = {'start': '2022-01-01'}
+        self.http_status = 200
+
+
+orig_fetch_ann = collect.cninfo.fetch_periodic_announcements
+collect.cninfo.fetch_periodic_announcements = lambda code, start, end: _Batch([
+    {'category': 'FY', 'announcement_id': 'ann2022', 'title': '2022年年度报告',
+     'announce_date': '2023-03-24', 'url': 'https://static.cninfo.com.cn/ann2022.pdf'}])
+try:
+    vres = collect.verify_with_cninfo(k, '601808', ['2022-12-31'], {('income', '2022-12-31'): r_ak})
+finally:
+    collect.cninfo.fetch_periodic_announcements = orig_fetch_ann
+k.commit()
+ad = k.execute("SELECT * FROM adopted_records WHERE code='601808' AND dataset='financial_reports:income' "
+               "AND period_key='2022-12-31'").fetchone()
+cands = json.loads(ad['candidate_raw_refs_json'])
+check('P0-1 存在未决数值冲突：采用记 conflict、依据 priority_rule、置信度<1、候选列双方、保留 authority_ref',
+      vres['conflicts'] == 1 and vres['adopted'] == 0 and ad['status'] == 'conflict'
+      and ad['adoption_basis'] == 'priority_rule' and ad['confidence'] < 1.0
+      and ad['authority_ref'] == 'https://static.cninfo.com.cn/ann2022.pdf'
+      and set(cands) == {r_ak, r_bs}, str(dict(ad))[:120])
+# 无冲突期：仅公告日核对通过 → priority_rule + 置信度 0.9（不是 authority/1.0）
+r_ok = add_ak('601809', '2023-12-31', '2024-03-27', 80.0)
+k.commit()
+collect.cninfo.fetch_periodic_announcements = lambda code, start, end: _Batch([
+    {'category': 'FY', 'announcement_id': 'ann2023', 'title': '2023年年度报告',
+     'announce_date': '2024-03-27', 'url': 'https://static.cninfo.com.cn/ann2023.pdf'}])
+try:
+    vres2 = collect.verify_with_cninfo(k, '601809', ['2023-12-31'], {('income', '2023-12-31'): r_ok})
+finally:
+    collect.cninfo.fetch_periodic_announcements = orig_fetch_ann
+k.commit()
+ad2 = k.execute("SELECT * FROM adopted_records WHERE code='601809' AND dataset='financial_reports:income' "
+                "AND period_key='2023-12-31'").fetchone()
+check('P0-1 仅公告日核对通过：priority_rule / confidence 0.9 / status adopted / 保留 authority_ref',
+      vres2['adopted'] == 1 and vres2['conflicts'] == 0 and ad2['status'] == 'adopted'
+      and ad2['adoption_basis'] == 'priority_rule' and abs(ad2['confidence'] - 0.9) < 1e-9
+      and ad2['authority_ref'] == 'https://static.cninfo.com.cn/ann2023.pdf')
+k.close()
+
+# 抓取异常写 error run 后抛出
+orig_fetch_stmt = collect.akshare_em.fetch_statement
+
+
+def boom_fetch(statement, code):
+    raise RuntimeError('simulated timeout')
+
+
+collect.akshare_em.fetch_statement = boom_fetch
+try:
+    raised = False
+    try:
+        collect.run('601808', db_path=col_db)
+    except RuntimeError:
+        raised = True
+finally:
+    collect.akshare_em.fetch_statement = orig_fetch_stmt
+k2 = store.connect(col_db, readonly=True)
+fr_rows = k2.execute("SELECT quality_status, error FROM source_fetch_runs WHERE quality_status='error'").fetchall()
+k2.close()
+check('抓取异常：source_fetch_runs 留 error 行后抛出', raised and len(fr_rows) == 1
+      and 'simulated timeout' in fr_rows[0]['error'])
+try:
+    collect.run('920001', db_path=col_db)
+    check('北交所代码显式拒绝', False)
+except ValueError as e:
+    check('北交所代码显式拒绝', '北交所' in str(e))
+
+# --- 12. 阶段四：股东深度分析（标准化 / 采集 / 闸门分组） ---
+check('holder_key：空白无关、按 kind 区分、稳定',
+      normalize.holder_key('name', ' 张三 ') == normalize.holder_key('name', '张三')
+      and normalize.holder_key('name', '张三') != normalize.holder_key('inst', '张三')
+      and normalize.holder_key('name', '张三').startswith('name_'))
+
+sh_db = os.path.join(TMP, 'sh.db')
+sc = store.init_db(sh_db)
+registry.register_all(sc)
+normalize.upsert_company(sc, '601808', '中海油服', 'SSE', 'A')
+from fundamentals.sources.base import RawBatch  # noqa: E402
+
+
+def _mb(src, ds, ep, rows, params=None):
+    return RawBatch(source_id=src, dataset=ds, endpoint=ep, rows=rows, params=params or {})
+
+
+_orig_fetchers = {k: getattr(collect.akshare_em, k) for k in (
+    'fetch_shareholder_counts', 'fetch_top_holders', 'fetch_institution_holdings',
+    'fetch_holder_transactions', 'fetch_pledges', 'fetch_unlocks')}
+_orig_announce_of = collect._announce_of
+try:
+    collect.akshare_em.fetch_shareholder_counts = lambda code: _mb(
+        'akshare_em:stock_zh_a_gdhs_detail_em', 'shareholder_counts', 'stock_zh_a_gdhs_detail_em', [
+            {'股东户数统计截止日': '2025-09-30', '股东户数-本次': 81065, '户均持股市值': 1000.0,
+             '户均持股数量': 58856.0, '总股本': 4771592000, '股本变动原因': None, '股东户数公告日期': '2025-10-24'},
+            {'股东户数统计截止日': '2025-06-30', '股东户数-本次': 80000, '户均持股市值': 900.0,
+             '户均持股数量': 59644.0, '总股本': 4771592000, '股本变动原因': '定增', '股东户数公告日期': '2025-08-22'},
+            {'股东户数统计截止日': '2025-03-31', '股东户数-本次': 79000, '股东户数公告日期': None}],
+        {'symbol': '601808'})
+    collect.akshare_em.fetch_top_holders = lambda code, period: _mb(
+        'akshare_em:stock_gdfx_top_10_em', 'shareholder_holdings', 'stock_gdfx_top_10_em', [
+            {'名次': 1, '股东名称': '中国海洋石油集团有限公司', '持股数': 2426857300.0,
+             '占总股本持股比例': 50.86, '增减': '不变', '变动比率': None},
+            {'名次': 2, '股东名称': '香港中央结算(代理人)有限公司', '持股数': 1793304948.0,
+             '占总股本持股比例': 37.58, '增减': 60000, '变动比率': 0.0033}],
+        {'symbol': 'SH601808', 'date': period})
+    collect.akshare_em.fetch_institution_holdings = lambda code, quarter: _mb(
+        'akshare_em:stock_institute_hold_detail', 'institutional_holdings', 'stock_institute_hold_detail', [
+            {'持股机构类型': '基金', '持股机构代码': '161706', '持股机构简称': '招商优质成长',
+             '持股机构全称': '招商优质成长混合(LOF)A', '持股数': 1307.7376, '持股比例': 0.27}],
+        {'symbol': '601808', 'quarter': quarter})
+    collect.akshare_em.fetch_holder_transactions = lambda code: _mb(
+        'akshare_em:stock_share_hold_change_sse', 'shareholder_transactions', 'stock_share_hold_change_sse', [
+            {'姓名': '李飞龙', '职务': '董事', '货币种类': '港币', '变动数': -10000, '变动平均价格': 15.2,
+             '变动日期': '2014-11-06', '填报日期': '2014-11-13'}], {'symbol': '601808'})
+    collect.akshare_em.fetch_pledges = lambda code, stat_date: _mb(
+        'akshare_em:stock_gpzy_pledge_ratio_em', 'equity_pledges', 'stock_gpzy_pledge_ratio_em',
+        [{'股票代码': '601808', '交易日期': stat_date, '质押比例': 1.23, '质押股数': 3300.5,
+          '限售股质押数': 0, '无限售股质押数': 3300.5}], {'date': stat_date, 'code': code})
+    collect.akshare_em.fetch_unlocks = lambda code: _mb(
+        'akshare_em:stock_restricted_release_queue_em', 'share_unlocks', 'stock_restricted_release_queue_em', [
+            {'解禁时间': '2014-04-14', '解禁数量': 50000000.0, '实际解禁数量': 50000000.0,
+             '占总市值比例': 0.010479, '占流通市值比例': 0.016889, '限售股类型': '首发原股东限售股份'}],
+        {'symbol': '601808'})
+    collect._announce_of = lambda conn, code, period: '2025-10-24' if period == '2025-09-30' else '2025-08-22'
+    sh_res = collect.collect_shareholders(sc, '601808', ['2025-09-30', '2025-06-30'])
+finally:
+    for k, v in _orig_fetchers.items():
+        setattr(collect.akshare_em, k, v)
+    collect._announce_of = _orig_announce_of
+sc.commit()
+check('阶段四采集：户数/十大/机构/变动/质押/解禁均入库',
+      sh_res['shareholder_counts'] == {'rows': 3, 'raw': 3} and sh_res['top_holders']['rows'] == 4
+      and sh_res['institution_holdings']['rows'] == 2 and sh_res['holder_transactions']['rows'] == 1
+      and sh_res['pledges']['rows'] == 1 and sh_res['unlocks']['rows'] == 1,
+      json.dumps(sh_res, ensure_ascii=False))
+c_units = sc.execute("SELECT pledge_shares FROM equity_pledges WHERE code='601808'").fetchone()
+i_units = sc.execute("SELECT shares, inst_type FROM institutional_holdings WHERE code='601808' LIMIT 1").fetchone()
+check('单位换算：质押/机构持股 万股→股', abs(c_units['pledge_shares'] - 33005000.0) < 1e-6
+      and abs(i_units['shares'] - 13077376.0) < 1e-2 and i_units['inst_type'] == '基金')
+tx = sc.execute("SELECT event_type, plan_status, shares, announce_date FROM shareholder_transactions "
+                "WHERE code='601808'").fetchone()
+check('增减持标准化：负变动→减持/已完成/公告日保留', tx['event_type'] == '减持'
+      and tx['plan_status'] == 'completed' and tx['shares'] == 10000 and tx['announce_date'] == '2014-11-13')
+un = sc.execute("SELECT announce_date, actual_unlock_shares FROM share_unlocks WHERE code='601808'").fetchone()
+check('解禁：数据源无公告日→announce_date 为 NULL（不顶替）', un['announce_date'] is None
+      and un['actual_unlock_shares'] == 50000000.0)
+pl_rows = timegate.select_many(sc, 'shareholder_holdings', '601808', '2026-12-31', 'public_information')
+check('闸门分组：十大股东按 (report_period, holder_id) 分组不折叠',
+      len(pl_rows) == 4 and all(x['status'] == 'ok' for x in pl_rows)
+      and {x['period_key'] for x in pl_rows} == {'2025-09-30', '2025-06-30'}
+      and len({x['group']['holder_id'] for x in pl_rows}) == 2)
+cnt_sel = {x['period_key']: x for x in timegate.select_many(
+    sc, 'shareholder_counts', '601808', '2026-12-31', 'public_information')}
+check('闸门：股东户数按公告日可见（缺公告期不可见）', set(cnt_sel) == {'2025-09-30', '2025-06-30'}
+      and cnt_sel['2025-09-30']['status'] == 'ok' and cnt_sel['2025-09-30']['chosen']['holder_count'] == 81065)
+cnt_early = timegate.select_many(sc, 'shareholder_counts', '601808', '2025-10-01', 'public_information')
+check('闸门：股东户数公告前不可见（2025-10-01 仅 2025-06-30 可见，2025-09-30 标该期未披露）',
+      [x['period_key'] for x in cnt_early if x['status'] == 'ok'] == ['2025-06-30']
+      and any(x['period_key'] == '2025-09-30' and x['status'] == 'missing'
+              and x.get('disclosure_status') == '该期未披露' for x in cnt_early))
+sk_now = timegate.select_many(sc, 'shareholder_counts', '601808', '2026-12-31', 'system_known')
+sk_old = timegate.select_many(sc, 'shareholder_counts', '601808', '2025-10-01', 'system_known')
+check('闸门：SK 需当时采用（今日 ok，历史 adopted_at 之后才可见）',
+      all(x['status'] == 'ok' for x in sk_now) and len(sk_now) == 2
+      and all(x['status'] == 'missing' for x in sk_old))
+check('闸门：解禁无公告日不进可见决议', timegate.select_many(
+    sc, 'share_unlocks', '601808', '2026-12-31', 'public_information') == [])
+pl_sel = timegate.select_many(sc, 'equity_pledges', '601808', '2026-12-31', 'public_information')
+check('闸门：质押按 stat_date 可见', len(pl_sel) == 1 and pl_sel[0]['status'] == 'ok'
+      and pl_sel[0]['chosen']['pledge_ratio'] == 1.23)
+sc.close()
 
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n单元测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))

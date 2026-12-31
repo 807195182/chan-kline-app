@@ -48,18 +48,27 @@ def _cohort_values(conn, code, period, as_of, mode, codes):
     return out
 
 
+SKIP_METRICS = ('free_cash_flow',)
+
+
 def attach_industry(conn, code, res, as_of, mode, cfg=None, min_samples=MIN_SAMPLES):
-    """为 metrics.compute() 结果附加行业分位/中位数/均值；原地更新并返回 res。"""
+    """为 metrics.compute() 结果附加行业分位/中位数/均值；原地更新并返回 res。
+
+    样本数不含目标公司自身；valid_from 之后才生效的样本池用于更早 as_of 时标 partial 并警告事后选样。
+    """
     period = res.get('period')
     info = {'industry_code': None, 'industry_name': None, 'universe_codes': [], 'universe_size': 0,
-            'min_samples': min_samples, 'source': None, 'status': '历史覆盖不足'}
+            'min_samples': min_samples, 'source': None, 'status': '历史覆盖不足',
+            'version': None, 'valid_from': None}
     if not period:
         res['industry'] = info
         return res
     try:
-        group = group_of(code, cfg or load_peer_config())
+        cfg = cfg or load_peer_config()
+        group = group_of(code, cfg)
+        version = cfg.get('version')
     except (OSError, ValueError):
-        group = None
+        group, version = None, None
     if not group:
         for recs in res['groups'].values():
             for r in recs:
@@ -69,30 +78,41 @@ def attach_industry(conn, code, res, as_of, mode, cfg=None, min_samples=MIN_SAMP
         res['industry'] = info
         return res
     codes = [str(c) for c in group['codes']]
+    peers = [c for c in codes if c != code]
+    valid_from = group.get('valid_from')
+    before_valid = bool(valid_from and as_of < valid_from)
     info.update({'industry_code': group['industry_code'], 'industry_name': group['industry_name'],
-                 'universe_codes': codes, 'universe_size': len(codes), 'source': group.get('source')})
-    cohort = _cohort_values(conn, code, period, as_of, mode, codes)
+                 'universe_codes': codes, 'universe_size': len(peers), 'source': group.get('source'),
+                 'version': version, 'valid_from': valid_from})
+    if before_valid:
+        info['warning'] = '样本池为事后选定：valid_from=%s，as_of=%s 早于生效日，分位仅供参考' % (valid_from, as_of)
+    cohort = _cohort_values(conn, code, period, as_of, mode, peers)
     any_pct = False
     for recs in res['groups'].values():
         for r in recs:
             key = r['metric_key']
+            if key in SKIP_METRICS:
+                r.update({'industry_percentile': None, 'industry_sample_size': 0, 'industry_status': '不适用',
+                          'industry_median': None, 'industry_mean': None,
+                          'industry_note': '绝对额指标（规模）不计算行业分位'})
+                continue
             vals = dict(cohort.get(key) or {})
-            if r.get('value') is not None:
-                vals[code] = r['value']
             series = list(vals.values())
             pct, n, status = metrics.percentile_rank(r.get('value'), series, min_samples)
             median = round(statistics.median(series), 4) if series else None
             mean = round(sum(series) / len(series), 4) if series else None
             if pct is not None:
                 any_pct = True
-                note = '行业样本 n=%d（%s，含目标公司）；中位秩百分位' % (n, group['industry_name'])
+                note = '自选样本分位 n=%d（%s，不含目标公司）；中位秩百分位' % (n, group['industry_name'])
             elif status == '历史覆盖不足':
-                note = '同业样本不足：n=%d < %d（%s）' % (n, min_samples, group['industry_name'])
+                note = '同业样本不足：n=%d < %d（%s，不含目标公司）' % (n, min_samples, group['industry_name'])
             else:
                 note = '指标值缺失，无法计算行业分位'
+            if before_valid:
+                note += '；样本池为事后选定'
             r.update({'industry_percentile': pct, 'industry_sample_size': n, 'industry_status': status,
                       'industry_median': median, 'industry_mean': mean, 'industry_note': note})
-    info['status'] = '已披露数据' if any_pct else '历史覆盖不足'
+    info['status'] = 'partial' if before_valid else ('已披露数据' if any_pct else '历史覆盖不足')
     res['industry'] = info
     if isinstance(res.get('summary'), dict):
         res['summary']['industry_available'] = sum(
@@ -109,7 +129,7 @@ def main(argv=None):
     ap.add_argument('--code', required=True, help='6 位股票代码')
     ap.add_argument('--as-of', default=store.today(), help='分析时点 YYYY-MM-DD（默认今天）')
     ap.add_argument('--mode', default=timegate.DEFAULT_MODE, choices=timegate.MODES)
-    ap.add_argument('--db', default=None, help='数据库路径（默认 data/fundamentals.db）')
+    ap.add_argument('--db', default=None, help='数据库路径（默认 tools/fundamentals.db）')
     args = ap.parse_args(argv)
     if len(args.code) != 6 or not args.code.isdigit():
         print('[industry] code 必须为 6 位数字')

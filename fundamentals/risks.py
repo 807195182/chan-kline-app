@@ -22,6 +22,8 @@ def load_config(path=None):
 def _hit(value, threshold, op):
     if op == 'above':
         return value >= threshold
+    if op == 'above_strict':
+        return value > threshold
     if op == 'below':
         return value <= threshold
     if op == 'below_strict':
@@ -35,13 +37,20 @@ def _announce_date(rec):
 
 
 def _condition_ok(cond, metrics):
+    """applies_when 支持单条件 dict 或条件列表（AND）。"""
     if not cond:
         return True, None
-    rec = metrics.get(cond.get('metric'))
-    if rec is None or rec.get('value') is None:
-        return None, '前提指标不可用：%s' % cond.get('metric')
-    val = rec['value']
-    return _hit(val, cond.get('value'), cond.get('op')), None
+    conds = cond if isinstance(cond, list) else [cond]
+    recs = []
+    for c in conds:
+        rec = metrics.get(c.get('metric'))
+        if rec is None or rec.get('value') is None:
+            return None, '前提指标不可用：%s' % c.get('metric')
+        recs.append((rec, c))
+    for rec, c in recs:
+        if not _hit(rec['value'], c.get('value'), c.get('op')):
+            return False, None
+    return True, None
 
 
 def evaluate(metric_records, config=None, period=None):
@@ -92,7 +101,7 @@ def evaluate(metric_records, config=None, period=None):
         evidence = {
             'metric': metric_ref, 'value': round(value, 4), 'threshold': best['value'],
             'op': rule.get('op'), 'thresholds': rule.get('thresholds'),
-            'inputs': primary.get('inputs') or [],
+            'inputs': [i for b in basis_recs for i in (b.get('inputs') or [])],
         }
         findings.append({
             'rule_id': rid, 'rule_name': rule.get('name'), 'rule_version': cfg['rule_version'],
@@ -101,12 +110,13 @@ def evaluate(metric_records, config=None, period=None):
                 rule.get('trigger') or rule.get('name'), round(value, 4), best['value'],
                 {'above': '≥', 'below': '≤', 'below_strict': '<'}.get(rule.get('op'), '')),
             'calculation': rule.get('calculation'), 'evidence': evidence,
-            'event_date': period, 'announce_date': _announce_date(primary),
+            'event_date': period,
+            'announce_date': max((d for d in (_announce_date(b) for b in basis_recs) if d), default=None),
             'disclosure_status': '已披露数据',
         })
     order = {'high': 0, 'medium': 1, 'watch': 2}
     findings.sort(key=lambda f: (order.get(f['level'], 9), f['rule_id']))
-    max_level = findings[0]['level'] if findings else 'normal'
+    max_level = findings[0]['level'] if findings else ('normal' if evaluated else None)
     return {'period': period, 'rule_version': cfg['rule_version'], 'max_level': max_level,
             'findings': findings, 'evaluated_rules': evaluated, 'skipped_rules': skipped,
             'rules_total': len(cfg['rules'])}
