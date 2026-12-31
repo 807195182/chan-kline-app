@@ -394,6 +394,8 @@ Handler.do_GET  server.py:6038
 **展示与计分规则**：
 - 每个 API 的 `meta.data_coverage` 必须同时给出 `overall`、`by_module`（财务／股东人数／十大股东／机构持股／股东事件／风险事件六项）、每项的 `numerator`/`denominator`、`status_counts`（Q6 六类状态分布）、`excluded_counts`（`未到期`/`无披露义务`/`不适用`/`无披露事项`/`披露义务不可判定`/`未核验`）及 `coverage_rule_version`，杜绝只给一个孤立百分比；`denominator=0` 时覆盖率标 `N/A（无应披露项）`，不得记 0%。
 - `announce_date IS NULL` 的记录按 §6.4 处理：列入 `excluded_counts.未核验` 与 `disclosure_status='待核验'`，**既不计入分子也不计入分母**，不得当作已披露数据，也不得当作「该期未披露」扣减覆盖率。
+- **覆盖率口径 v1.1（coverage_rule_version=1.1）**：公告日已知但未人工核对的字段仍**计入分母、不计分子**（分母不随核验进度变化）；只有公告日为 NULL 等情形才移出分母；十大股东席位默认按 10 席计入分母，仅在公告口径有明确证据时才减少；旧版机构持股借用公司报告公告日的行与旧版质押以 `stat_date` 顶替公告日的行按不可见处理并进入 `/api/fund/status` 待核验清单。
+- **席位与逐笔键**：十大股东跨期比较按 `holder_id` 汇总股数、不使用名次；分组键与采用键不含名次，同一持有人多席用批内稳定序号（按 `-shares, rank, raw_ref` 排序）区分；逐笔交易键含日期、变动人、方向、股数、价格与批内稳定序号；采用键改名时对旧键（5b94cf0/8fa412b）做回退并以 `raw_ref` 校验。
 - 综合评分只在**适用且有明确披露义务**的指标上动态重算权重；当某模块覆盖率低于配置阈值（默认 0.6，可按模块配置）时，标记该模块 `数据不足` 并禁用依赖它的结论（如筹码集中/主力吸筹推断），但不得把未披露项或义务不可判定项按 0 分计入。
 - 分母与义务判定规则属于规则，须纳入 `analysis_snapshots` 的 `coverage_rule_version` 与 `input_hash`，以保证历史覆盖率可复现。
 
@@ -433,7 +435,7 @@ Handler.do_GET  server.py:6038
 | 18 | `fundamental_scores`（模型产出，只追加） | `(code, as_of, rule_version, coverage_rule_version, input_hash, created_at)` | `module_scores_json, weights_json, raw_indicators_json, data_quality_json, data_coverage_json`（六模块分母/覆盖率/状态分布，见 §3.6）, `source_ids_json`, `total_score`；缺失按 `NULL/excluded` 不当 0，防重复计分 |
 | 19 | `source_registry`（**数据源注册表，每源仅登记一次**） | `source_id TEXT PRIMARY KEY` | `provider_key, source_name, dataset, endpoint, source_version, enabled INTEGER, priority INTEGER, rate_limit_json, params_default_json, notes, registered_at, updated_at`；**唯一登记、不随抓取重复插行**；同一 `source_id` 的第二、第 N 次抓取全部写入表 20，消除「唯一约束与多次抓取」冲突；支撑 Tushare/Wind/Choice 注册与启停 |
 | 20 | `source_fetch_runs`（**抓取运行日志，每次抓取追加一条**） | `run_id TEXT PRIMARY KEY`；外键 `source_id → source_registry.source_id` | `provider_key, dataset, endpoint, params_json, started_at, fetched_at, finished_at, http_status, row_count, field_coverage, raw_ids_json`（本次产生/幂等命中的 `raw_id` 列表）, `error, quality_status, disclosure_status`；**同一 `source_id` 可有多个 `run_id`，不覆盖旧运行**；为 §2.2.7 缓存版本戳与时点过滤提供 `fetched_at` |
-| 21 | `adopted_records`（**核验采用记录，只追加**） | `adopted_id TEXT PRIMARY KEY`；业务唯一键 `(code, dataset, period_key, as_of, adoption_rule_version)` 指向当次采用的候选，历史采用按 `created_at` 追加保留 | `chosen_raw_ref, chosen_fact_pk, candidate_raw_refs_json`（冲突时双方均列）, `authority_ref`（巨潮/交易所公告链接与公告日）, `adoption_basis ∈ {authority,priority_rule,manual_review}`, `confidence, status ∈ {adopted,pending,conflict}`, `adopted_by, adopted_at, announce_date, valid_from, valid_to`；**采用是指针而非覆盖，原记录永不修改** |
+| 21 | `adopted_records`（**核验采用记录，只追加**） | `adopted_id TEXT PRIMARY KEY`；业务唯一键 `(code, dataset, period_key, as_of, adoption_rule_version, chosen_raw_ref)`（含 `chosen_raw_ref`，同一业务键下换值/换来源追加新行），历史采用按 `adopted_at` 追加保留 | `chosen_raw_ref, chosen_fact_pk, candidate_raw_refs_json`（冲突时双方均列）, `authority_ref`（巨潮/交易所公告链接与公告日）, `adoption_basis ∈ {authority,priority_rule,manual_review}`, `confidence, status ∈ {adopted,pending,conflict}`, `adopted_by, adopted_at, announce_date, valid_from, valid_to`；**采用是指针而非覆盖，原记录永不修改**；仅人工数值核对 authority（`adopted_by` 以 `manual` 开头或 `adoption_rule_version` 以 `adopt-manual` 开头）具有最高优先级，旧版自动 authority 视同 `priority_rule`；同一 `chosen_raw_ref` 以最新一条指针状态为准（撤销生效）；人工采用后出现更新可见版本时判 `conflict` 并提示「已有更新版本，需重新核对」 |
 | 22 | `analysis_snapshots` | `snapshot_id` | `code, as_of, query_mode ∈ {public_information,system_known}, input_hash, source_ids_json, adopted_ids_json, rule_version, coverage_rule_version, result_json, result_hash, created_at`；**`query_mode` 必须参与 `input_hash`**，不可变、可复现 |
 | 23（附） | `shareholder_identity_links`（**身份合并证据，只追加**） | `link_id`；唯一键 `(from_holder_id, to_holder_id, basis, evidence_hash, version)` | `confidence REAL, match_features_json, evidence_json, authority_ref, decided_by, decided_at, status ∈ {auto,manual_pending,manual_confirmed,rejected}`；**同一对身份的新证据/新合并决策追加新 `version` 行，保留全部历史匹配证据与置信度，不覆盖旧判断**；低置信度进人工确认队列 |
 | 24（附） | `source_conflicts`（**多源冲突台账，只追加**） | `conflict_id`；关联 `(code, dataset, period_key, raw_id_a, raw_id_b)` | `provider_a, provider_b, source_id_a, source_id_b, source_record_id_a, source_record_id_b, field_diffs_json, conflict_type ∈ {value_differ,period_mismatch,announce_mismatch,restatement}`, `resolution_status ∈ {open,manual_confirmed,resolved_by_authority}`, `authority_ref, adopted_id, verified_by, verified_at`；**冲突未决保留双方，不静默选边、不取平均** |
@@ -473,7 +475,7 @@ Handler.do_GET  server.py:6038
              "quality": "ok|partial|missing|conflict", "stale": false,
              "disclosure_status": "已披露数据|历史覆盖不足|该期未披露|数据暂不可获取|数据存在差异|待核验",
              "data_coverage": {"overall": 0.0, "by_module": {}, "numerator": 0, "denominator": 0,
-                               "status_counts": {}, "excluded_counts": {}, "coverage_rule_version": "1.0"},
+                               "status_counts": {}, "excluded_counts": {}, "coverage_rule_version": "1.1"},
              "warnings": []}
   }
   ```

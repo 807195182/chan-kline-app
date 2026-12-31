@@ -152,15 +152,21 @@ def _open_value_conflicts(conn, code, statement, period):
 
 
 def _authority_adopted(conn, code, dataset, period, chosen_ref=None):
-    """已有 authority 且 status=adopted 的采用记录（可选限定 chosen_raw_ref）。返回最新一条。"""
+    """已有【人工】authority 且 status=adopted 的采用记录（可选限定 chosen_raw_ref）。返回最新一条。
+
+    旧版自动采集误标为 authority（adopt-1.0 / cli:collect）不算，按 priority_rule 对待。
+    """
     sql = ("SELECT * FROM adopted_records WHERE code=? AND dataset=? AND period_key=? "
            "AND adoption_basis='authority' AND status='adopted'")
     args = [code, dataset, period]
     if chosen_ref is not None:
         sql += ' AND chosen_raw_ref=?'
         args.append(chosen_ref)
-    sql += ' ORDER BY adopted_at DESC, rowid DESC LIMIT 1'
-    return conn.execute(sql, args).fetchone()
+    sql += ' ORDER BY adopted_at DESC, rowid DESC'
+    for row in conn.execute(sql, args).fetchall():
+        if normalize.is_manual_authority(dict(row)):
+            return row
+    return None
 
 
 def verify_with_cninfo(conn, code, targets, raw_by_stmt):
@@ -413,20 +419,29 @@ def collect_shareholder_counts(conn, code):
         _insert_failed_run(conn, spec, started, e)
         conn.commit()
         raise
-    raw_ids, n = [], 0
+    raw_ids, n, parsed = [], 0, 0
     for row in batch.rows:
         stat_date = normalize.parse_date(row.get('股东户数统计截止日'))
         if not stat_date:
             continue
         announce = normalize.parse_date(row.get('股东户数公告日期'))
+        holder_count = normalize._num(row.get('股东户数-本次'))
         srid = '%s|%s' % (stat_date, announce or '')
         rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_counts', stat_date, srid, announce or '', row,
                                          announce, run_id, batch.params)
         raw_ids.append(rid)
+        if holder_count is None:
+            continue
+        parsed += 1
         meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched)
         if normalize.insert_fact(conn, 'shareholder_counts', normalize.normalize_shareholder_count(row, meta)):
             n += 1
         _adopt(conn, code, 'shareholder_counts', stat_date, rid, announce)
+    if batch.rows and parsed == 0:
+        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
+                          len(batch.rows), quality='error', error='字段解析失败：全部行无法解析（可能字段改名）')
+        conn.commit()
+        return {'rows': 0, 'raw': len(raw_ids), 'error': '字段解析失败'}
     _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
                       len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
@@ -446,9 +461,7 @@ def collect_top_holders(conn, code, periods):
             continue
         try:
             announce = _announce_of(conn, code, period)
-            raw_ids = []
-            if batch.rows:
-                out['periods'] += 1
+            raw_ids, pending, parsed = [], [], 0
             for row in batch.rows:
                 name = normalize.text(row.get('股东名称'))
                 if not name:
@@ -457,15 +470,58 @@ def collect_top_holders(conn, code, periods):
                 rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_holdings', period, srid,
                                                  announce or '', row, announce, run_id, batch.params)
                 raw_ids.append(rid)
-                hid = normalize.ensure_shareholder(conn, name, 'holder', source_ref=rid, seen_date=announce)
-                meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid)
+                shares = normalize._num(row.get('持股数'))
+                if shares is None:
+                    continue
+                parsed += 1
+                kind, id_key = normalize.holder_identity(code, name)
+                hid = normalize.ensure_shareholder(
+                    conn, name, 'holder' if kind == 'inst' else 'person', key_kind=kind, id_key=id_key,
+                    source_ref=rid, seen_date=announce)
+                if kind != 'inst':
+                    for other in conn.execute(
+                            "SELECT holder_id FROM shareholders WHERE current_name=? AND holder_id<>? "
+                            "AND id_basis IN ('name','person') ORDER BY holder_id", (name, hid)).fetchall():
+                        normalize.record_identity_candidate(
+                            conn, other['holder_id'], hid, 'same_name_cross_company',
+                            {'name': name, 'code': code, 'holder_id': hid, 'other': other['holder_id']},
+                            confidence=0.3)
+                ex = conn.execute(
+                    'SELECT data_version FROM shareholder_holdings WHERE raw_ref=? AND holder_id=? '
+                    'AND report_period=? AND source_id=?', (rid, hid, period, spec['source_id'])).fetchone()
+                if ex:
+                    dv = ex['data_version']
+                else:
+                    prev = conn.execute(
+                        'SELECT MAX(data_version) AS v FROM shareholder_holdings WHERE code=? AND report_period=? '
+                        'AND holder_id=? AND source_id=?', (code, period, hid, spec['source_id'])).fetchone()
+                    dv = int(prev['v'] or 0) + 1
+                meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid,
+                                  data_version=dv)
                 rec = normalize.normalize_shareholder_holding(row, period, announce, meta)
                 if normalize.insert_fact(conn, 'shareholder_holdings', rec):
                     out['rows'] += 1
-                _adopt(conn, code, 'shareholder_holdings:%s:%s' % (hid, normalize.rank_key(rec['rank'])),
-                       period, rid, announce)
+                pending.append((rec, rid, announce))
                 if not announce:
                     out['missing_announce'] += 1
+            if batch.rows and parsed == 0:
+                _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
+                                  [1.0] * len(raw_ids), len(batch.rows), quality='error',
+                                  error='字段解析失败：全部行无法解析（可能字段改名）')
+                conn.commit()
+                out['failed_periods'].append(period)
+                continue
+            if batch.rows:
+                out['periods'] += 1
+            # 采用键不含名次：按持有人聚合，席内稳定序号与闸门排序一致（-shares, rank, raw_ref）
+            by_holder = {}
+            for rec, rid, ann in pending:
+                by_holder.setdefault(rec['holder_id'], []).append((rec, rid, ann))
+            for hid, lst in by_holder.items():
+                lst.sort(key=lambda t: (-(t[0].get('shares') or 0.0),
+                                        t[0].get('rank') if t[0].get('rank') is not None else 999, t[1]))
+                for seq, (rec, rid, ann) in enumerate(lst):
+                    _adopt(conn, code, 'shareholder_holdings:%s:%s' % (hid, seq), period, rid, ann)
             _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
                               [1.0] * len(raw_ids), len(raw_ids))
             conn.commit()
@@ -497,9 +553,7 @@ def collect_institution_holdings(conn, code, periods):
             out['failed_periods'].append(period)
             continue
         try:
-            raw_ids = []
-            if batch.rows:
-                out['periods'] += 1
+            raw_ids, parsed = [], 0
             for row in batch.rows:
                 name = normalize.text(row.get('持股机构全称')) or normalize.text(row.get('持股机构简称'))
                 if not name:
@@ -509,6 +563,9 @@ def collect_institution_holdings(conn, code, periods):
                 rid, fetched = _raw_common_store(conn, spec, code, 'institutional_holdings', period, srid,
                                                  '', row, None, run_id, batch.params)
                 raw_ids.append(rid)
+                if normalize._num(row.get('持股数')) is None:
+                    continue
+                parsed += 1
                 hid = normalize.ensure_shareholder(conn, name, normalize.text(row.get('持股机构类型')),
                                                    key_kind='inst', id_key=inst_code or name, source_ref=rid,
                                                    seen_date=None)
@@ -517,6 +574,15 @@ def collect_institution_holdings(conn, code, periods):
                 if normalize.insert_fact(conn, 'institutional_holdings', rec):
                     out['rows'] += 1
                 out['missing_announce'] += 1
+            if batch.rows and parsed == 0:
+                _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
+                                  [1.0] * len(raw_ids), len(batch.rows), quality='error',
+                                  error='字段解析失败：全部行无法解析（可能字段改名）')
+                conn.commit()
+                out['failed_periods'].append(period)
+                continue
+            if batch.rows:
+                out['periods'] += 1
             _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
                               [1.0] * len(raw_ids), len(raw_ids))
             conn.commit()
@@ -541,18 +607,22 @@ def collect_holder_transactions(conn, code):
         _insert_failed_run(conn, spec, started, e)
         conn.commit()
         raise
-    raw_ids, n = [], 0
+    raw_ids, n, parsed, pending = [], 0, 0, []
     for row in batch.rows:
         event_date = normalize.parse_date(row.get('变动日期'))
         person, _related = normalize.transaction_person(row)
-        if not event_date or not person:
-            continue
-        announce = normalize.parse_date(row.get('填报日期'))
         shares_raw = normalize._num(row.get('变动数'))
         if shares_raw is None:
             shares_raw = normalize._num(row.get('变动股份数量'))
-        srid = '%s|%s|%s' % (event_date, person,
-                             ('%.2f' % abs(shares_raw)) if shares_raw is not None else '')
+        if not event_date or not person or shares_raw is None or shares_raw == 0:
+            continue
+        parsed += 1
+        announce = normalize.parse_date(row.get('填报日期'))
+        price = normalize._num(row.get('变动平均价格'))
+        if price is None:
+            price = normalize._num(row.get('成交均价'))
+        srid = '%s|%s|%s|%s' % (event_date, person, '%.4f' % abs(shares_raw),
+                                ('%.4f' % price) if price is not None else '')
         rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_transactions', event_date, srid,
                                          announce or '', row, announce, run_id, batch.params)
         raw_ids.append(rid)
@@ -560,17 +630,41 @@ def collect_holder_transactions(conn, code):
                                            id_key='%s|%s' % (code, person), source_ref=rid, seen_date=event_date)
         for other in conn.execute(
                 "SELECT holder_id FROM shareholders WHERE current_name=? AND holder_id<>? "
-                "AND id_basis='person' ORDER BY holder_id", (person, hid)).fetchall():
+                "AND id_basis IN ('person','name') ORDER BY holder_id", (person, hid)).fetchall():
             normalize.record_identity_candidate(
                 conn, other['holder_id'], hid, 'same_name_cross_company',
-                {'name': person, 'code': code, 'raw_ref': rid, 'event_date': event_date}, confidence=0.3)
+                {'name': person, 'code': code, 'holder_id': hid, 'other': other['holder_id']}, confidence=0.3)
+        ex = conn.execute(
+            'SELECT data_version FROM shareholder_transactions WHERE raw_ref=? AND source_id=?',
+            (rid, spec['source_id'])).fetchone()
+        if ex:
+            dv = ex['data_version']
+        else:
+            prev = conn.execute(
+                'SELECT MAX(data_version) AS v FROM shareholder_transactions WHERE code=? AND event_date=? '
+                'AND person_name=? AND source_id=?', (code, event_date, person, spec['source_id'])).fetchone()
+            dv = int(prev['v'] or 0) + 1
         rec = normalize.normalize_holder_transaction(
-            row, _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid))
+            row, _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid,
+                            data_version=dv))
         if not rec:
             continue
         if normalize.insert_fact(conn, 'shareholder_transactions', rec):
             n += 1
-        _adopt(conn, code, 'shareholder_transactions:%s' % normalize.txn_key(rec), event_date, rid, announce)
+        pending.append((rec, rid, announce))
+    if batch.rows and parsed == 0:
+        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
+                          len(batch.rows), quality='error', error='字段解析失败：全部行无法解析（可能字段改名）')
+        return {'rows': 0, 'raw': len(raw_ids), 'error': '字段解析失败'}
+    by_bucket = {}
+    for rec, rid, ann in pending:
+        key = (rec['event_date'], rec['person_name'], rec['event_type'], rec['shares'], rec['price'])
+        by_bucket.setdefault(key, []).append((rec, rid, ann))
+    for key, lst in by_bucket.items():
+        lst.sort(key=lambda t: t[1])
+        for seq, (rec, rid, ann) in enumerate(lst):
+            _adopt(conn, code, 'shareholder_transactions:%s' % normalize.txn_key(dict(rec, seat_seq=seq)),
+                   rec['event_date'], rid, ann)
     _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
                       len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
@@ -600,7 +694,10 @@ def _pledge_candidate_dates(today_str, max_back=9):
 
 
 def collect_pledges(conn, code):
-    """质押快照：数据源无公告日，按 §6.4 announce_date=NULL（待核验），不写采用指针。"""
+    """质押快照：数据源无公告日，按 §6.4 announce_date=NULL（待核验），不写采用指针。
+
+    全市场快照非空但不含该股时立即停止回退，记为成功 0 行（无披露事项），不再请求更早日期。
+    """
     spec = registry.spec_of('akshare_em:stock_gpzy_pledge_ratio_em')
     batch = None
     for stat_date in _pledge_candidate_dates(store.today())[:14]:
@@ -611,13 +708,18 @@ def collect_pledges(conn, code):
             _insert_failed_run(conn, spec, started, e)
             conn.commit()
             continue
+        if getattr(b, 'market_row_count', None) and not b.rows:
+            run_id = store.new_id('run')
+            _insert_fetch_run(conn, spec['source_id'], spec, b, started, run_id, [], [], 0)
+            conn.commit()
+            return {'rows': 0, 'raw': 0, 'market_rows': b.market_row_count}
         batch = b
         if b.rows:
             break
     if batch is None:
         return {'rows': 0, 'raw': 0, 'error': True}
     started, run_id = store.now_iso(), store.new_id('run')
-    raw_ids, n = [], 0
+    raw_ids, n, parsed = [], 0, 0
     for row in batch.rows:
         stat_date = normalize.parse_date(row.get('交易日期'))
         if not stat_date:
@@ -626,10 +728,18 @@ def collect_pledges(conn, code):
         rid, fetched = _raw_common_store(conn, spec, code, 'equity_pledges', stat_date, srid, '', row, None,
                                          run_id, batch.params)
         raw_ids.append(rid)
+        if normalize._num(row.get('质押股数')) is None and normalize._num(row.get('质押比例')) is None:
+            continue
+        parsed += 1
         rec = normalize.normalize_pledge(row, _fact_meta(code, spec, srid, rid, '', run_id, fetched,
                                                          holder_id='agg_total'))
         if normalize.insert_fact(conn, 'equity_pledges', rec):
             n += 1
+    if batch.rows and parsed == 0:
+        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
+                          [1.0] * len(raw_ids), len(batch.rows), quality='error',
+                          error='字段解析失败：全部行无法解析（可能字段改名）')
+        return {'rows': 0, 'raw': len(raw_ids), 'error': '字段解析失败'}
     _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
                       [1.0] * len(raw_ids), len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
@@ -644,7 +754,7 @@ def collect_unlocks(conn, code):
         _insert_failed_run(conn, spec, started, e)
         conn.commit()
         raise
-    raw_ids, n = [], 0
+    raw_ids, n, parsed = [], 0, 0
     for row in batch.rows:
         unlock_date = normalize.parse_date(row.get('解禁时间'))
         if not unlock_date:
@@ -653,9 +763,16 @@ def collect_unlocks(conn, code):
         rid, fetched = _raw_common_store(conn, spec, code, 'share_unlocks', unlock_date, srid, '', row, None,
                                          run_id, batch.params)
         raw_ids.append(rid)
+        if normalize._num(row.get('解禁数量')) is None:
+            continue
+        parsed += 1
         rec = normalize.normalize_unlock(row, _fact_meta(code, spec, srid, rid, '', run_id, fetched))
         if rec and normalize.insert_fact(conn, 'share_unlocks', rec):
             n += 1
+    if batch.rows and parsed == 0:
+        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
+                          len(batch.rows), quality='error', error='字段解析失败：全部行无法解析（可能字段改名）')
+        return {'rows': 0, 'raw': len(raw_ids), 'error': '字段解析失败'}
     _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
                       len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
@@ -773,13 +890,19 @@ def main(argv=None):
         _log('[collect] %s: %d 期原始/标准行入库' % (st, info['rows']))
     v = res.get('verify')
     if v:
-        _log('[collect] 巨潮核对：应核对 %d 期，匹配公告 %d 期，新增采用 %d 条，冲突 %d，缺失 %s' % (
-            v['total'], v['matched'], v['adopted'], v['conflicts'],
-            ','.join(v['missing']) if v['missing'] else '无'))
+        if v.get('error'):
+            _log('[collect] 巨潮核对失败：%s' % v['error'])
+        else:
+            _log('[collect] 巨潮核对：应核对 %d 期，匹配公告 %d 期，新增采用 %d 条，冲突 %d，缺失 %s' % (
+                v['total'], v['matched'], v['adopted'], v['conflicts'],
+                ','.join(v['missing']) if v['missing'] else '无'))
     c = res.get('cross_check')
     if c:
-        _log('[collect] BaoStock 交叉校验：核对 %d 期，冲突 %d，新增 %d 行' % (
-            c['checked'], c['conflicts'], c['inserted']))
+        if c.get('error'):
+            _log('[collect] BaoStock 交叉校验失败：%s' % c['error'])
+        else:
+            _log('[collect] BaoStock 交叉校验：核对 %d 期，冲突 %d，新增 %d 行' % (
+                c['checked'], c['conflicts'], c['inserted']))
     for name, info in (res.get('shareholders') or {}).items():
         if 'error' in info:
             _log('[collect] 股东数据 %s 失败：%s' % (name, info['error']))

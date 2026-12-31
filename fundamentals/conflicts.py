@@ -5,6 +5,7 @@
   python -m fundamentals.conflicts --conflict-id conf_xxx --status manual_confirmed --verified-by reviewer
 """
 import argparse
+import os
 import sys
 
 from . import store
@@ -21,7 +22,18 @@ def main(argv=None):
     ap.add_argument('--verified-by', default=None, help='核对人')
     ap.add_argument('--db', default=None, help='数据库路径（默认 tools/fundamentals.db / FUND_DB_PATH）')
     args = ap.parse_args(argv)
-    conn = store.connect(args.db)
+    db_file = store.db_path(args.db)
+    if not os.path.exists(db_file):
+        print('[conflicts] 失败：数据库不存在：%s' % db_file)
+        return 1
+    if args.conflict_id and args.status:
+        if args.status == 'resolved_by_authority' and (not args.authority_ref or not args.verified_by):
+            print('[conflicts] 失败：resolved_by_authority 必须同时提供 --authority-ref 与 --verified-by')
+            return 2
+        if args.status == 'manual_confirmed' and not args.verified_by:
+            print('[conflicts] 失败：manual_confirmed 必须提供 --verified-by')
+            return 2
+    conn = store.connect(db_file)
     try:
         if args.list:
             rows = store.latest_conflicts(conn, code=args.code)

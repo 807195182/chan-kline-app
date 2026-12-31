@@ -97,12 +97,14 @@ def fetch_holder_transactions(code):
 
 
 def fetch_pledges(code, stat_date):
-    """东财股权质押比例快照（按交易日全市场，过滤出目标公司）。"""
+    """东财股权质押比例快照（按交易日全市场，过滤出目标公司）；market_row_count 记录全市场行数。"""
     import akshare as ak
     df = ak.stock_gpzy_pledge_ratio_em(date=stat_date.replace('-', ''))
-    rows = [r for r in dataframe_to_rows(df) if str(r.get('股票代码') or '').zfill(6) == code]
+    all_rows = dataframe_to_rows(df)
+    rows = [r for r in all_rows if str(r.get('股票代码') or '').zfill(6) == code]
     return RawBatch(source_id='akshare_em:stock_gpzy_pledge_ratio_em', dataset='equity_pledges',
-                    rows=rows, endpoint='stock_gpzy_pledge_ratio_em', params={'date': stat_date, 'code': code})
+                    rows=rows, endpoint='stock_gpzy_pledge_ratio_em', params={'date': stat_date, 'code': code},
+                    market_row_count=len(all_rows))
 
 
 def fetch_unlocks(code):

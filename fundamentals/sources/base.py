@@ -12,6 +12,7 @@ class RawBatch:
     quality_status: str = 'ok'
     error: str = ''
     params: dict = field(default_factory=dict)
+    market_row_count: int = None
 
 
 class DataSource:

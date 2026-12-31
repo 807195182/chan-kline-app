@@ -188,7 +188,7 @@ store.insert_adopted(conn, {
     'adopted_id': store.new_id('adopt'), 'code': '600001', 'dataset': 'financial_reports:income',
     'period_key': '2022-09-30', 'as_of': '2026-12-31', 'adoption_rule_version': 'adopt-1.1',
     'chosen_raw_ref': raw_ak2, 'candidate_raw_refs_json': json.dumps([raw_ak2, raw_bs2]),
-    'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted', 'adopted_by': 'test',
+    'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted', 'adopted_by': 'manual:test',
     'adopted_at': '2026-12-31 11:00:00', 'announce_date': '2022-10-28',
 })
 conn.commit()
@@ -438,7 +438,7 @@ check('无应披露项 → overall=None（不记 0%）', cov0['denominator'] == 
 c3.close()
 dc = coverage.build_data_coverage(conn, '600002', '2026-12-31', 'public_information', sels=[])
 check('data_coverage 六模块分域结构', set(dc['by_module']) == {k for k, _ in coverage.MODULES}
-      and dc['coverage_rule_version'] == '1.0' and 'financial' in dc['by_module'])
+      and dc['coverage_rule_version'] == '1.1' and 'financial' in dc['by_module'])
 
 # --- 8. 风险规则引擎（可配置阈值） ---
 cfg_default = risks.load_config()
@@ -966,9 +966,9 @@ store.insert_adopted(cp, {
     'adopted_by': 'test', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
 cp.commit()
 covp = coverage.financial_coverage(cp, '600011', '2025-06-30', 'public_information')
-check('P1-7 priority_rule 仅公告日核对：不计分子、未核验字段移出分母',
+check('P1-7 priority_rule 仅公告日核对：计入分母不计分子（分母不随核验进度变化）',
       covp['numerator'] == 0 and covp['disclosed'] == 6 and covp['unverified'] == 6
-      and covp['excluded_counts']['未核验'] == 6 and covp['denominator'] == 314
+      and covp['excluded_counts']['未核验'] == 0 and covp['denominator'] == 320
       and covp['status_counts']['待核验'] == 6 and near(covp['disclosed_overall'], 6 / 320.0),
       json.dumps({k: covp[k] for k in ('numerator', 'denominator', 'unverified', 'overall')}))
 rl2 = _add_inc(cp, '600012', '2024-12-31', '2025-03-27', 50.0)
@@ -980,8 +980,8 @@ store.insert_adopted(cp, {
 cp.commit()
 covl = coverage.financial_coverage(cp, '600012', '2025-06-30', 'public_information')
 check('P1-7 旧版自动 authority（adopt-1.0/cli:collect）不算数值已核验',
-      covl['numerator'] == 0 and covl['unverified'] == 6 and covl['excluded_counts']['未核验'] == 6
-      and covl['denominator'] == 314)
+      covl['numerator'] == 0 and covl['unverified'] == 6 and covl['excluded_counts']['未核验'] == 0
+      and covl['denominator'] == 320)
 cp.close()
 
 # P2-6 / P2-12
@@ -1113,12 +1113,14 @@ for sd, hc, ann, basis, rule, at in (('2025-06-30', 100, '2025-08-22', 'authorit
 cm.commit()
 shc = coverage.shareholder_count_coverage(cm, '600020', '2026-12-31', 'public_information')
 topc = coverage.top_shareholders_coverage(cm, '600020', '2026-12-31', 'public_information')
-check('P1-7 股东人数模块：authority 计入分子、priority 计入未核验并移出分母',
-      shc['numerator'] == 3 and shc['denominator'] == 3 and shc['unverified'] == 3
-      and shc['excluded_counts']['未核验'] == 3 and shc['disclosed'] == 6,
+check('P1-7 股东人数模块：authority 计入分子、priority 计入分母不计分子',
+      shc['numerator'] == 3 and shc['denominator'] == 6 and shc['unverified'] == 3
+      and shc['excluded_counts']['未核验'] == 0 and shc['disclosed'] == 6
+      and near(shc['overall'], 0.5),
       json.dumps({k: shc[k] for k in ('numerator', 'denominator', 'unverified')}))
-check('P1-7 十大股东模块：按公告期数×实际席位×4字段计覆盖率',
-      topc['numerator'] == 8 and topc['denominator'] == 8 and topc['overall'] == 1.0,
+check('P1-7 十大股东模块：席位默认 10 席×4 字段，不足 10 席不虚高覆盖率',
+      topc['numerator'] == 8 and topc['denominator'] == 40 and near(topc['overall'], 0.2)
+      and topc['status_counts']['该期未披露'] == 32,
       json.dumps({k: topc[k] for k in ('numerator', 'denominator', 'overall')}))
 cm.close()
 
@@ -1212,6 +1214,635 @@ finally:
     collect.verify_with_cninfo = _orig_vc
 check('P1-9 run 交叉校验失败隔离，不阻断巨潮核对', 'error' in iso_res['cross_check']
       and iso_res['verify'] and iso_res['verify']['matched'] == 1)
+
+
+# ================= 第 3 轮评审回归（P0/P1/P2） =================
+import io
+import subprocess
+import tarfile
+import urllib.request
+from contextlib import redirect_stdout
+from fundamentals.sources.base import RawBatch as _RB
+
+
+def _newdb(name):
+    p = os.path.join(TMP, name)
+    c = store.init_db(p)
+    registry.register_all(c)
+    return c
+
+
+def _ins_raw(c, sid, dataset, code, period, srid, raw_row, announce, fetched='2026-01-01 09:00:00',
+             provider='akshare_em'):
+    chash = store.content_hash(raw_row)
+    rid = store.raw_id_for(sid, dataset, code, period, srid, announce or '', chash)
+    store.insert_raw_record(c, {
+        'raw_id': rid, 'source_id': sid, 'provider_key': provider, 'dataset': dataset, 'code': code,
+        'period_key': period, 'source_record_id': srid, 'raw_version': announce or '', 'content_hash': chash,
+        'raw_json': json.dumps(raw_row, ensure_ascii=False, sort_keys=True), 'fetched_at': fetched,
+        'announce_date': announce, 'announce_date_status': 'known' if announce else 'missing',
+        'quality_status': 'ok', 'normalize_version': normalize.NORMALIZE_VERSION})
+    return rid
+
+
+def _ins_fr(c, code, period, announce, update, npf, sid=AK_INC, fetched='2026-01-01 09:00:00', dv=1,
+            is_restated=None, srid=None, provider='akshare_em', rtype=None, raw_ref=None):
+    raw = {'REPORT_DATE': period, 'REPORT_TYPE': rtype or ('年报' if period.endswith('12-31') else '三季报'),
+           'NOTICE_DATE': announce, 'UPDATE_DATE': update, 'CURRENCY': 'CNY',
+           'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_COST': 600.0, 'OPERATE_PROFIT': 100.0,
+           'TOTAL_PROFIT': 100.0, 'NETPROFIT': npf, 'PARENT_NETPROFIT': npf * 0.9,
+           'TOTAL_ASSETS': 2000.0, 'TOTAL_LIABILITIES': 1000.0, 'TOTAL_EQUITY': 1000.0,
+           'TOTAL_PARENT_EQUITY': 900.0, 'TOTAL_CURRENT_ASSETS': 800.0, 'TOTAL_CURRENT_LIAB': 400.0}
+    srid = srid or '%s|%s' % (period, update or '')
+    rid = raw_ref or _ins_raw(c, sid, 'income', code, period, srid, raw, announce, fetched, provider=provider)
+    meta = {'code': code, 'source_id': sid, 'source_record_id': srid, 'provider_key': provider,
+            'raw_ref': rid, 'raw_version': update or '', 'data_version': dv, 'fetched_at': fetched}
+    rec = normalize.normalize_statement('income', raw, meta)
+    if update is None:
+        rec['update_date'] = None
+    if is_restated is not None:
+        rec['is_restated'] = is_restated
+    normalize.insert_financial_report(c, rec)
+    return rid
+
+
+def _ins_hold(c, code, hid, period, shares, rank, announce, raw_ref, dv=1, fetched='2026-01-01 09:00:00',
+              sid='akshare_em:test', ratio=None, name='股东'):
+    rec = {'code': code, 'holder_id': hid, 'report_period': period, 'shares': shares,
+           'ratio': ratio if ratio is not None else 1.0, 'rank': rank, 'holding_change': None,
+           'classify': None, 'name_as_reported': name, 'source_id': sid, 'source_record_id': raw_ref,
+           'provider_key': 'akshare_em', 'raw_ref': raw_ref, 'raw_version': '', 'data_version': dv,
+           'normalize_version': normalize.NORMALIZE_VERSION, 'fetched_at': fetched, 'is_restated': 0,
+           'announce_date': announce, 'announce_date_status': 'known', 'disclosure_status': None,
+           'quality_status': 'ok'}
+    return normalize.insert_fact(c, 'shareholder_holdings', rec)
+
+
+def _ins_tx(c, code, person, date, etype, shares, price, announce, raw_ref, dv=1,
+            fetched='2026-01-01 09:00:00', sid='akshare_em:test'):
+    rec = {'code': code, 'holder_id': None, 'person_name': person, 'role': '董事', 'event_date': date,
+           'event_type': etype, 'plan_status': 'completed', 'shares': shares, 'price': price,
+           'currency': 'CNY', 'source_id': sid, 'source_record_id': raw_ref, 'provider_key': 'akshare_em',
+           'raw_ref': raw_ref, 'raw_version': '', 'data_version': dv,
+           'normalize_version': normalize.NORMALIZE_VERSION, 'fetched_at': fetched, 'is_restated': 0,
+           'announce_date': announce, 'announce_date_status': 'known', 'disclosure_status': None,
+           'quality_status': 'ok'}
+    return normalize.insert_fact(c, 'shareholder_transactions', rec)
+
+
+# --- P0-1 席位键不含名次：换名次不误报、更正后不重复席位 ---
+seat_db = _newdb('seat.db')
+SH1 = normalize.ensure_shareholder(seat_db, '甲股东', 'holder', key_kind='name', id_key='600201|甲股东')
+SH2 = normalize.ensure_shareholder(seat_db, '乙股东', 'holder', key_kind='name', id_key='600201|乙股东')
+_ins_hold(seat_db, '600201', SH1, '2025-06-30', 100.0, 1, '2025-08-22', 'sh_a1')
+_ins_hold(seat_db, '600201', SH2, '2025-06-30', 50.0, 2, '2025-08-22', 'sh_b1')
+_ins_hold(seat_db, '600201', SH1, '2025-09-30', 100.0, 2, '2025-10-24', 'sh_a2')
+_ins_hold(seat_db, '600201', SH2, '2025-09-30', 50.0, 1, '2025-10-24', 'sh_b2')
+seat_db.commit()
+sel_seat = timegate.select_many(seat_db, 'shareholder_holdings', '600201', '2026-12-31', 'public_information')
+by_p = {}
+for x in sel_seat:
+    by_p.setdefault(x['period_key'], {})[x['group']['holder_id']] = x
+check('P0-1 席位分组键不含名次（每期 2 组，无按名次拆分）',
+      len(sel_seat) == 4 and len(by_p['2025-09-30']) == 2
+      and by_p['2025-09-30'][SH1]['chosen']['shares'] == 100.0
+      and by_p['2025-09-30'][SH1]['chosen']['rank'] == 2
+      and all(x['group'].get('seat_seq') == 0 for x in sel_seat))
+# 10 席更正名次后仍 10 席
+for i in range(10):
+    hid = normalize.ensure_shareholder(seat_db, '股东%02d' % i, 'holder', key_kind='name', id_key='600202|%d' % i)
+    _ins_hold(seat_db, '600202', hid, '2025-12-31', 1000.0 - i, i + 1, '2026-03-27', 'corr_v1_%d' % i, dv=1,
+              fetched='2026-01-01 09:00:00')
+_h5 = normalize.ensure_shareholder(seat_db, '股东04', 'holder', key_kind='name', id_key='600202|4')
+_ins_hold(seat_db, '600202', _h5, '2025-12-31', 1000.0 - 4, 9, '2026-03-27', 'corr_v2_4', dv=2,
+          fetched='2026-04-02 09:00:00')
+seat_db.commit()
+corr = timegate.select_many(seat_db, 'shareholder_holdings', '600202', '2026-12-31', 'public_information')
+c5 = [x for x in corr if x['group']['holder_id'] == _h5]
+check('P0-1 更正名次后只展示最新可见版本（仍 10 席，不重复计入）',
+      len(corr) == 10 and len(c5) == 1 and c5[0]['chosen']['raw_ref'] == 'corr_v2_4'
+      and c5[0]['chosen']['rank'] == 9)
+seat_db.close()
+
+# --- P0-2 人工 authority 语义（公共判定、撤销、更新版本告警、压过低优先级差异） ---
+auth_db = _newdb('auth.db')
+# 1) 旧自动 authority 不掩盖多源冲突
+_r_ak = _ins_fr(auth_db, '600101', '2024-12-31', '2025-03-27', '2025-03-27', 100.0, fetched='2025-03-28 09:00:00')
+_r_bs = _ins_fr(auth_db, '600101', '2024-12-31', '2025-03-27', '2025-03-27', 50.0, sid=BS_INC, provider='baostock',
+                fetched='2025-03-28 09:00:00', srid='bs|2024-12-31', rtype='年报')
+store.insert_adopted(auth_db, {
+    'adopted_id': store.new_id('adopt'), 'code': '600101', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-1.0',
+    'chosen_raw_ref': _r_ak, 'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted',
+    'adopted_by': 'cli:collect', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
+auth_db.commit()
+o_pi = timegate.select(auth_db, 'financial_reports', '600101', '2026-12-31', 'public_information', '2024-12-31')
+o_sk = timegate.select(auth_db, 'financial_reports', '600101', '2026-12-31', 'system_known', '2024-12-31')
+check('P0-2 旧自动 authority（adopt-1.0/cli:collect）按 priority_rule：多源冲突 PI/SK 均 conflict',
+      o_pi['status'] == 'conflict' and o_sk['status'] == 'conflict'
+      and 'NETPROFIT' in o_pi['field_diffs'] and o_pi.get('authority_adopted') is None,
+      '%s/%s' % (o_pi['status'], o_sk['status']))
+
+# 2) 人工确认 v1=140 后公司更正为 v2=10：as_of 早于更正日仍 v1；之后不得静默返回旧值
+_r_v1 = _ins_fr(auth_db, '600102', '2024-12-31', '2025-03-27', '2025-03-27', 140.0, dv=1,
+                fetched='2025-03-28 09:00:00')
+_r_v2 = _ins_fr(auth_db, '600102', '2024-12-31', '2025-03-27', '2025-09-30', 10.0, dv=2,
+                fetched='2025-09-30 09:00:00')
+store.insert_adopted(auth_db, {
+    'adopted_id': store.new_id('adopt'), 'code': '600102', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-manual-1.0',
+    'chosen_raw_ref': _r_v1, 'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted',
+    'adopted_by': 'manual:reviewer', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
+auth_db.commit()
+early_pi = timegate.select(auth_db, 'financial_reports', '600102', '2025-06-30', 'public_information', '2024-12-31')
+early_sk = timegate.select(auth_db, 'financial_reports', '600102', '2025-06-30', 'system_known', '2024-12-31')
+late_pi = timegate.select(auth_db, 'financial_reports', '600102', '2026-01-01', 'public_information', '2024-12-31')
+late_sk = timegate.select(auth_db, 'financial_reports', '600102', '2026-01-01', 'system_known', '2024-12-31')
+import json as _json
+_early_np = _json.loads(early_pi['chosen']['items_json'])['NETPROFIT']
+_late_np = _json.loads(late_pi['chosen']['items_json'])['NETPROFIT']
+check('P0-2 更正日前 as_of 仍正常返回 v1=140（PI/SK）',
+      early_pi['status'] == 'ok' and early_sk['status'] == 'ok' and _early_np == 140.0)
+check('P0-2 人工采用后出现更新版本：PI/SK 均标 conflict + 需重新核对 + 返回候选',
+      late_pi['status'] == 'conflict' and late_sk['status'] == 'conflict'
+      and late_pi['reason'] == 'newer_version_after_authority'
+      and any('需重新核对' in w for w in (late_pi.get('warnings') or []))
+      and _late_np == 140.0 and len(late_pi['candidates']) == 2
+      and 'NETPROFIT' in late_pi['field_diffs'],
+      '%s/%s' % (late_pi['status'], late_sk['status']))
+
+# 3) 撤销人工采用（追加 status=conflict 指针）生效，覆盖率分子随之减少
+_r_rev = _ins_fr(auth_db, '600103', '2024-12-31', '2025-03-27', '2025-03-27', 140.0,
+                 fetched='2025-03-28 09:00:00')
+store.insert_adopted(auth_db, {
+    'adopted_id': store.new_id('adopt'), 'code': '600103', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-manual-1.0',
+    'chosen_raw_ref': _r_rev, 'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted',
+    'adopted_by': 'manual:reviewer', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
+auth_db.commit()
+cov_before_rev = coverage.financial_coverage(auth_db, '600103', '2025-06-30', 'public_information')
+store.insert_adopted(auth_db, {
+    'adopted_id': store.new_id('adopt'), 'code': '600103', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-manual-1.1',
+    'chosen_raw_ref': _r_rev, 'adoption_basis': 'authority', 'confidence': 0.0, 'status': 'conflict',
+    'adopted_by': 'manual:reviewer', 'adopted_at': '2025-05-02 10:00:00', 'announce_date': '2025-03-27'})
+auth_db.commit()
+rev_pi = timegate.select(auth_db, 'financial_reports', '600103', '2026-12-31', 'public_information', '2024-12-31')
+rev_sk = timegate.select(auth_db, 'financial_reports', '600103', '2026-12-31', 'system_known', '2024-12-31')
+cov_after_rev = coverage.financial_coverage(auth_db, '600103', '2025-06-30', 'public_information')
+check('P0-2 追加 status=conflict 撤销人工采用：PI/SK 均不再 ok',
+      rev_pi['status'] == 'conflict' and rev_sk['status'] == 'conflict'
+      and rev_pi['reason'] == 'adoption_conflict'
+      and any('撤销' in w for w in (rev_pi.get('warnings') or [])))
+check('P0-2 撤销后覆盖率分子减少（5 -> 0）',
+      cov_before_rev['numerator'] == 5 and cov_after_rev['numerator'] == 0,
+      '%d -> %d' % (cov_before_rev['numerator'], cov_after_rev['numerator']))
+
+# 4) 人工 authority 仍能压过低优先级来源差异，自动采集不降级
+_r_m1 = _ins_fr(auth_db, '600104', '2024-12-31', '2025-03-27', '2025-03-27', 100.0, fetched='2025-03-28 09:00:00')
+_r_m2 = _ins_fr(auth_db, '600104', '2024-12-31', '2025-03-27', '2025-03-27', 60.0, sid=BS_INC, provider='baostock',
+                fetched='2025-03-28 09:00:00', srid='bs|600104', rtype='年报')
+store.insert_adopted(auth_db, {
+    'adopted_id': store.new_id('adopt'), 'code': '600104', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-manual-1.0',
+    'chosen_raw_ref': _r_m1, 'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted',
+    'adopted_by': 'manual:reviewer', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
+auth_db.commit()
+m_pi = timegate.select(auth_db, 'financial_reports', '600104', '2026-12-31', 'public_information', '2024-12-31')
+m_sk = timegate.select(auth_db, 'financial_reports', '600104', '2026-12-31', 'system_known', '2024-12-31')
+check('P0-2 人工 authority 压过低优先级来源差异（PI/SK 均 ok 且 chosen=人工采用）',
+      m_pi['status'] == 'ok' and m_sk['status'] == 'ok'
+      and m_pi['chosen']['raw_ref'] == _r_m1
+      and (m_pi.get('authority_adopted') or {}).get('adopted_by') == 'manual:reviewer')
+auth_db.close()
+
+# --- P0-3 重述标记查期初（avg_base_period） ---
+def mk_sel_r(period, stmt, items, restated=False):
+    d = mk_sel(period, stmt, items)
+    d['restated_after_as_of'] = restated
+    return d
+
+
+SELS_Q3_BASE_RST = [
+    mk_sel_r('2025-09-30', 'income', INC_25Q3), mk_sel_r('2025-09-30', 'balance', BAL_25Q3),
+    mk_sel_r('2024-12-31', 'balance', BAL_24, restated=True),
+]
+q3m = {r['metric_key']: r for recs in metrics.compute(SELS_Q3_BASE_RST)['groups'].values() for r in recs}
+check('P0-3 Q3 上年末仅重述版 → ROE/ROA/周转率标 restated',
+      q3m['roe']['restated_after_as_of'] is True and q3m['roa']['restated_after_as_of'] is True
+      and q3m['asset_turnover']['restated_after_as_of'] is True
+      and q3m['roe']['quality'] == 'partial')
+check('P0-3 Q3 上年末重述不影响单期指标', q3m['net_margin']['restated_after_as_of'] is False)
+SELS_Q3_H1_RST = [
+    mk_sel_r('2025-09-30', 'income', INC_25Q3), mk_sel_r('2025-09-30', 'balance', BAL_25Q3),
+    mk_sel_r('2024-12-31', 'balance', BAL_24), mk_sel_r('2025-06-30', 'balance', BAL_25Q3, restated=True),
+]
+q3m2 = {r['metric_key']: r for recs in metrics.compute(SELS_Q3_H1_RST)['groups'].values() for r in recs}
+check('P0-3 仅半年报重述不误标 Q3 ROE/ROA（期初是上年末而非上季）',
+      q3m2['roe']['restated_after_as_of'] is False and q3m2['roa']['restated_after_as_of'] is False
+      and q3m2['roe']['quality'] == 'ok')
+
+# --- P1-3 采用键改名：兼容 5b94cf0 与 8fa412b 旧指针 ---
+leg_db = _newdb('legacy.db')
+for i, (code, ds, kind) in enumerate((
+        ('600104', 'shareholder_holdings:h_leg1', 'hold5'),
+        ('600105', 'shareholder_holdings:h_leg2:3', 'hold8'),
+        ('600106', 'shareholder_transactions:张三:减持', 'tx5'),
+        ('600107', 'shareholder_transactions:%s' % normalize.old_txn_key(
+            {'event_date': '2025-11-05', 'person_name': '张三', 'event_type': '减持', 'shares': 1000.0}), 'tx8'))):
+    if kind.startswith('hold'):
+        hid = 'h_leg1' if code == '600104' else 'h_leg2'
+        _ins_hold(leg_db, code, hid, '2025-12-31', 100.0, 3, '2026-03-27', 'r_leg_%d' % i)
+    else:
+        _ins_tx(leg_db, code, '张三', '2025-11-05', '减持', 1000.0, 10.0, '2025-11-07', 'r_leg_%d' % i)
+    store.insert_adopted(leg_db, {
+        'adopted_id': store.new_id('adopt'), 'code': code, 'dataset': ds, 'period_key':
+            '2025-12-31' if kind.startswith('hold') else '2025-11-05', 'as_of': '2026-04-01',
+        'adoption_rule_version': 'adopt-1.1', 'chosen_raw_ref': 'r_leg_%d' % i, 'adoption_basis': 'priority_rule',
+        'confidence': 0.9, 'status': 'adopted', 'adopted_by': 'test', 'adopted_at': '2026-04-01 10:00:00',
+        'announce_date': '2026-03-27' if kind.startswith('hold') else '2025-11-07'})
+leg_db.commit()
+leg_res = []
+for code, dsname in (('600104', 'shareholder_holdings'), ('600105', 'shareholder_holdings'),
+                     ('600106', 'shareholder_transactions'), ('600107', 'shareholder_transactions')):
+    sels = timegate.select_many(leg_db, dsname, code, '2026-12-31', 'system_known')
+    leg_res.append(len(sels) == 1 and sels[0]['status'] == 'ok' and sels[0]['reason'] == 'adopted')
+check('P1-3 旧采用键（5b94cf0/8fa412b）回退命中，SK 历史查询仍可见', all(leg_res), str(leg_res))
+leg_db.close()
+
+# --- P1-4 迁移原子性、残留恢复、索引触发器重建 ---
+old_db = os.path.join(TMP, 'mig_atomic.db')
+oc = sqlite3.connect(old_db)
+oc.executescript("""CREATE TABLE adopted_records (adopted_id TEXT PRIMARY KEY, code TEXT NOT NULL,
+dataset TEXT NOT NULL, period_key TEXT NOT NULL, as_of TEXT NOT NULL, adoption_rule_version TEXT NOT NULL,
+chosen_raw_ref TEXT NOT NULL, chosen_fact_pk TEXT, candidate_raw_refs_json TEXT, authority_ref TEXT,
+adoption_basis TEXT NOT NULL, confidence REAL, status TEXT NOT NULL, adopted_by TEXT, adopted_at TEXT NOT NULL,
+announce_date TEXT, valid_from TEXT, valid_to TEXT,
+UNIQUE (code, dataset, period_key, as_of, adoption_rule_version));""")
+oc.execute("INSERT INTO adopted_records (adopted_id, code, dataset, period_key, as_of, adoption_rule_version, "
+           "chosen_raw_ref, adoption_basis, status, adopted_at) VALUES "
+           "('a1','600001','d','2025-01-01','2026-01-01','r1','raw1','priority_rule','adopted','2026-01-01 10:00:00')")
+oc.commit()
+oc.close()
+mig = store.init_db(old_db)
+idx_names = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+trg_names = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+mig_sql = mig.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='adopted_records'").fetchone()[0]
+check('P1-4 迁移后重建索引 idx_adopted_biz 与触发器，唯一键含 chosen_raw_ref',
+      'idx_adopted_biz' in idx_names and 'trg_adopted_records_no_update' in trg_names
+      and 'chosen_raw_ref' in mig_sql.split('UNIQUE')[1]
+      and mig.execute('SELECT COUNT(*) FROM adopted_records').fetchone()[0] == 1)
+mig.close()
+store.init_db(old_db).close()
+
+# 模拟迁移中断：旧数据滞留在 adopted_records_old，adopted_records 为空表
+rec_db = os.path.join(TMP, 'mig_recover.db')
+rc = store.init_db(rec_db)
+store.insert_adopted(rc, {
+    'adopted_id': 'a_rec', 'code': '600001', 'dataset': 'd', 'period_key': '2025-01-01', 'as_of': '2026-01-01',
+    'adoption_rule_version': 'r1', 'chosen_raw_ref': 'raw1', 'adoption_basis': 'priority_rule',
+    'status': 'adopted', 'adopted_at': '2026-01-01 10:00:00'})
+rc.commit()
+rc.close()
+raw_c = sqlite3.connect(rec_db)
+for trg in raw_c.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='adopted_records'").fetchall():
+    raw_c.execute('DROP TRIGGER IF EXISTS "%s"' % trg[0])
+raw_c.execute('ALTER TABLE adopted_records RENAME TO adopted_records_old')
+raw_c.execute("""CREATE TABLE adopted_records (adopted_id TEXT PRIMARY KEY, code TEXT NOT NULL,
+dataset TEXT NOT NULL, period_key TEXT NOT NULL, as_of TEXT NOT NULL, adoption_rule_version TEXT NOT NULL,
+chosen_raw_ref TEXT NOT NULL, chosen_fact_pk TEXT, candidate_raw_refs_json TEXT, authority_ref TEXT,
+adoption_basis TEXT NOT NULL, confidence REAL, status TEXT NOT NULL, adopted_by TEXT, adopted_at TEXT NOT NULL,
+announce_date TEXT, valid_from TEXT, valid_to TEXT,
+UNIQUE (code, dataset, period_key, as_of, adoption_rule_version));""")
+raw_c.commit()
+raw_c.close()
+rec2 = store.init_db(rec_db)
+tabs2 = {r[0] for r in rec2.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+idx2 = {r[0] for r in rec2.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+rec_rows = rec2.execute('SELECT adopted_id FROM adopted_records').fetchall()
+check('P1-4 迁移中断残留 adopted_records_old 启动自动恢复并重建索引',
+      [r[0] for r in rec_rows] == ['a_rec'] and 'adopted_records_old' not in tabs2
+      and 'idx_adopted_biz' in idx2)
+rec2.close()
+store.init_db(rec_db).close()
+
+# --- P1-5 已处置冲突不被自动采集重开 ---
+cf_db = _newdb('conflict_reopen.db')
+c_base = {
+    'code': '600301', 'dataset': 'financial_reports:income', 'period_key': '2022-12-31',
+    'raw_id_a': 'ra', 'raw_id_b': 'rb', 'provider_a': 'a', 'provider_b': 'b',
+    'conflict_type': 'value_differ', 'field_diffs_json': json.dumps({'NETPROFIT': [1, 2]})}
+cid1 = store.record_conflict(cf_db, c_base)
+cid2 = store.resolve_conflict(cf_db, cid1, 'manual_confirmed', verified_by='rev')
+cf_db.commit()
+cid3 = store.record_conflict(cf_db, c_base)
+n1 = cf_db.execute("SELECT COUNT(*) FROM source_conflicts WHERE code='600301'").fetchone()[0]
+check('P1-5 自动写入 open 且差异未变：不重开已处置冲突',
+      cid3 == cid2 and n1 == 2 and store.latest_conflicts(cf_db, code='600301')[0]['resolution_status'] == 'manual_confirmed')
+c_base2 = dict(c_base, field_diffs_json=json.dumps({'NETPROFIT': [1, 3]}))
+cid4 = store.record_conflict(cf_db, c_base2)
+cf_db.commit()
+check('P1-5 差异变化才追加新 open 行',
+      cid4 not in (cid1, cid2) and store.latest_conflicts(cf_db, code='600301')[0]['resolution_status'] == 'open')
+cid5 = store.resolve_conflict(cf_db, cid2, 'open')
+cf_db.commit()
+check('P1-5 人工显式改回 open 仍允许追加', cid5 != cid2
+      and store.latest_conflicts(cf_db, code='600301')[0]['resolution_status'] == 'open')
+cf_db.close()
+
+# --- P1-7 字段改名/解析失败记 error；P2-7 质押全市场无该股即停止 ---
+pf_db = _newdb('parse_fail.db')
+_o_un = collect.akshare_em.fetch_unlocks
+_o_tx = collect.akshare_em.fetch_holder_transactions
+_o_pl = collect.akshare_em.fetch_pledges
+try:
+    collect.akshare_em.fetch_unlocks = lambda code: _RB(
+        source_id='akshare_em:stock_restricted_release_queue_em', dataset='share_unlocks',
+        rows=[{'foo': 'bar'}], endpoint='x', params={'symbol': code})
+    r_un = collect.collect_unlocks(pf_db, '600302')
+    collect.akshare_em.fetch_holder_transactions = lambda code: _RB(
+        source_id='akshare_em:stock_share_hold_change_sse', dataset='shareholder_transactions',
+        rows=[{'变动日期': '2025-01-01'}], endpoint='x', params={'symbol': code})
+    r_tx = collect.collect_holder_transactions(pf_db, '600302')
+    collect.akshare_em.fetch_pledges = lambda code, d: _RB(
+        source_id='akshare_em:stock_gpzy_pledge_ratio_em', dataset='equity_pledges',
+        rows=[{'交易日期': '2025-01-01'}], endpoint='x', params={'date': d, 'code': code})
+    r_pl = collect.collect_pledges(pf_db, '600302')
+    pf_db.commit()
+    err_runs = pf_db.execute("SELECT COUNT(*) FROM source_fetch_runs WHERE quality_status='error'").fetchone()[0]
+    check('P1-7 全部解析失败记为 error 抓取运行（解禁/增减持/质押）',
+          r_un.get('error') and r_tx.get('error') and r_pl.get('error') and err_runs == 3,
+          '%s/%s/%s err=%d' % (bool(r_un.get('error')), bool(r_tx.get('error')), bool(r_pl.get('error')), err_runs))
+    calls = {'n': 0}
+
+    def _empty_market(code, d):
+        calls['n'] += 1
+        return _RB(source_id='akshare_em:stock_gpzy_pledge_ratio_em', dataset='equity_pledges',
+                   rows=[], endpoint='x', params={'date': d, 'code': code}, market_row_count=5000)
+    collect.akshare_em.fetch_pledges = _empty_market
+    r_mk = collect.collect_pledges(pf_db, '600303')
+    check('P2-7 全市场快照非空但无该股：立即停止回退并记成功 0 行',
+          calls['n'] == 1 and r_mk.get('market_rows') == 5000 and r_mk.get('rows') == 0
+          and not r_mk.get('error'), str(r_mk))
+finally:
+    collect.akshare_em.fetch_unlocks = _o_un
+    collect.akshare_em.fetch_holder_transactions = _o_tx
+    collect.akshare_em.fetch_pledges = _o_pl
+pf_db.close()
+
+# --- P1-8 十大股东同名自然人跨公司不合并；机构同名归一 ---
+id2_db = _newdb('top_identity.db')
+_o_top = collect.akshare_em.fetch_top_holders
+
+
+def _fake_top(code, period):
+    rows = [{'名次': 1, '股东名称': '李四', '持股数': 100.0, '占总股本持股比例': 1.0, '增减': '不变'},
+            {'名次': 2, '股东名称': '华夏基金管理有限公司', '持股数': 200.0, '占总股本持股比例': 2.0, '增减': '不变'}]
+    return _RB(source_id='akshare_em:stock_gdfx_top_10_em', dataset='shareholder_holdings', rows=rows,
+               endpoint='x', params={'symbol': code, 'date': period})
+
+
+collect.akshare_em.fetch_top_holders = _fake_top
+try:
+    collect.collect_top_holders(id2_db, '600304', ['2025-12-31'])
+    collect.collect_top_holders(id2_db, '600305', ['2025-12-31'])
+finally:
+    collect.akshare_em.fetch_top_holders = _o_top
+id2_db.commit()
+lisi = id2_db.execute("SELECT holder_id, id_basis FROM shareholders WHERE current_name='李四'").fetchall()
+hx = id2_db.execute("SELECT holder_id FROM shareholders WHERE current_name='华夏基金管理有限公司'").fetchall()
+links2 = id2_db.execute("SELECT * FROM shareholder_identity_links WHERE basis='same_name_cross_company'").fetchall()
+check('P1-8 同名自然人跨公司键含公司代码（不自动合并）并写 manual_pending 候选',
+      len(lisi) == 2 and len({r['holder_id'] for r in lisi}) == 2
+      and len(links2) == 1 and links2[0]['status'] == 'manual_pending')
+check('P1-8 同名机构按名称归一（同一 holder_id）', len(hx) == 1)
+id2_db.close()
+
+# --- P2-1 重述版缺 update_date：有旧版选旧版；仅重述版标 partial ---
+rst2_db = _newdb('restated_noupdate.db')
+_ins_fr(rst2_db, '600108', '2023-12-31', '2024-03-27', '2024-03-27', 100.0, dv=1, fetched='2024-04-01 09:00:00')
+_ins_fr(rst2_db, '600108', '2023-12-31', '2024-03-27', None, 10.0, dv=2, is_restated=1,
+        fetched='2026-01-10 09:00:00', srid='2023-12-31|rst')
+_ins_fr(rst2_db, '600109', '2023-12-31', '2024-03-27', None, 10.0, dv=2, is_restated=1,
+        fetched='2026-01-10 09:00:00', srid='2023-12-31|rst')
+rst2_db.commit()
+nr1 = timegate.select(rst2_db, 'financial_reports', '600108', '2026-12-31', 'public_information', '2023-12-31')
+nr2 = timegate.select(rst2_db, 'financial_reports', '600109', '2026-12-31', 'public_information', '2023-12-31')
+check('P2-1 重述版缺 update_date 且有旧版：选旧版且不标重述',
+      nr1['status'] == 'ok' and _json.loads(nr1['chosen']['items_json'])['NETPROFIT'] == 100.0
+      and not nr1.get('restated_after_as_of'))
+check('P2-1 仅有缺 update_date 的重述版：标 restated_after_as_of',
+      nr2['status'] == 'ok' and nr2.get('restated_after_as_of') is True
+      and _json.loads(nr2['chosen']['items_json'])['NETPROFIT'] == 10.0)
+rst2_db.close()
+
+# --- P2-11 身份候选去重（同一对身份不重复写） ---
+cand_db = _newdb('cand.db')
+c1 = normalize.record_identity_candidate(cand_db, 'h_a', 'h_b', 'same_name_cross_company', {'x': 1})
+c2 = normalize.record_identity_candidate(cand_db, 'h_a', 'h_b', 'same_name_cross_company', {'x': 2})
+n_cand = cand_db.execute('SELECT COUNT(*) FROM shareholder_identity_links').fetchone()[0]
+check('P2-11 同一对身份候选只保留一条', c1 == c2 and n_cand == 1)
+cand_db.close()
+
+# --- P2-6 conflicts CLI 校验与缺库报错 ---
+from fundamentals import conflicts as _conflicts
+cli_db = _newdb('cli_conf.db')
+_cid = store.record_conflict(cli_db, {
+    'code': '600401', 'dataset': 'd', 'period_key': '2025-01-01', 'raw_id_a': 'a', 'raw_id_b': 'b',
+    'conflict_type': 'value_differ', 'field_diffs_json': '{}'})
+cli_db.commit()
+cli_db.close()
+_buf = io.StringIO()
+with redirect_stdout(_buf):
+    rc1 = _conflicts.main(['--conflict-id', _cid, '--status', 'resolved_by_authority', '--verified-by', 'r',
+                           '--db', os.path.join(TMP, 'cli_conf.db')])
+    rc2 = _conflicts.main(['--conflict-id', _cid, '--status', 'manual_confirmed',
+                           '--db', os.path.join(TMP, 'cli_conf.db')])
+    rc3 = _conflicts.main(['--conflict-id', _cid, '--status', 'manual_confirmed', '--verified-by', 'r',
+                           '--db', os.path.join(TMP, 'cli_conf.db')])
+    missing_cli = os.path.join(TMP, 'no_such_cli.db')
+    rc4 = _conflicts.main(['--conflict-id', _cid, '--status', 'manual_confirmed', '--verified-by', 'r',
+                           '--db', missing_cli])
+check('P2-6 conflicts CLI：依据/核对人必填，缺库报错不建空库',
+      rc1 == 2 and rc2 == 2 and rc3 == 0 and rc4 == 1 and not os.path.exists(missing_cli),
+      '%s/%s/%s/%s' % (rc1, rc2, rc3, rc4))
+
+# --- P2-9 巨潮核对失败时 CLI 打印错误 ---
+_orig_run = collect.run
+_buf2 = io.StringIO()
+collect.run = lambda *a, **k: {'code': '601808', 'targets': ['2025-12-31'], 'statements': {},
+                               'verify': {'error': 'cninfo down', 'total': 1, 'matched': 0, 'adopted': 0,
+                                          'conflicts': 0, 'missing': []},
+                               'cross_check': {'error': 'baostock down', 'checked': 0, 'conflicts': 0,
+                                               'inserted': 0}}
+try:
+    with redirect_stdout(_buf2):
+        collect.main(['--code', '601808'])
+finally:
+    collect.run = _orig_run
+out2 = _buf2.getvalue()
+check('P2-9 核对失败时 CLI 打印失败原因而非「缺失 无」',
+      '巨潮核对失败：cninfo down' in out2 and '缺失 无' not in out2 and 'BaoStock 交叉校验失败' in out2)
+
+# --- 重复采集幂等：事实/采用/事件数量不异常增加 ---
+rep_db = _newdb('repeat_collect.db')
+_ins_fr(rep_db, '600501', '2025-12-31', '2026-03-27', '2026-03-27', 90.0, rtype='年报')
+rep_db.commit()
+_o_top2 = collect.akshare_em.fetch_top_holders
+_o_tx2 = collect.akshare_em.fetch_holder_transactions
+collect.akshare_em.fetch_top_holders = _fake_top
+collect.akshare_em.fetch_holder_transactions = lambda code: _RB(
+    source_id='akshare_em:stock_share_hold_change_sse', dataset='shareholder_transactions',
+    rows=[{'变动日期': '2025-11-05', '姓名': '张三', '职务': '董事', '变动数': -1000.0,
+           '变动平均价格': 10.0, '填报日期': '2025-11-07', '货币种类': 'CNY'},
+          {'变动日期': '2025-11-05', '姓名': '张三', '职务': '董事', '变动数': -1000.0,
+           '变动平均价格': 11.0, '填报日期': '2025-11-07', '货币种类': 'CNY'}],
+    endpoint='x', params={'symbol': code})
+try:
+    t1 = collect.collect_top_holders(rep_db, '600501', ['2025-12-31'])
+    t2 = collect.collect_top_holders(rep_db, '600501', ['2025-12-31'])
+    x1 = collect.collect_holder_transactions(rep_db, '600501')
+    x2 = collect.collect_holder_transactions(rep_db, '600501')
+    rep_db.commit()
+finally:
+    collect.akshare_em.fetch_top_holders = _o_top2
+    collect.akshare_em.fetch_holder_transactions = _o_tx2
+nf_h = rep_db.execute("SELECT COUNT(*) FROM shareholder_holdings WHERE code='600501'").fetchone()[0]
+nf_t = rep_db.execute("SELECT COUNT(*) FROM shareholder_transactions WHERE code='600501'").fetchone()[0]
+na_h = rep_db.execute("SELECT COUNT(*) FROM adopted_records WHERE code='600501' "
+                      "AND dataset LIKE 'shareholder_holdings:%'").fetchone()[0]
+na_t = rep_db.execute("SELECT COUNT(*) FROM adopted_records WHERE code='600501' "
+                      "AND dataset LIKE 'shareholder_transactions:%'").fetchone()[0]
+check('P1-2 同日同人同向同股数不同价 → 两笔独立事件；重复采集不新增',
+      x1['rows'] == 2 and x2['rows'] == 0 and nf_t == 2 and na_t == 2,
+      '%s/%s facts=%d adopt=%d' % (x1['rows'], x2['rows'], nf_t, na_t))
+check('P0-1 十大股东重复采集事实/采用数量稳定',
+      t1['rows'] == 2 and t2['rows'] == 0 and nf_h == 2 and na_h == 2,
+      '%s/%s facts=%d adopt=%d' % (t1['rows'], t2['rows'], nf_h, na_h))
+rep_db.close()
+
+# --- 旧库升级：git archive 5b94cf0 / 8fa412b 各建库后用新代码升级 ---
+_OLD_SCRIPT = r"""
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from fundamentals import store
+db = sys.argv[2]
+c = store.init_db(db)
+code = '600601'
+raw_row = {'REPORT_DATE': '2024-12-31', 'REPORT_TYPE': '年报', 'NOTICE_DATE': '2025-03-27',
+           'UPDATE_DATE': '2025-03-27', 'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0,
+           'OPERATE_COST': 600.0, 'OPERATE_PROFIT': 100.0, 'TOTAL_PROFIT': 100.0,
+           'NETPROFIT': 90.0, 'PARENT_NETPROFIT': 80.0}
+chash = store.content_hash(raw_row)
+sid = 'akshare_em:stock_profit_sheet_by_report_em'
+rid = store.raw_id_for(sid, 'income', code, '2024-12-31', '2024-12-31|2025-03-27', '2025-03-27', chash)
+c.execute("INSERT INTO raw_records (raw_id, source_id, provider_key, dataset, code, period_key, "
+          "source_record_id, raw_version, content_hash, raw_json, fetched_at, announce_date, "
+          "announce_date_status, quality_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          (rid, sid, 'akshare_em', 'income', code, '2024-12-31', '2024-12-31|2025-03-27', '2025-03-27',
+           chash, json.dumps(raw_row, ensure_ascii=False), '2025-03-28 09:00:00', '2025-03-27', 'known', 'ok'))
+c.execute("INSERT INTO financial_reports (code, report_period, report_type, statement_type, items_json, "
+          "source_id, source_record_id, raw_version, raw_ref, data_version, normalize_version, fetched_at, "
+          "is_restated, announce_date, announce_date_status, quality_status) VALUES "
+          "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          (code, '2024-12-31', 'FY', 'income', json.dumps(raw_row, ensure_ascii=False), sid,
+           '2024-12-31|2025-03-27', '2025-03-27', rid, 1, 'norm-1.0', '2025-03-28 09:00:00', 0,
+           '2025-03-27', 'known', 'ok'))
+store.insert_fact = None
+c.execute("INSERT INTO shareholder_holdings (code, holder_id, report_period, shares, ratio, rank, "
+          "name_as_reported, source_id, source_record_id, provider_key, raw_ref, raw_version, data_version, "
+          "normalize_version, fetched_at, is_restated, announce_date, announce_date_status, quality_status) "
+          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          (code, 'h_leg', '2025-12-31', 100.0, 1.0, 3, '旧股东', 'akshare_em:test', 'r_leg', 'akshare_em',
+           'r_leg', '', 1, 'norm-1.0', '2026-01-01 09:00:00', 0, '2026-03-27', 'known', 'ok'))
+for ds, pk, ref in ((sys.argv[3], '2025-12-31', 'r_leg'), ('financial_reports:income', '2024-12-31', rid)):
+    store.insert_adopted(c, {'adopted_id': 'adopt_%s' % ds[:6], 'code': code, 'dataset': ds,
+        'period_key': pk, 'as_of': '2026-04-01', 'adoption_rule_version': 'adopt-1.1',
+        'chosen_raw_ref': ref, 'adoption_basis': 'priority_rule', 'confidence': 0.9, 'status': 'adopted',
+        'adopted_by': 'cli:collect', 'adopted_at': '2026-04-01 10:00:00',
+        'announce_date': '2025-03-27' if pk == '2024-12-31' else '2026-03-27'})
+c.commit()
+c.close()
+print('OLD_DB_OK', db)
+"""
+
+
+def _build_old_db(commit, tag, dataset_key):
+    old_dir = os.path.join(TMP, 'old_' + tag)
+    os.makedirs(old_dir, exist_ok=True)
+    arch = subprocess.run(['git', '-C', ROOT, 'archive', commit], capture_output=True)
+    if arch.returncode != 0:
+        return None, None
+    tar_path = os.path.join(TMP, 'old_%s.tar' % tag)
+    with open(tar_path, 'wb') as f:
+        f.write(arch.stdout)
+    with tarfile.open(tar_path) as tf:
+        tf.extractall(old_dir)
+    dbp = os.path.join(TMP, 'old_%s.db' % tag)
+    sc = os.path.join(TMP, 'old_%s.py' % tag)
+    with open(sc, 'w', encoding='utf-8') as f:
+        f.write(_OLD_SCRIPT)
+    r = subprocess.run([sys.executable, sc, old_dir, dbp, dataset_key], capture_output=True, text=True)
+    if r.returncode != 0:
+        print('OLD_BUILD_ERR', tag, r.stdout[-300:], r.stderr[-300:])
+        return None, None
+    return dbp, old_dir
+
+
+for _commit, _tag, _key in (('5b94cf0', '5b94cf0', 'shareholder_holdings:h_leg'),
+                            ('8fa412b', '8fa412b', 'shareholder_holdings:h_leg:3')):
+    _dbp, _odir = _build_old_db(_commit, _tag, _key)
+    if _dbp is None:
+        check('旧库升级(%s) 构建旧库' % _tag, False, 'git archive 或旧代码执行失败')
+        continue
+    _pre = sqlite3.connect(_dbp)
+    _pre_counts = {t: _pre.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0]
+                   for t in ('adopted_records', 'financial_reports', 'shareholder_holdings')}
+    _pre.close()
+    _nc = store.init_db(_dbp)
+    _post_counts = {t: _nc.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0] for t in _pre_counts}
+    _sql = _nc.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='adopted_records'").fetchone()[0]
+    _idx = {r[0] for r in _nc.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    _trg = {r[0] for r in _nc.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    _sk_hold = timegate.select_many(_nc, 'shareholder_holdings', '600601', '2026-12-31', 'system_known')
+    _pi_fr = timegate.select(_nc, 'financial_reports', '600601', '2026-12-31', 'public_information', '2024-12-31')
+    _sk_fr = timegate.select(_nc, 'financial_reports', '600601', '2026-12-31', 'system_known', '2024-12-31')
+    _nc.close()
+    _nc2 = store.init_db(_dbp)
+    _again = {t: _nc2.execute('SELECT COUNT(*) FROM %s' % t).fetchone()[0] for t in _pre_counts}
+    _nc2.close()
+    check('旧库升级(%s)：行数保留/索引触发器重建/旧指针 PI+SK 可用/重复打开稳定' % _tag,
+          _pre_counts == _post_counts == _again and 'chosen_raw_ref' in _sql.split('UNIQUE')[1]
+          and 'idx_adopted_biz' in _idx and 'trg_adopted_records_no_update' in _trg
+          and len(_sk_hold) == 1 and _sk_hold[0]['status'] == 'ok'
+          and _pi_fr['status'] == 'ok' and _sk_fr['status'] == 'ok',
+          '%s hold=%s pi=%s sk=%s' % (_post_counts, _sk_hold[0]['status'] if _sk_hold else None,
+                                      _pi_fr['status'], _sk_fr['status']))
+
+# 旧库（5b94cf0）迁移中途中断 → 恢复
+_db5, _ = _build_old_db('5b94cf0', '5b94cf0_int', 'shareholder_holdings:h_leg')
+if _db5:
+    _x = sqlite3.connect(_db5)
+    for _t in _x.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='adopted_records'").fetchall():
+        _x.execute('DROP TRIGGER IF EXISTS "%s"' % _t[0])
+    _x.execute('ALTER TABLE adopted_records RENAME TO adopted_records_old')
+    _x.execute("""CREATE TABLE adopted_records (adopted_id TEXT PRIMARY KEY, code TEXT NOT NULL,
+dataset TEXT NOT NULL, period_key TEXT NOT NULL, as_of TEXT NOT NULL, adoption_rule_version TEXT NOT NULL,
+chosen_raw_ref TEXT NOT NULL, chosen_fact_pk TEXT, candidate_raw_refs_json TEXT, authority_ref TEXT,
+adoption_basis TEXT NOT NULL, confidence REAL, status TEXT NOT NULL, adopted_by TEXT, adopted_at TEXT NOT NULL,
+announce_date TEXT, valid_from TEXT, valid_to TEXT,
+UNIQUE (code, dataset, period_key, as_of, adoption_rule_version));""")
+    _x.commit()
+    _x.close()
+    _r = store.init_db(_db5)
+    _cnt = _r.execute('SELECT COUNT(*) FROM adopted_records').fetchone()[0]
+    _tabs = {r[0] for r in _r.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    _r.close()
+    check('旧库迁移中断（改名后中断）：启动恢复残留 adopted_records_old 且历史行不丢',
+          _cnt == 2 and 'adopted_records_old' not in _tabs, 'cnt=%d' % _cnt)
+else:
+    check('旧库迁移中断恢复', False, '构建失败')
+
 
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n单元测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))

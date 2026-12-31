@@ -216,7 +216,7 @@ check('metrics 同比基期缺失 → partial/历史覆盖不足', mb['revenue_y
 mcov = m[1]['meta']['data_coverage']
 check('metrics meta.data_coverage 六模块分域', set(mcov['by_module']) == {
       'financial', 'shareholder_count', 'top_shareholders', 'institutional', 'shareholder_events', 'risk_events'}
-      and mcov['coverage_rule_version'] == '1.0' and 'overall' in mcov)
+      and mcov['coverage_rule_version'] == '1.1' and 'overall' in mcov)
 mg = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2026-12-31', 'group': 'profitability'})[0][1]
 check('metrics group 过滤生效', list(mg['data']['groups']) == ['profitability']
       and all(r['group'] == 'profitability' for r in mg['data']['groups']['profitability']))
@@ -804,6 +804,227 @@ s2 = snapshot.generate('601808', '2026-12-31', db_path=hash_db)
 check('P1-4 同业变化后快照生成新 snapshot_id', s1['created'] is True and s2['created'] is True
       and s1['snapshot_id'] != s2['snapshot_id'] and s1['input_hash'] != s2['input_hash'])
 os.environ.pop('FUND_INDUSTRY_PEERS', None)
+os.environ['FUND_DB_PATH'] = FIXTURE
+api._CACHE.clear()
+
+# ---------- 第 3 轮评审回归（P0/P1/P2 API 层） ----------
+R3_DB = os.path.join(TMP, 'r3_fixture.db')
+r3 = store.init_db(R3_DB)
+registry.register_all(r3)
+
+
+def rput(table, rec, raw_ref, announce, adopt=None, adopted_at='2026-01-02 10:00:00',
+         source_id='akshare_em:test', provider='akshare_em', data_version=1, **over):
+    rec.update({'provider_key': provider, 'source_id': source_id, 'source_record_id': raw_ref,
+                'raw_ref': raw_ref, 'raw_version': '', 'data_version': data_version,
+                'normalize_version': normalize.NORMALIZE_VERSION, 'fetched_at': '2026-01-01 09:00:00',
+                'is_restated': 0, 'announce_date': announce,
+                'announce_date_status': 'known' if announce else 'missing',
+                'disclosure_status': None, 'quality_status': 'ok'})
+    rec.update(over)
+    assert normalize.insert_fact(r3, table, rec), (table, raw_ref)
+    if adopt and announce:
+        store.insert_adopted(r3, {
+            'adopted_id': store.new_id('adopt'), 'code': rec.get('code', '601808'), 'dataset': adopt[0],
+            'period_key': adopt[1], 'as_of': adopted_at[:10], 'adoption_rule_version': 'adopt-1.1',
+            'chosen_raw_ref': raw_ref, 'adoption_basis': 'priority_rule', 'confidence': 0.9,
+            'status': 'adopted', 'adopted_by': 'test', 'adopted_at': adopted_at, 'announce_date': announce})
+
+
+def r3_fr(code, period, announce, update, npf, sid='akshare_em:test', provider='akshare_em', dv=1,
+          fetched='2026-01-01 09:00:00', srid=None, rtype='年报'):
+    raw = {'REPORT_DATE': period, 'REPORT_TYPE': rtype, 'NOTICE_DATE': announce, 'UPDATE_DATE': update,
+           'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_COST': 600.0, 'OPERATE_PROFIT': 100.0,
+           'TOTAL_PROFIT': 100.0, 'NETPROFIT': npf, 'PARENT_NETPROFIT': npf * 0.9, 'TOTAL_ASSETS': 2000.0,
+           'TOTAL_LIABILITIES': 1000.0, 'TOTAL_EQUITY': 1000.0, 'TOTAL_PARENT_EQUITY': 900.0,
+           'TOTAL_CURRENT_ASSETS': 800.0, 'TOTAL_CURRENT_LIAB': 400.0}
+    srid = srid or '%s|%s' % (period, update or '')
+    chash = store.content_hash(raw)
+    rid = store.raw_id_for(sid, 'income', code, period, srid, update or '', chash)
+    store.insert_raw_record(r3, {
+        'raw_id': rid, 'source_id': sid, 'provider_key': provider, 'dataset': 'income', 'code': code,
+        'period_key': period, 'source_record_id': srid, 'raw_version': update or '', 'content_hash': chash,
+        'raw_json': json.dumps(raw, ensure_ascii=False), 'fetched_at': fetched,
+        'announce_date': announce, 'announce_date_status': 'known' if announce else 'missing',
+        'quality_status': 'ok', 'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(r3, normalize.normalize_statement('income', raw, {
+        'code': code, 'source_id': sid, 'source_record_id': srid, 'provider_key': provider,
+        'raw_ref': rid, 'raw_version': update or '', 'data_version': dv, 'fetched_at': fetched}))
+    return rid
+
+
+# P0-1 只换名次：全部 unchanged
+RS1 = normalize.ensure_shareholder(r3, '换名股东甲', 'holder')
+RS2 = normalize.ensure_shareholder(r3, '换名股东乙', 'holder')
+for rp, ann, rows in (('2025-06-30', '2025-08-22', [(RS1, 1, 100.0), (RS2, 2, 50.0)]),
+                      ('2025-09-30', '2025-10-24', [(RS1, 2, 100.0), (RS2, 1, 50.0)])):
+    for hid, rank, sh in rows:
+        rput('shareholder_holdings', {
+            'code': '601900', 'holder_id': hid, 'report_period': rp, 'shares': sh, 'ratio': 1.0, 'rank': rank,
+            'holding_change': None, 'classify': None, 'name_as_reported': 'n'}, 'r3_sw_%s_%s' % (rp, hid), ann)
+# P2-2 中间期为全冲突期：compared_to 必须跳过它
+R9 = normalize.ensure_shareholder(r3, '对比股东', 'holder')
+for rp, ann, sh, raw, sid in (('2025-06-30', '2025-08-22', 100.0, 'r3_cmp_0', 'akshare_em:test'),
+                              ('2025-09-30', '2025-10-24', 100.0, 'r3_cmp_1a', 'akshare_em:test'),
+                              ('2025-09-30', '2025-10-24', 120.0, 'r3_cmp_1b', 'tushare:test'),
+                              ('2025-12-31', '2026-03-27', 110.0, 'r3_cmp_2', 'akshare_em:test')):
+    rput('shareholder_holdings', {
+        'code': '601901', 'holder_id': R9, 'report_period': rp, 'shares': sh, 'ratio': 1.0, 'rank': 1,
+        'holding_change': None, 'classify': None, 'name_as_reported': '对比股东'}, raw, ann,
+        source_id=sid, provider='akshare_em' if sid.startswith('akshare') else 'tushare')
+# P2-3 户数：旧的不连续点 + 最近连续段 + 同季多点取最后
+for sd, hc, ann in (('2015-06-30', 100, '2015-08-01'), ('2025-06-30', 500, '2025-08-22'),
+                    ('2025-09-15', 550, '2025-09-20'), ('2025-09-30', 600, '2025-10-24'),
+                    ('2025-12-31', 650, '2026-03-27')):
+    rput('shareholder_counts', {
+        'code': '601902', 'stat_date': sd, 'holder_count': hc, 'avg_shares': 1.0, 'avg_mkt_value': 1.0,
+        'mkt_value_date': sd, 'mkt_value_basis': 'x', 'total_shares': 1000.0, 'share_change_reason': None},
+        'r3_cnt_' + sd, ann)
+# P2-4 机构持股公告日 NULL → 待核验 + 数量
+RI1 = normalize.ensure_shareholder(r3, '测试基金', '基金', key_kind='inst', id_key='T001')
+for i in range(2):
+    rput('institutional_holdings', {
+        'code': '601903', 'holder_id': RI1, 'inst_type': '基金', 'report_period': '2025-12-31',
+        'shares': 100.0 + i, 'ratio': 0.1, 'fund_count': None, 'disclosure_scope': 'x'},
+        'r3_inst_%d' % i, None)
+# P1-1 旧版机构借用公司公告日 + 旧版质押 derived_snapshot → 均不可见，但进 status 待核验
+rput('institutional_holdings', {
+    'code': '601904', 'holder_id': RI1, 'inst_type': '基金', 'report_period': '2025-12-31', 'shares': 100.0,
+    'ratio': 0.1, 'fund_count': None, 'disclosure_scope': 'x'}, 'r3_leg_inst', '2026-03-27',
+    source_id='akshare_em:stock_institute_hold_detail')
+rput('equity_pledges', {
+    'code': '601904', 'holder_id': 'agg_total', 'stat_date': '2025-12-31', 'pledge_shares': 1000.0,
+    'pledge_ratio': 0.1, 'denominator_basis': '总股本', 'new_pledge': None, 'released_pledge': None},
+    'r3_leg_pledge', '2025-12-31', announce_date_status='derived_snapshot')
+# P1-7 有返回行但解析失败（error 运行）→ 数据暂不可获取
+store.insert_fetch_run(r3, {
+    'run_id': 'run_parse_err', 'source_id': 'akshare_em:stock_restricted_release_queue_em',
+    'provider_key': 'akshare_em', 'dataset': 'share_unlocks', 'params_json': json.dumps({'symbol': '601905'}),
+    'fetched_at': '2026-12-30 09:00:00', 'started_at': '2026-12-30 09:00:00', 'row_count': 5,
+    'quality_status': 'error', 'error': '字段解析失败', 'raw_ids_json': '[]'})
+# P0-3/P2-10 重述传播：601906 最新 Q3 + 上年末仅重述版；601907 本期仅重述版
+r3_fr('601906', '2025-09-30', '2025-10-24', '2025-10-24', 60.0, dv=1, fetched='2025-10-25 09:00:00',
+      rtype='三季报')
+r3_fr('601906', '2024-12-31', '2025-03-27', '2026-01-01', 100.0, dv=2, fetched='2026-01-05 09:00:00')
+r3_fr('601907', '2025-12-31', '2026-03-27', '2027-01-01', 80.0, dv=2, fetched='2027-01-05 09:00:00')
+r3_fr('601908', '2024-12-31', '2025-03-27', '2025-03-27', 140.0, dv=1, fetched='2025-03-28 09:00:00')
+r3_fr('601908', '2024-12-31', '2025-03-27', '2025-09-30', 10.0, dv=2, fetched='2025-09-30 09:00:00')
+store.insert_adopted(r3, {
+    'adopted_id': store.new_id('adopt'), 'code': '601908', 'dataset': 'financial_reports:income',
+    'period_key': '2024-12-31', 'as_of': '2025-05-01', 'adoption_rule_version': 'adopt-manual-1.0',
+    'chosen_raw_ref': store.raw_id_for('akshare_em:test', 'income', '601908', '2024-12-31',
+                                       '2024-12-31|2025-03-27', '2025-03-27',
+                                       store.content_hash({
+                                           'REPORT_DATE': '2024-12-31', 'REPORT_TYPE': '年报',
+                                           'NOTICE_DATE': '2025-03-27', 'UPDATE_DATE': '2025-03-27',
+                                           'CURRENCY': 'CNY', 'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_COST': 600.0,
+                                           'OPERATE_PROFIT': 100.0, 'TOTAL_PROFIT': 100.0, 'NETPROFIT': 140.0,
+                                           'PARENT_NETPROFIT': 126.0, 'TOTAL_ASSETS': 2000.0,
+                                           'TOTAL_LIABILITIES': 1000.0, 'TOTAL_EQUITY': 1000.0,
+                                           'TOTAL_PARENT_EQUITY': 900.0, 'TOTAL_CURRENT_ASSETS': 800.0,
+                                           'TOTAL_CURRENT_LIAB': 400.0})),
+    'adoption_basis': 'authority', 'confidence': 1.0, 'status': 'adopted',
+    'adopted_by': 'manual:reviewer', 'adopted_at': '2025-05-01 10:00:00', 'announce_date': '2025-03-27'})
+def r3_bal(code, period, announce, update, dv=1, fetched='2026-01-01 09:00:00'):
+    raw = {'REPORT_DATE': period, 'REPORT_TYPE': '年报' if period.endswith('12-31') else '三季报',
+           'NOTICE_DATE': announce, 'UPDATE_DATE': update, 'CURRENCY': 'CNY', 'TOTAL_ASSETS': 2000.0,
+           'TOTAL_LIABILITIES': 1000.0, 'TOTAL_EQUITY': 1000.0, 'TOTAL_PARENT_EQUITY': 900.0,
+           'TOTAL_CURRENT_ASSETS': 800.0, 'TOTAL_CURRENT_LIAB': 400.0, 'INVENTORY': 100.0,
+           'ACCOUNTS_RECE': 200.0, 'FIXED_ASSET': 500.0, 'MONETARYFUNDS': 100.0, 'SHARE_CAPITAL': 100.0}
+    sid = 'akshare_em:test'
+    srid = '%s|%s' % (period, update or '')
+    chash = store.content_hash(raw)
+    rid = store.raw_id_for(sid, 'balance', code, period, srid, update or '', chash)
+    store.insert_raw_record(r3, {
+        'raw_id': rid, 'source_id': sid, 'provider_key': 'akshare_em', 'dataset': 'balance', 'code': code,
+        'period_key': period, 'source_record_id': srid, 'raw_version': update or '', 'content_hash': chash,
+        'raw_json': json.dumps(raw, ensure_ascii=False), 'fetched_at': fetched,
+        'announce_date': announce, 'announce_date_status': 'known', 'quality_status': 'ok',
+        'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(r3, normalize.normalize_statement('balance', raw, {
+        'code': code, 'source_id': sid, 'source_record_id': srid, 'provider_key': 'akshare_em',
+        'raw_ref': rid, 'raw_version': update or '', 'data_version': dv, 'fetched_at': fetched}))
+
+
+r3_bal('601906', '2025-09-30', '2025-10-24', '2025-10-24', dv=1, fetched='2025-10-25 09:00:00')
+r3_bal('601906', '2024-12-31', '2025-03-27', '2026-01-01', dv=2, fetched='2026-01-05 09:00:00')
+r3.commit()
+r3.close()
+os.environ['FUND_DB_PATH'] = R3_DB
+api._CACHE.clear()
+
+sw = call_api('/api/fund/shareholders/top', {'code': '601900', 'as_of': '2026-12-31'})[0][1]
+swp = {x['report_period']: x for x in sw['data']['periods']}
+check('P0-1 只互换名次：new=0 exit=0 全部 unchanged',
+      swp['2025-09-30']['changes'] == {'new': 0, 'exit': 0, 'increase': 0, 'decrease': 0, 'unchanged': 2}
+      and swp['2025-09-30']['exited'] == [], json.dumps(swp['2025-09-30']['changes']))
+cmp_ = call_api('/api/fund/shareholders/top', {'code': '601901', 'as_of': '2026-12-31'})[0][1]
+cmpp = {x['report_period']: x for x in cmp_['data']['periods']}
+check('P2-2 遇全冲突期后 compared_to 与实际对比期一致',
+      cmpp['2025-12-31']['compared_to'] == '2025-06-30'
+      and cmpp['2025-12-31']['changes']['increase'] == 1, json.dumps(cmpp['2025-12-31']['compared_to']))
+cnt3 = call_api('/api/fund/shareholders/count', {'code': '601902', 'as_of': '2026-12-31'})[0][1]
+check('P2-3 户数趋势只看最近连续段（旧不连续点不阻塞）+ 同季取最后点',
+      cnt3['data']['trend_ready'] is True and cnt3['data']['periods'] == 5
+      and cnt3['data']['latest']['stat_date'] == '2025-12-31', str(cnt3['data']['trend_ready']))
+inst3 = call_api('/api/fund/shareholders/institutions', {'code': '601903', 'as_of': '2026-12-31'})[0][1]
+check('P2-4 机构持股存在公告日 NULL 记录 → 待核验 + 数量',
+      inst3['ok'] is False and inst3['meta']['disclosure_status'] == '待核验'
+      and inst3['data']['pending_verification_count'] == 2
+      and any('待核验' in w for w in inst3['meta']['warnings']))
+leg_inst = call_api('/api/fund/shareholders/institutions', {'code': '601904', 'as_of': '2026-12-31'})[0][1]
+leg_pl = call_api('/api/fund/shareholders/pledge', {'code': '601904', 'as_of': '2026-12-31'})[0][1]
+check('P1-1 旧版机构借用公告日与旧版质押 derived_snapshot 均不进可见视图',
+      leg_inst['data']['periods'] == [] and leg_pl['data']['series'] == []
+      and leg_inst['data']['pending_verification_count'] == 1
+      and leg_pl['meta']['disclosure_status'] == '待核验')
+st3 = call_api('/api/fund/status', {'code': '601904', 'as_of': '2026-12-31'})[0][1]['data']
+check('P2-5 status 待核验清单含旧版遗留、各表总数与截断标记',
+      st3['pending_verification_counts'].get('institutional_holdings') == 1
+      and st3['pending_verification_counts'].get('equity_pledges') == 1
+      and st3['pending_verification_truncated'] is False
+      and any(x['table'] == 'institutional_holdings' and x.get('pending_reason')
+              for x in st3['pending_verification'])
+      and any(x['table'] == 'equity_pledges' and '顶替' in (x.get('pending_reason') or '')
+              for x in st3['pending_verification']))
+ul_err = call_api('/api/fund/shareholders/unlocks', {'code': '601905', 'as_of': '2026-12-31'})[0][1]
+check('P1-7 有返回行但解析失败（error 运行）→ 数据暂不可获取，不是无披露事项',
+      ul_err['ok'] is False and ul_err['meta']['disclosure_status'] == '数据暂不可获取')
+m906 = call_api('/api/fund/metrics', {'code': '601906', 'as_of': '2025-11-01'})[0][1]
+mb906 = {x['metric_key']: x for g in m906['data']['groups'].values() for x in g}
+check('P0-3 Q3 上年末仅重述版：metrics 标 partial + ROE restated',
+      m906['ok'] is True and m906['meta']['quality'] == 'partial'
+      and any('重述' in w for w in m906['meta']['warnings'])
+      and mb906['roe']['restated_after_as_of'] is True and mb906['roe']['quality'] == 'partial'
+      and mb906['net_margin']['restated_after_as_of'] is False)
+r906 = call_api('/api/fund/risks', {'code': '601906', 'as_of': '2025-11-01'})[0][1]
+o906 = call_api('/api/fund/overview', {'code': '601906', 'as_of': '2025-11-01'})[0][1]
+check('P0-3 重述标记传播到 risks / overview',
+      r906['data']['restated_after_as_of'] is True and r906['meta']['quality'] == 'partial'
+      and o906['data']['summary_quality']['roe']['quality'] == 'partial')
+o907 = call_api('/api/fund/overview', {'code': '601907', 'as_of': '2026-12-31'})[0][1]
+check('P2-10 overview 单项来自仅重述版时单项质量标 partial',
+      o907['data']['summary_quality']['revenue']['quality'] == 'partial'
+      and any('仅重述版' in w for w in o907['meta']['warnings']))
+rep908 = call_api('/api/fund/reports', {'code': '601908', 'as_of': '2026-01-01'})[0][1]
+rep908_sk = call_api('/api/fund/reports', {'code': '601908', 'as_of': '2026-01-01',
+                                           'mode': 'system_known'})[0][1]
+row908 = next(x for x in rep908['data']['statements']['income'] if x.get('report_period') == '2024-12-31')
+check('P0-2 人工采用后更新版本：reports PI/SK 均 conflict + 需重新核对警告',
+      rep908['meta']['quality'] == 'conflict' and rep908_sk['meta']['quality'] == 'conflict'
+      and row908.get('status') == 'conflict'
+      and any('需重新核对' in w for w in row908['meta']['warnings']))
+rep908_early = call_api('/api/fund/reports', {'code': '601908', 'as_of': '2025-06-30'})[0][1]
+row908e = next(x for x in rep908_early['data']['statements']['income']
+               if x.get('report_period') == '2024-12-31')
+check('P0-2 更正日前 as_of 仍返回 v1=140 且质量 ok',
+      row908e.get('items', {}).get('NETPROFIT') == 140.0 and rep908_early['meta']['quality'] == 'ok')
+# P2-8 缓存键含数据库路径：切到不存在的库不返回另一库旧缓存
+_ = call_api('/api/fund/shareholders/top', {'code': '601900', 'as_of': '2026-12-31'})
+os.environ['FUND_DB_PATH'] = os.path.join(TMP, 'no_such_db_r3.db')
+_st, _d = call_api('/api/fund/shareholders/top', {'code': '601900', 'as_of': '2026-12-31'})[0]
+check('P2-8 缓存键含数据库路径（缺库不返回其他库旧缓存）',
+      _st == 503 and _d.get('meta', {}).get('stale') is not True)
 os.environ['FUND_DB_PATH'] = FIXTURE
 api._CACHE.clear()
 

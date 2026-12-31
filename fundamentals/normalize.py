@@ -195,7 +195,7 @@ def holder_key(kind, key):
 
 
 def rank_key(rank):
-    """十大股东席位区分键：同一持有人不同名次/股份类型不折叠。"""
+    """历史席位键（仅用于兼容 8fa412b 旧采用指针；新键不含名次）。"""
     if rank is None or rank == '':
         return ''
     try:
@@ -204,15 +204,59 @@ def rank_key(rank):
         return str(rank)
 
 
-def txn_key(row):
-    """逐笔交易稳定键：日期 + 变动人 + 方向 + 股数（同日同人同向多笔不折叠）。"""
-    shares = row.get('shares')
+def is_manual_authority(rec):
+    """是否为人工数值核对 authority（timegate / collect / coverage 共用同一判定）。
+
+    旧版自动采集误标为 authority（adopt-1.0 / cli:collect）不算人工 authority，按 priority_rule 对待。
+    """
+    if not rec:
+        return False
+    if rec.get('adoption_basis') != 'authority' or rec.get('status') != 'adopted':
+        return False
+    by = str(rec.get('adopted_by') or '')
+    rule = str(rec.get('adoption_rule_version') or '')
+    return by.startswith('manual') or rule.startswith('adopt-manual')
+
+
+def _fmt_num(v):
     try:
-        sv = '%.4f' % float(shares) if shares is not None else ''
+        return '%.4f' % float(v) if v is not None else ''
     except (TypeError, ValueError):
-        sv = str(shares or '')
+        return str(v or '')
+
+
+def txn_key(row):
+    """逐笔交易稳定键：日期 + 变动人 + 方向 + 股数 + 价格 + 批内稳定序号（不折叠同日多笔）。"""
+    seq = row.get('seat_seq')
+    if seq is None:
+        seq = row.get('_seat_seq')
+    return '%s|%s|%s|%s|%s|%s' % (
+        row.get('event_date') or '', row.get('person_name') or '', row.get('event_type') or '',
+        _fmt_num(row.get('shares')), _fmt_num(row.get('price')), '' if seq in (None, '') else str(seq))
+
+
+def old_txn_key(row):
+    """8fa412b 旧逐笔键（不含价格与序号，仅用于旧采用指针回退匹配）。"""
     return '%s|%s|%s|%s' % (row.get('event_date') or '', row.get('person_name') or '',
-                            row.get('event_type') or '', sv)
+                            row.get('event_type') or '', _fmt_num(row.get('shares')))
+
+
+INSTITUTION_NAME_HINTS = (
+    '基金', '证券', '保险', '信托', '银行', '资产', '投资', '合伙', '企业', '公司', '社保', 'qfii',
+    '理财', '计划', '账户', '中心', '集团', '有限', '股份', '资管', '大学', 'etf', 'lof', '私募',
+)
+
+
+def is_institution_name(name):
+    s = str(name or '').upper()
+    return any(k.upper() in s for k in INSTITUTION_NAME_HINTS)
+
+
+def holder_identity(code, name):
+    """十大股东身份键：机构按名称全局归一；非机构（自然人/无法判断）键含公司代码，不跨公司自动合并。"""
+    if is_institution_name(name):
+        return 'inst', name
+    return 'name', '%s|%s' % (code, name)
 
 
 def transaction_person(row):
@@ -235,6 +279,12 @@ def record_identity_candidate(conn, from_holder_id, to_holder_id, basis, evidenc
         'AND basis=? AND evidence_hash=?', (from_holder_id, to_holder_id, basis, eh)).fetchone()
     if old:
         return old['link_id']
+    # 同一对身份同一依据只保留一条候选（不因每笔交易重复追加）
+    same_pair = conn.execute(
+        'SELECT link_id FROM shareholder_identity_links WHERE from_holder_id=? AND to_holder_id=? '
+        'AND basis=? ORDER BY version LIMIT 1', (from_holder_id, to_holder_id, basis)).fetchone()
+    if same_pair:
+        return same_pair['link_id']
     ver = conn.execute(
         'SELECT COALESCE(MAX(version), 0) + 1 FROM shareholder_identity_links '
         'WHERE from_holder_id=? AND to_holder_id=? AND basis=?',

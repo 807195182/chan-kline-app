@@ -537,33 +537,73 @@ def connect(path=None, readonly=False):
     return conn
 
 
+_ADOPTED_COLS_LIST = [c.strip().strip('"') for c in (
+    'adopted_id, code, dataset, period_key, as_of, adoption_rule_version, chosen_raw_ref, chosen_fact_pk, '
+    'candidate_raw_refs_json, authority_ref, adoption_basis, confidence, status, adopted_by, adopted_at, '
+    'announce_date, valid_from, valid_to').split(',')]
+
+
+def _table_exists(conn, name):
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+
+def _recover_adopted_old(conn):
+    """启动恢复：上次迁移中断残留 adopted_records_old 时，把历史行补回 adopted_records 并删除残留表。"""
+    if not _table_exists(conn, 'adopted_records_old'):
+        return False
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if not _table_exists(conn, 'adopted_records'):
+            conn.execute(_table('adopted_records', _ADOPTED_COLS, unique=ADOPTED_UNIQUE))
+        collist = ', '.join('"%s"' % c for c in _ADOPTED_COLS_LIST)
+        conn.execute('INSERT OR IGNORE INTO adopted_records (%s) SELECT %s FROM adopted_records_old'
+                     % (collist, collist))
+        conn.execute('DROP TABLE adopted_records_old')
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def _migrate_adopted_unique(conn):
-    """旧库 adopted_records 唯一键不含 chosen_raw_ref 时重建表（保留全部历史行），支持同日换值追加采用。"""
+    """旧库 adopted_records 唯一键不含 chosen_raw_ref 时重建表（全过程单事务，保留全部历史行）。
+
+    迁移完成后重建索引与触发器；若事务内失败则整体回滚，旧表不受影响。
+    """
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='adopted_records'").fetchone()
     if not row or not row['sql']:
         return
     uniq_new = 'UNIQUE (%s)' % ', '.join('"%s"' % c.strip() for c in ADOPTED_UNIQUE.split(','))
     if uniq_new in row['sql']:
         return
-    for trg in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='adopted_records'").fetchall():
-        conn.execute('DROP TRIGGER IF EXISTS "%s"' % trg['name'])
-    cols = [c.strip().strip('"') for c in (
-        'adopted_id, code, dataset, period_key, as_of, adoption_rule_version, chosen_raw_ref, chosen_fact_pk, '
-        'candidate_raw_refs_json, authority_ref, adoption_basis, confidence, status, adopted_by, adopted_at, '
-        'announce_date, valid_from, valid_to').split(',')]
-    collist = ', '.join('"%s"' % c for c in cols)
-    conn.execute('ALTER TABLE adopted_records RENAME TO adopted_records_old')
-    conn.execute(_table('adopted_records', _ADOPTED_COLS, unique=ADOPTED_UNIQUE))
-    conn.execute('INSERT INTO adopted_records (%s) SELECT %s FROM adopted_records_old' % (collist, collist))
-    conn.execute('DROP TABLE adopted_records_old')
-    conn.commit()
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        for trg in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='adopted_records'").fetchall():
+            conn.execute('DROP TRIGGER IF EXISTS "%s"' % trg['name'])
+        collist = ', '.join('"%s"' % c for c in _ADOPTED_COLS_LIST)
+        conn.execute('ALTER TABLE adopted_records RENAME TO adopted_records_old')
+        conn.execute(_table('adopted_records', _ADOPTED_COLS, unique=ADOPTED_UNIQUE))
+        conn.execute('INSERT INTO adopted_records (%s) SELECT %s FROM adopted_records_old' % (collist, collist))
+        conn.execute('DROP TABLE adopted_records_old')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_adopted_biz ON adopted_records(code, dataset, period_key, as_of);')
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def init_db(path=None):
     conn = connect(path, readonly=False)
     conn.executescript(SCHEMA)
     conn.executescript(INDEXES)
+    _recover_adopted_old(conn)
     _migrate_adopted_unique(conn)
+    conn.executescript(INDEXES)
     _ensure_triggers(conn)
     conn.commit()
     return conn
@@ -693,15 +733,26 @@ def latest_conflicts(conn, code=None, dataset=None, period_key=None, resolution_
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def record_conflict(conn, rec):
-    """写入多源冲突台账（同冲突键同处置状态幂等；不同处置状态追加新行，保留全部历史）。返回 conflict_id。"""
+def record_conflict(conn, rec, explicit=False):
+    """写入多源冲突台账（只追加）。返回 conflict_id。
+
+    - 同冲突键同处置状态且差异未变：幂等返回既有行；
+    - 自动写入 open 时，若该冲突最新已处置且 raw_id 对与差异内容均未变，不重开（返回已处置行）；
+      差异变化才追加新的 open 行；
+    - explicit=True（人工 CLI 显式改回 open）始终允许追加。
+    """
     key = _conflict_key(rec)
     old = conn.execute(
-        'SELECT conflict_id, resolution_status FROM source_conflicts WHERE ' + _CONFLICT_KEY_SQL +
+        'SELECT conflict_id, resolution_status, field_diffs_json FROM source_conflicts WHERE ' + _CONFLICT_KEY_SQL +
         ' ORDER BY created_at DESC, rowid DESC LIMIT 1', key).fetchone()
     status = rec.get('resolution_status', 'open')
-    if old and old['resolution_status'] == status:
-        return old['conflict_id']
+    diffs = rec.get('field_diffs_json') or ''
+    if old:
+        old_diffs = old['field_diffs_json'] or ''
+        if old['resolution_status'] == status and (status != 'open' or old_diffs == diffs):
+            return old['conflict_id']
+        if (not explicit) and status == 'open' and old['resolution_status'] != 'open' and old_diffs == diffs:
+            return old['conflict_id']
     cid = new_id('conf')
     conn.execute(
         'INSERT INTO source_conflicts (conflict_id, code, dataset, period_key, raw_id_a, raw_id_b, provider_a, '
@@ -734,4 +785,4 @@ def resolve_conflict(conn, conflict_id, resolution_status, authority_ref=None, a
         'resolution_status': resolution_status, 'authority_ref': authority_ref or d.get('authority_ref'),
         'adopted_id': adopted_id or d.get('adopted_id'), 'verified_by': verified_by or d.get('verified_by'),
         'verified_at': verified_at or now_iso(),
-    })
+    }, explicit=True)

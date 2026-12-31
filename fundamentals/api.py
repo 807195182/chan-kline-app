@@ -177,6 +177,11 @@ def _provenance(sel):
         m['disclosure_status'] = '数据存在差异'
         m['warnings'].append('数据存在差异')
         m['conflict_fields'] = sorted((sel.get('field_diffs') or {}).keys())
+        for w in (sel.get('warnings') or []):
+            if w not in m['warnings']:
+                m['warnings'].append(w)
+        if sel.get('reason'):
+            m['conflict_reason'] = sel.get('reason')
     elif sel.get('disclosure_status'):
         m['quality'] = row.get('quality_status') or 'partial'
         m['disclosure_status'] = sel['disclosure_status']
@@ -387,10 +392,15 @@ def _handle_overview(conn, code, as_of, mode, one):
                 except ValueError:
                     val = None
             summary[field] = val
-            summary_quality[field] = {'quality': 'ok' if val is not None else 'missing',
-                                      'disclosure_status': '已披露数据' if val is not None else '该期未披露'}
             if val is None:
+                summary_quality[field] = {'quality': 'missing', 'disclosure_status': '该期未披露'}
                 warnings.append('%s：该期未披露或缺失' % field)
+            elif sel and sel.get('restated_after_as_of'):
+                summary_quality[field] = {'quality': 'partial', 'disclosure_status': '已披露数据',
+                                          'warning': '更新日晚于 as_of（重述数据）'}
+                warnings.append('%s：仅重述版可见（更新日晚于 as_of），单项质量标 partial' % field)
+            else:
+                summary_quality[field] = {'quality': 'ok', 'disclosure_status': '已披露数据'}
         for mk in ('gross_margin', 'net_margin', 'roe', 'roa', 'debt_ratio', 'current_ratio'):
             rec = by_key.get(mk)
             summary[mk] = rec['value'] if rec else None
@@ -559,11 +569,23 @@ def _fetch_evidence(conn, code, dataset):
     return {'fetched': bool(matched), 'empty_ok': any((r.get('row_count') or 0) == 0 for r in ok)}
 
 
+def _pending_where(table):
+    """待核验行的判定条件（公告日缺失 / 旧版质押顶替 / 旧版机构借用公司公告日）。"""
+    if table == 'institutional_holdings':
+        return ("(announce_date IS NULL OR (source_id='%s' AND announce_date IS NOT NULL))"
+                % timegate.LEGACY_BORROWED_SOURCE)
+    if table == 'equity_pledges':
+        return "(announce_date IS NULL OR announce_date_status='derived_snapshot')"
+    return 'announce_date IS NULL'
+
+
 def _row_counts(conn, table, code, as_of):
+    where = _pending_where(table)
     row = conn.execute(
-        'SELECT COUNT(*) AS total, SUM(CASE WHEN announce_date IS NULL THEN 1 ELSE 0 END) AS null_cnt, '
+        'SELECT COUNT(*) AS total, '
+        'SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS null_cnt, '
         'SUM(CASE WHEN announce_date IS NOT NULL AND announce_date > ? THEN 1 ELSE 0 END) AS future_cnt '
-        'FROM "%s" WHERE code=?' % table, (as_of, code)).fetchone()
+        'FROM "%s" WHERE code=?' % (where, table), (as_of, code)).fetchone()
     return {'total': row['total'] or 0, 'null': row['null_cnt'] or 0, 'future': row['future_cnt'] or 0}
 
 
@@ -658,14 +680,27 @@ def _handle_sh_count(conn, code, as_of, mode, one):
             prev = item['holder_count']
     ok_items = [x for x in series if x['status'] == 'ok' and x.get('holder_count') is not None]
     warnings = ['口径声明：股东户数变化仅反映持股分散度，不等于主力吸筹或出货']
-    idxs = [_quarter_index(x['stat_date']) for x in ok_items]
-    consecutive = len(idxs) >= 3 and all(idxs[i] - idxs[i - 1] == 1 for i in range(1, len(idxs)))
+    # 只看最近连续段：同一季度取最后一个点，保留 18 个月时效
+    by_q = {}
+    for x in ok_items:
+        qi = _quarter_index(x['stat_date'])
+        if qi is not None:
+            by_q[qi] = x
+    qs = sorted(by_q)
+    seg = [qs[-1]] if qs else []
+    for i in range(len(qs) - 2, -1, -1):
+        if qs[i] == seg[0] - 1:
+            seg.insert(0, qs[i])
+        else:
+            break
+    consecutive = len(seg) >= 3
     recency_ok = False
-    if ok_items and ok_items[-1].get('stat_date'):
+    latest_item = by_q[qs[-1]] if qs else None
+    if latest_item and latest_item.get('stat_date'):
         try:
             as_d = date(int(as_of[:4]), int(as_of[5:7]), int(as_of[8:10]))
-            last_d = date(int(ok_items[-1]['stat_date'][:4]), int(ok_items[-1]['stat_date'][5:7]),
-                          int(ok_items[-1]['stat_date'][8:10]))
+            last_d = date(int(latest_item['stat_date'][:4]), int(latest_item['stat_date'][5:7]),
+                          int(latest_item['stat_date'][8:10]))
             recency_ok = (as_d - last_d).days <= 540
         except ValueError:
             recency_ok = False
@@ -710,32 +745,46 @@ def _handle_sh_top(conn, code, as_of, mode, one):
                 conflicts += 1
                 any_conflict = True
             row = s.get('chosen') or {}
+            seq = s['group'].get('seat_seq', 0)
             holders.append({
                 'holder_id': s['group'].get('holder_id'), 'rank': row.get('rank'),
-                'seat_key': '%s#%s' % (s['group'].get('holder_id'), normalize.rank_key(row.get('rank'))),
+                'seat_key': '%s#%s' % (s['group'].get('holder_id'), seq),
+                'seat_seq': seq,
                 'name': row.get('name_as_reported'), 'shares': row.get('shares'), 'ratio': row.get('ratio'),
                 'holding_change': row.get('holding_change'), 'status': s['status'], 'meta': _provenance(s),
             })
         holders.sort(key=lambda h: (h['rank'] if h['rank'] is not None else 999, -(h['shares'] or 0)))
-        cur_map = {h['seat_key']: h for h in holders}
+        # 跨期比较按 holder_id 汇总股数，不使用名次（只换名次时全部 unchanged）
+        cur_agg = {}
+        for h in holders:
+            agg = cur_agg.setdefault(h['holder_id'], {'holder_id': h['holder_id'], 'name': h['name'],
+                                                      'shares': 0.0, 'seats': 0})
+            agg['shares'] += h['shares'] or 0.0
+            agg['seats'] += 1
         counts = {'new': 0, 'exit': 0, 'increase': 0, 'decrease': 0, 'unchanged': 0}
         exited = []
         compared_to = prev_period_key
         if prev_map is not None:
-            for h in holders:
-                prev = prev_map.get(h['seat_key'])
-                c = _classify_change(h['shares'], prev['shares'] if prev else None)
-                h['classify'] = c
-                if prev and h['shares'] is not None and prev.get('shares') is not None:
-                    h['shares_change'] = h['shares'] - prev['shares']
-                    h['shares_change_pct'] = round(h['shares_change'] / prev['shares'] * 100.0, 4) \
+            holder_cls = {}
+            for hid, agg in cur_agg.items():
+                prev = prev_map.get(hid)
+                c = _classify_change(agg['shares'], prev['shares'] if prev else None)
+                holder_cls[hid] = c
+                if prev and prev.get('shares') is not None:
+                    agg['shares_change'] = agg['shares'] - prev['shares']
+                    agg['shares_change_pct'] = round(agg['shares_change'] / prev['shares'] * 100.0, 4) \
                         if prev['shares'] else None
                 else:
-                    h['shares_change'], h['shares_change_pct'] = None, None
+                    agg['shares_change'], agg['shares_change_pct'] = None, None
                 if c:
                     counts[c] = counts.get(c, 0) + 1
-            exited = [{'holder_id': v['holder_id'], 'name': v['name'], 'shares': v['shares'],
-                       'seat_key': v['seat_key']} for k, v in prev_map.items() if k not in cur_map]
+            for h in holders:
+                agg = cur_agg[h['holder_id']]
+                h['classify'] = holder_cls.get(h['holder_id'])
+                h['shares_change'] = agg.get('shares_change')
+                h['shares_change_pct'] = agg.get('shares_change_pct')
+            exited = [{'holder_id': v['holder_id'], 'name': v['name'], 'shares': v['shares']}
+                      for k, v in prev_map.items() if k not in cur_agg]
             counts['exit'] = len(exited)
         else:
             for h in holders:
@@ -744,7 +793,8 @@ def _handle_sh_top(conn, code, as_of, mode, one):
         if ok_here and not conflicts:
             ok_periods += 1
         if ok_here:
-            prev_map = {h['seat_key']: h for h in holders if h['shares'] is not None}
+            prev_map = {hid: agg for hid, agg in cur_agg.items() if agg['shares'] is not None}
+            prev_period_key = p
         if len(holders) < 10:
             incomplete_seats = True
         out.append({
@@ -756,8 +806,7 @@ def _handle_sh_top(conn, code, as_of, mode, one):
             'changes': counts, 'exited': exited,
             'exited_note': '退出前十（不等于清仓）',
         })
-        prev_period_key = p
-    warnings = ['增减持/新进退出按实际持股数跨期比较，不按排名推断；身份未确认合并的按原始名称口径',
+    warnings = ['增减持/新进退出按持有人汇总实际持股数跨期比较，不按名次推断；身份未确认合并的按原始名称口径',
                 '退出前十仅表示不再列示于前十大股东，不等于清仓']
     if out and all(o['holders_count'] == 0 for o in out):
         warnings.append('该期十大股东未公告或不可见')
@@ -823,13 +872,19 @@ def _handle_sh_institutions(conn, code, as_of, mode, one):
         prev_totals = {g['inst_type']: {'shares_total': g['shares_total'], 'ratio_total': g['ratio_total'],
                                         'ids': {h['holder_id'] for h in g['holders_detail']}}
                        for g in result_groups}
+    cnt = _row_counts(conn, 'institutional_holdings', code, as_of)
     warnings = ['机构类型不合并；按类型汇总的持股比例为披露口径加总，可能与其他类型重叠']
-    data = {'periods': out, 'latest_period': out[-1]['report_period'] if out else None}
+    if cnt['null']:
+        warnings.append('存在 %d 条公告日缺失的机构持股记录（待核验，不参与可见统计）' % cnt['null'])
+    data = {'periods': out, 'latest_period': out[-1]['report_period'] if out else None,
+            'pending_verification_count': cnt['null']}
     if any_conflict:
         quality, disc, ok = 'conflict', '数据存在差异', True
     elif ok_periods:
         quality = 'ok' if ok_periods == len(out) else 'partial'
         disc, ok = '已披露数据', True
+    elif cnt['null']:
+        quality, disc, ok = 'missing', '待核验', False
     else:
         quality, disc, ok = 'missing', '数据暂不可获取', False
     meta = {'quality': quality, 'disclosure_status': disc, 'warnings': warnings, 'data_coverage': cov}
@@ -1123,6 +1178,8 @@ def _handle_status(conn, code, as_of, mode, one):
     for table in ('raw_records', 'financial_reports', 'adopted_records', 'source_conflicts', 'analysis_snapshots'):
         counts[table] = conn.execute('SELECT COUNT(*) FROM "%s"%s' % (table, params), args).fetchone()[0]
     pending = []
+    pending_counts = {}
+    pending_truncated = False
     pending_specs = (
         ('financial_reports', 'report_period', 'statement_type'),
         ('shareholder_counts', 'stat_date', None),
@@ -1134,24 +1191,45 @@ def _handle_status(conn, code, as_of, mode, one):
         ('share_unlocks', 'unlock_date', 'unlock_type'),
     )
     for table, pcol, ecol in pending_specs:
+        where = _pending_where(table)
+        cnt_sql = 'SELECT COUNT(*) FROM "%s" WHERE %s' % (table, where)
+        cnt_args = []
+        if code:
+            cnt_sql += ' AND code = ?'
+            cnt_args.append(code)
+        total_here = conn.execute(cnt_sql, cnt_args).fetchone()[0]
+        pending_counts[table] = total_here
+        if total_here > 100:
+            pending_truncated = True
         sql = ('SELECT code, "%s" AS period_key, source_id, raw_ref, announce_date, announce_date_status, '
-               'quality_status%s FROM "%s" WHERE announce_date IS NULL' % (
-                   pcol, (', "%s" AS extra' % ecol) if ecol else '', table))
+               'quality_status%s FROM "%s" WHERE %s' % (
+                   pcol, (', "%s" AS extra' % ecol) if ecol else '', table, where))
         pargs = []
         if code:
             sql += ' AND code = ?'
             pargs.append(code)
         sql += ' ORDER BY "%s" DESC LIMIT 100' % pcol
         for row in _query_rows(conn, sql, pargs):
+            if row.get('announce_date') is None:
+                reason = '公告日期缺失'
+            elif row.get('announce_date_status') == 'derived_snapshot':
+                reason = '旧版质押以 stat_date 顶替公告日'
+            else:
+                reason = '旧版机构持股借用公司报告公告日'
             row.update({'table': table, 'disclosure_status': '待核验', 'visibility': 'blocked',
+                        'pending_reason': reason,
                         'warning': '公告日期未核实，未纳入历史时点计算，不作为已披露结论'})
             if table == 'financial_reports':
                 row['report_period'] = row['period_key']
                 row['statement_type'] = row.get('extra')
             pending.append(row)
     pending.sort(key=lambda r: (r.get('period_key') or ''), reverse=True)
-    pending = pending[:200]
-    data = {'sources': sources, 'recent_runs': recent, 'counts': counts, 'pending_verification': pending}
+    if len(pending) > 200:
+        pending_truncated = True
+        pending = pending[:200]
+    data = {'sources': sources, 'recent_runs': recent, 'counts': counts, 'pending_verification': pending,
+            'pending_verification_counts': pending_counts,
+            'pending_verification_truncated': pending_truncated}
     have_data = any(counts.values()) or bool(sources)
     meta = {'quality': 'ok' if have_data else 'missing',
             'disclosure_status': '已披露数据' if have_data else '数据暂不可获取',
@@ -1270,7 +1348,7 @@ def _industry_version():
 
 
 def _db_flow(name, code, as_of, mode, one, query):
-    base_key = (name, code, as_of, mode, query or '', _config_stamp())
+    base_key = (name, code, as_of, mode, query or '', os.path.abspath(store.db_path()), _config_stamp())
     stamp = _db_stamp()
     cached = _cache_lookup(base_key, stamp)
     if cached is not None:

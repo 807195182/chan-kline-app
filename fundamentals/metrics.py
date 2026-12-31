@@ -588,7 +588,7 @@ def _aux_value(ctx, mdef, period):
 def _restated_involved(ctx, mdef, period):
     periods = [period]
     if mdef['avg']:
-        periods.append(prev_period(period))
+        periods.append(avg_base_period(period))
     if mdef['yoy']:
         periods.append(yoy_period(period))
     for st in mdef['stmts']:
