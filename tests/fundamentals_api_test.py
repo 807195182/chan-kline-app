@@ -195,6 +195,48 @@ for path, params, exp in [
     check('参数/路由 %s %s → %d' % (path, params, exp),
           len(sent) == 1 and sent[0][0] == exp and sent[0][1].get('ok') is False)
 
+# 阶段三：指标与风险引擎（真实数据由统一闸门取数计算）
+m = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2026-12-31'})[0]
+mb = {r['metric_key']: r for recs in (m[1].get('data') or {}).get('groups', {}).values() for r in recs}
+check('metrics 返回 5 组 25 项指标', m[0] == 200 and m[1]['ok'] is True
+      and m[1]['data']['period'] == '2026-09-30'
+      and set(m[1]['data']['groups']) == {'profitability', 'growth', 'solvency', 'operation', 'cashflow'}
+      and len(mb) == 25)
+check('metrics net_margin 数值正确', abs((mb['net_margin']['value'] or 0) - 5.0) < 0.01
+      and mb['net_margin']['quality'] == 'ok')
+check('metrics 缺报表指标不填 0', mb['debt_ratio']['value'] is None
+      and mb['debt_ratio']['quality'] == 'missing')
+check('metrics 同比基期缺失 → partial/历史覆盖不足', mb['revenue_yoy']['value'] is None
+      and mb['revenue_yoy']['quality'] == 'partial'
+      and mb['revenue_yoy']['disclosure_status'] == '历史覆盖不足')
+mcov = m[1]['meta']['data_coverage']
+check('metrics meta.data_coverage 六模块分域', set(mcov['by_module']) == {
+      'financial', 'shareholder_count', 'top_shareholders', 'institutional', 'shareholder_events', 'risk_events'}
+      and mcov['coverage_rule_version'] == '1.0' and 'overall' in mcov)
+mg = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2026-12-31', 'group': 'profitability'})[0][1]
+check('metrics group 过滤生效', list(mg['data']['groups']) == ['profitability']
+      and all(r['group'] == 'profitability' for r in mg['data']['groups']['profitability']))
+msk = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2025-06-30', 'mode': 'system_known'})[0]
+check('SK 历史时点无当时已采用输入 → metrics missing',
+      msk[0] == 200 and msk[1]['ok'] is False and msk[1]['meta']['quality'] == 'missing'
+      and msk[1]['meta']['disclosure_status'] == '数据暂不可获取')
+mpi = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2025-06-30'})[0]
+check('PI 历史时点按公告可见期计算', mpi[0] == 200 and mpi[1]['ok'] is True
+      and mpi[1]['data']['period'] == '2023-12-31')
+rrisk = call_api('/api/fund/risks', {'code': '601808', 'as_of': '2026-12-31'})[0]
+rr = rrisk[1]['data']
+check('risks 返回规则版本/评估/跳过清单', rrisk[0] == 200 and rrisk[1]['ok'] is True
+      and rr['rule_version'] and isinstance(rr['findings'], list)
+      and 'findings_total' in rr and rr['evaluated_rules'] >= 1 and 'skipped_rules' in rr)
+rl = call_api('/api/fund/risks', {'code': '601808', 'as_of': '2026-12-31', 'level': 'high'})[0][1]
+check('risks level 过滤生效', rl['data'].get('filter_level') == 'high'
+      and all(f['level'] == 'high' for f in rl['data']['findings']))
+rs = call_api('/api/fund/risks', {'code': '601808', 'as_of': '2025-06-30', 'mode': 'system_known'})[0][1]
+check('SK 历史时点 risks missing', rs['ok'] is False and rs['meta']['quality'] == 'missing')
+ov = call_api('/api/fund/overview', {'code': '601808', 'as_of': '2026-12-31'})[0][1]
+check('overview 已融合指标与风险摘要', 'roe' in ov['data']['summary'] and 'risks' in ov['data']
+      and set(ov['data']['summary_quality']) >= {'gross_margin', 'debt_ratio'})
+
 # 双模式可见性：2024 公告 / 2026 采集与核验
 pi25 = call_api('/api/fund/reports', {'code': '601808', 'as_of': '2025-06-30'})[0]
 sk25 = call_api('/api/fund/reports', {'code': '601808', 'as_of': '2025-06-30', 'mode': 'system_known'})[0]

@@ -13,7 +13,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from fundamentals import normalize, store, timegate  # noqa: E402
+from fundamentals import coverage, metrics, normalize, risks, store, timegate  # noqa: E402
 from fundamentals.sources import registry  # noqa: E402
 
 PASS, FAIL = 0, []
@@ -239,6 +239,203 @@ check('UPDATE>NOTICE 标 is_restated', normalize.normalize_statement(
     'income', dict(row, NOTICE_DATE='2025-08-20'), {'code': '600002', 'source_id': AK_INC, 'source_record_id': 's',
                                                     'provider_key': 'akshare_em', 'raw_ref': 'r', 'data_version': 1})['is_restated'] == 1)
 check('字段覆盖率按关键字段', normalize.field_coverage('income', row) == 1.0)
+
+
+# --- 7. 指标公式表 / 缺失 / 分母零 / 覆盖率 / 行业分位 ---
+def mk_sel(period, stmt, items, status='ok', announce='2025-03-27'):
+    chosen = None
+    if status in ('ok', 'conflict'):
+        chosen = {'items_json': json.dumps(items, ensure_ascii=False),
+                  'raw_ref': 'raw_%s_%s' % (period, stmt), 'source_id': 'akshare_em:x',
+                  'provider_key': 'akshare_em', 'adopted_id': None, 'announce_date': announce}
+    return {'period_key': period, 'group': {'statement_type': stmt}, 'status': status,
+            'chosen': chosen, 'candidates': [chosen] if chosen else [], 'adopted': None,
+            'field_diffs': {}, 'disclosure_status': None if status == 'ok' else '该期未披露',
+            'reason': 'no_data' if status != 'ok' else ''}
+
+
+def near(a, b, tol=1e-3):
+    return a is not None and abs(a - b) <= tol
+
+
+INC_25 = {'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_COST': 600.0, 'OPERATE_PROFIT': 150.0,
+          'NETPROFIT': 90.0, 'PARENT_NETPROFIT': 80.0}
+INC_25Q3 = {'TOTAL_OPERATE_INCOME': 700.0, 'OPERATE_COST': 420.0, 'OPERATE_PROFIT': 100.0,
+            'NETPROFIT': 60.0, 'PARENT_NETPROFIT': 55.0}
+INC_24 = {'TOTAL_OPERATE_INCOME': 900.0, 'OPERATE_COST': 560.0, 'OPERATE_PROFIT': 140.0,
+          'NETPROFIT': 75.0, 'PARENT_NETPROFIT': 70.0}
+BAL_25 = {'TOTAL_ASSETS': 2000.0, 'TOTAL_CURRENT_ASSETS': 800.0, 'TOTAL_CURRENT_LIAB': 400.0,
+          'INVENTORY': 200.0, 'TOTAL_LIABILITIES': 1000.0, 'TOTAL_PARENT_EQUITY': 900.0,
+          'TOTAL_EQUITY': 1000.0, 'FIXED_ASSET': 500.0, 'ACCOUNTS_RECE': 250.0}
+BAL_25Q3 = {'TOTAL_ASSETS': 1800.0, 'TOTAL_CURRENT_ASSETS': 700.0, 'TOTAL_CURRENT_LIAB': 350.0,
+            'INVENTORY': 180.0, 'TOTAL_LIABILITIES': 900.0, 'TOTAL_PARENT_EQUITY': 850.0,
+            'TOTAL_EQUITY': 950.0, 'FIXED_ASSET': 480.0, 'ACCOUNTS_RECE': 220.0}
+BAL_24 = {'TOTAL_ASSETS': 1900.0, 'TOTAL_CURRENT_ASSETS': 760.0, 'TOTAL_CURRENT_LIAB': 380.0,
+          'INVENTORY': 150.0, 'TOTAL_LIABILITIES': 1000.0, 'TOTAL_PARENT_EQUITY': 900.0,
+          'TOTAL_EQUITY': 950.0, 'FIXED_ASSET': 470.0, 'ACCOUNTS_RECE': 200.0}
+CF_25 = {'NETCASH_OPERATE': 120.0, 'CONSTRUCT_LONG_ASSET': 50.0, 'NETCASH_INVEST': -30.0,
+         'NETCASH_FINANCE': -20.0, 'END_CCE': 300.0}
+CF_24 = {'NETCASH_OPERATE': 100.0, 'CONSTRUCT_LONG_ASSET': 40.0, 'NETCASH_INVEST': -20.0,
+         'NETCASH_FINANCE': -10.0, 'END_CCE': 250.0}
+CF_25Q3 = dict(CF_25, NETCASH_OPERATE=70.0)
+SELS = [
+    mk_sel('2025-12-31', 'income', INC_25), mk_sel('2025-12-31', 'balance', BAL_25),
+    mk_sel('2025-12-31', 'cashflow', CF_25),
+    mk_sel('2025-09-30', 'income', INC_25Q3), mk_sel('2025-09-30', 'balance', BAL_25Q3),
+    mk_sel('2025-09-30', 'cashflow', CF_25Q3),
+    mk_sel('2024-12-31', 'income', INC_24), mk_sel('2024-12-31', 'balance', BAL_24),
+    mk_sel('2024-12-31', 'cashflow', CF_24),
+]
+mres = metrics.compute(SELS)
+mrecs = {r['metric_key']: r for recs in mres['groups'].values() for r in recs}
+check('指标公式表 25 项 / 5 组 / 版本号', len(metrics.METRICS) == 25 and len(metrics.formula_table()) == 25
+      and set(metrics.GROUPS) == set(mres['groups']) and mres['formula_version'] == '1.0')
+formula_expect = {
+    'gross_margin': 40.0, 'operating_margin': 15.0, 'net_margin': 9.0, 'parent_net_margin': 8.0,
+    'roe': 9.1429, 'roa': 4.7368, 'debt_ratio': 50.0, 'current_ratio': 2.0, 'quick_ratio': 1.5,
+    'equity_multiplier': 2.0, 'asset_turnover': 0.5263, 'inventory_turnover': 3.1579,
+    'receivable_turnover': 4.2553, 'fixed_asset_turnover': 2.0408, 'ocf_to_net_profit': 1.3333,
+    'ocf_to_revenue': 12.0, 'ocf_to_assets': 6.3158, 'free_cash_flow': 70.0,
+    'revenue_yoy': 11.1111, 'parent_net_profit_yoy': 14.2857, 'net_profit_yoy': 20.0,
+    'total_assets_yoy': 5.2632, 'ocf_yoy': 20.0, 'receivable_yoy': 25.0, 'inventory_yoy': 33.3333,
+}
+bad = {k: (mrecs[k]['value'], v) for k, v in formula_expect.items() if not near(mrecs[k]['value'], v)}
+check('25 项指标公式数值全部正确', not bad and mres['summary']['ok'] == 25, str(bad))
+check('5 年趋势序列与状态（仅 2 个年度期 → 历史覆盖不足）',
+      len(mrecs['gross_margin']['trend_5y']['series']) == 2
+      and mrecs['gross_margin']['trend_5y']['status'] == 'partial')
+check('上期/同比定位正确', mrecs['gross_margin']['prev']['period'] == '2025-09-30'
+      and mrecs['gross_margin']['yoy']['period'] == '2024-12-31'
+      and near(mrecs['gross_margin']['yoy']['value'], 37.7778))
+check('指标记录带脚本血缘输入', any(i['statement'] == 'income' and i['raw_ref'] for i in mrecs['roe']['inputs']))
+
+# 分母为零：null + partial + 不适用，不填 0
+SELS0 = [
+    mk_sel('2025-12-31', 'income', {'TOTAL_OPERATE_INCOME': 0.0, 'OPERATE_COST': 600.0, 'OPERATE_PROFIT': 0.0,
+                                    'NETPROFIT': 0.0, 'PARENT_NETPROFIT': 0.0}),
+    mk_sel('2025-12-31', 'balance', dict(BAL_25, TOTAL_CURRENT_LIAB=0.0)),
+]
+m0 = {r['metric_key']: r for recs in metrics.compute(SELS0)['groups'].values() for r in recs}
+for k in ('gross_margin', 'net_margin', 'current_ratio'):
+    r = m0[k]
+    check('分母为零 %s：null/partial/不适用' % k,
+          r['value'] is None and r['quality'] == 'partial' and '分母为零' in (r['missing_reason'] or '')
+          and r['disclosure_status'] == '已披露数据' and r['applicable'] is False)
+
+# 缺失科目：不填 0，标该期未披露；多源冲突标数据存在差异
+SELS_MISS = [mk_sel('2025-12-31', 'income', {'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_PROFIT': 150.0,
+                                             'NETPROFIT': 90.0, 'PARENT_NETPROFIT': 80.0})]
+mm = {r['metric_key']: r for recs in metrics.compute(SELS_MISS)['groups'].values() for r in recs}
+check('科目缺失 → null/missing/该期未披露',
+      mm['gross_margin']['value'] is None and mm['gross_margin']['quality'] == 'missing'
+      and mm['gross_margin']['disclosure_status'] == '该期未披露'
+      and 'OPERATE_COST' in (mm['gross_margin']['missing_reason'] or ''))
+check('同报表其他指标仍可计算', near(mm['net_margin']['value'], 9.0) and mm['net_margin']['quality'] == 'ok')
+SELS_CF = [mk_sel('2025-12-31', 'income', INC_25, status='conflict')]
+mc = {r['metric_key']: r for recs in metrics.compute(SELS_CF)['groups'].values() for r in recs}
+check('输入冲突 → null/conflict/数据存在差异',
+      mc['net_margin']['value'] is None and mc['net_margin']['quality'] == 'conflict'
+      and mc['net_margin']['disclosure_status'] == '数据存在差异')
+SELS_YOY_MISS = [mk_sel('2025-12-31', 'income', INC_25)]
+my = {r['metric_key']: r for recs in metrics.compute(SELS_YOY_MISS)['groups'].values() for r in recs}
+check('同比基期未采集 → null/partial/历史覆盖不足',
+      my['revenue_yoy']['value'] is None and my['revenue_yoy']['quality'] == 'partial'
+      and my['revenue_yoy']['disclosure_status'] == '历史覆盖不足'
+      and '基期缺失' in (my['revenue_yoy']['missing_reason'] or ''))
+mb = {r['metric_key']: r for recs in metrics.compute([mk_sel('2025-12-31', 'income', INC_25),
+                                                       mk_sel('2025-12-31', 'balance', BAL_25)])['groups'].values()
+      for r in recs}
+check('均值基期缺失 → ROE partial/历史覆盖不足', mb['roe']['value'] is None
+      and mb['roe']['quality'] == 'partial' and mb['roe']['disclosure_status'] == '历史覆盖不足')
+
+# 行业分位（纯函数）：样本充足/不足/缺失
+check('行业分位样本充足（中位秩）', metrics.percentile_rank(50.0, [10, 20, 30, 40, 50]) == (90.0, 5, '已披露数据'))
+check('行业分位样本不足 → null/历史覆盖不足',
+      metrics.percentile_rank(50.0, [10, 20, 30]) == (None, 3, '历史覆盖不足'))
+check('行业分位值缺失 → null/数据暂不可获取',
+      metrics.percentile_rank(None, [10, 20, 30, 40, 50])[0] is None)
+check('单样本指标行业分位标历史覆盖不足', mrecs['gross_margin']['industry_percentile'] is None
+      and mrecs['gross_margin']['industry_status'] == '历史覆盖不足'
+      and mrecs['gross_margin']['industry_sample_size'] == 0)
+
+# 覆盖率（§3.6 财务模块）：分母/分子/未核验/未到期/分母为零
+db2 = os.path.join(TMP, 'cov.db')
+c2 = store.init_db(db2)
+registry.register_all(c2)
+for period, stmt, ann in (('2024-12-31', 'income', '2025-03-27'), ('2025-03-31', 'income', None)):
+    raw = {'REPORT_DATE': period, 'REPORT_TYPE': '年报' if period.endswith('12-31') else '一季报',
+           'NOTICE_DATE': ann, 'UPDATE_DATE': ann or '2026-01-02', 'CURRENCY': 'CNY',
+           'TOTAL_OPERATE_INCOME': 100.0, 'OPERATE_INCOME': 100.0, 'OPERATE_PROFIT': 10.0,
+           'TOTAL_PROFIT': 10.0, 'NETPROFIT': 8.0, 'PARENT_NETPROFIT': 7.0}
+    chash = store.content_hash(raw)
+    rid = store.raw_id_for(AK_INC, 'income', '600009', period, period, ann or '', chash)
+    store.insert_raw_record(c2, {
+        'raw_id': rid, 'source_id': AK_INC, 'provider_key': 'akshare_em', 'dataset': 'income', 'code': '600009',
+        'period_key': period, 'source_record_id': period, 'raw_version': ann or '', 'content_hash': chash,
+        'raw_json': json.dumps(raw), 'fetched_at': '2026-01-01 09:00:00', 'announce_date': ann,
+        'announce_date_status': 'known' if ann else 'missing', 'quality_status': 'ok' if ann else 'partial',
+        'normalize_version': normalize.NORMALIZE_VERSION})
+    normalize.insert_financial_report(c2, normalize.normalize_statement('income', raw, {
+        'code': '600009', 'source_id': AK_INC, 'source_record_id': period, 'provider_key': 'akshare_em',
+        'raw_ref': rid, 'raw_version': ann or '', 'data_version': 1, 'fetched_at': '2026-01-01 09:00:00'}))
+c2.commit()
+cov = coverage.financial_coverage(c2, '600009', '2025-06-30', 'public_information')
+check('覆盖率分母/分子（6/26）', cov['numerator'] == 6 and cov['denominator'] == 26
+      and near(cov['overall'], 0.2308), json.dumps({k: cov[k] for k in ('numerator', 'denominator', 'overall')}))
+check('未核验既不计分子不计分母', cov['excluded_counts']['未核验'] == 6
+      and cov['status_counts']['待核验'] == 6 and cov['excluded_counts']['未到期'] == 16)
+check('覆盖率六类状态分布键齐全', set(cov['status_counts']) == set(coverage.STATUS_LABELS))
+check('覆盖率排除项键齐全', set(cov['excluded_counts']) == set(coverage.EXCLUDED_LABELS))
+cov_sk = coverage.financial_coverage(c2, '600009', '2025-06-30', 'system_known')
+check('SK 覆盖率：未采集/未采用 → 0.0', cov_sk['numerator'] == 0 and near(cov_sk['overall'], 0.0))
+c2.close()
+db3 = os.path.join(TMP, 'empty.db')
+c3 = store.init_db(db3)
+cov0 = coverage.financial_coverage(c3, '600009', '2025-06-30', 'public_information')
+check('无应披露项 → overall=None（不记 0%）', cov0['denominator'] == 0 and cov0['overall'] is None
+      and 'N/A' in cov0['note'])
+c3.close()
+dc = coverage.build_data_coverage(conn, '600002', '2026-12-31', 'public_information', sels=[])
+check('data_coverage 六模块分域结构', set(dc['by_module']) == {k for k, _ in coverage.MODULES}
+      and dc['coverage_rule_version'] == '1.0' and 'financial' in dc['by_module'])
+
+# --- 8. 风险规则引擎（可配置阈值） ---
+cfg_default = risks.load_config()
+ev = risks.evaluate(list(mrecs.values()), cfg_default, period='2025-12-31')
+check('默认规则：命中应收账款增速快于营收 watch',
+      ev['max_level'] == 'watch' and [f['rule_id'] for f in ev['findings']] == ['WC_RECEIVABLE_FASTER_THAN_REVENUE']
+      and ev['findings'][0]['rule_version'] == cfg_default['rule_version']
+      and ev['findings'][0]['calculation'], str([(f['rule_id'], f['level']) for f in ev['findings']]))
+check('规则证据含输入与阈值', ev['findings'][0]['evidence']['value'] == 13.8889
+      and ev['findings'][0]['evidence']['threshold'] == 10.0
+      and ev['findings'][0]['announce_date'])
+import copy
+cfg_custom = copy.deepcopy(cfg_default)
+cfg_custom['rule_version'] = 'test-2.0'
+for rule in cfg_custom['rules']:
+    if rule['rule_id'] == 'SOLV_HIGH_DEBT':
+        rule['thresholds'] = [{'level': 'high', 'value': 40.0}]
+ev2 = risks.evaluate(list(mrecs.values()), cfg_custom, period='2025-12-31')
+solv = [f for f in ev2['findings'] if f['rule_id'] == 'SOLV_HIGH_DEBT']
+check('可配置阈值生效（负债率 50 ≥ 40 → high）与规则版本回显',
+      ev2['rule_version'] == 'test-2.0' and solv and solv[0]['level'] == 'high' and ev2['max_level'] == 'high')
+
+mod = dict(mrecs)
+mod['net_margin'] = dict(mod['net_margin'], value=-5.0)
+mod['ocf_to_net_profit'] = dict(mod['ocf_to_net_profit'], value=0.3)
+ev3 = risks.evaluate(list(mod.values()), cfg_default)
+ids3 = [f['rule_id'] for f in ev3['findings']]
+check('applies_when：亏损时不误报现金流覆盖不足', 'PROFIT_NEGATIVE' in ids3
+      and 'CFO_WEAK_CONVERSION' not in ids3, str(ids3))
+mod2 = dict(mrecs)
+mod2['ocf_to_net_profit'] = dict(mod2['ocf_to_net_profit'], value=None, quality='partial',
+                                 disclosure_status='历史覆盖不足')
+ev4 = risks.evaluate(list(mod2.values()), cfg_default)
+sk4 = {s['rule_id']: s for s in ev4['skipped_rules']}
+check('指标缺失 → 规则进入 skipped 并带六类标签',
+      'CFO_WEAK_CONVERSION' in sk4 and sk4['CFO_WEAK_CONVERSION']['disclosure_status'] == '历史覆盖不足')
+check('缺失不当正常（不产生该规则命中）', all(f['rule_id'] != 'CFO_WEAK_CONVERSION' for f in ev4['findings']))
+
 
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n单元测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))

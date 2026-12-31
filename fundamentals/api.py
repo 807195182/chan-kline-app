@@ -10,12 +10,11 @@ import sqlite3
 import time
 from datetime import datetime
 
-from . import store, timegate
+from . import coverage, metrics, risks, store, timegate
 
 CODE_RE = re.compile(r'^\d{6}$')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 STATEMENTS = ('income', 'balance', 'cashflow')
-COVERAGE_RULE_VERSION = '1.0'
 CACHE_TTL = 60.0
 STALE_TTL = 600.0
 REQUEST_BUDGET = 0.45
@@ -43,8 +42,6 @@ ROUTES = {
 }
 
 PENDING_STAGE = {
-    'metrics': ('阶段三（财务指标与风险引擎）', 'metrics_not_implemented'),
-    'risks': ('阶段三（财务指标与风险引擎）', 'risks_not_implemented'),
     'sh_count': ('阶段四（股东深度分析）', 'shareholders_not_implemented'),
     'sh_top': ('阶段四（股东深度分析）', 'shareholders_not_implemented'),
     'sh_institutions': ('阶段四（股东深度分析）', 'shareholders_not_implemented'),
@@ -197,16 +194,6 @@ def _provenance(sel):
     return m
 
 
-def _coverage(numerator, denominator, status_counts=None, excluded_counts=None, note=None):
-    overall = round(numerator / denominator, 4) if denominator else None
-    return {
-        'overall': overall, 'by_module': {}, 'numerator': numerator, 'denominator': denominator,
-        'status_counts': status_counts or {}, 'excluded_counts': excluded_counts or {},
-        'coverage_rule_version': COVERAGE_RULE_VERSION,
-        **({'note': note} if note else {}),
-    }
-
-
 def _db_stamp():
     p = store.db_path()
     parts = []
@@ -294,7 +281,6 @@ def _handle_reports(conn, code, as_of, mode, one):
     sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
     statements = {st: [] for st in STATEMENTS}
     visible_count = 0
-    status_counts = {}
     any_conflict = False
     for sel in sels:
         st = sel['group'].get('statement_type')
@@ -305,7 +291,6 @@ def _handle_reports(conn, code, as_of, mode, one):
             continue
         if end and period and period > end:
             continue
-        status_counts[sel['status']] = status_counts.get(sel['status'], 0) + 1
         if sel['status'] != 'ok' or not sel.get('chosen'):
             entry = {'report_period': period, 'status': sel['status'], 'quality': sel['status'],
                      'disclosure_status': sel.get('disclosure_status') or '数据暂不可获取',
@@ -328,9 +313,7 @@ def _handle_reports(conn, code, as_of, mode, one):
         })
         visible_count += 1
     data = {'statements': statements}
-    meta = {'data_coverage': _coverage(
-        visible_count, None, status_counts,
-        note='阶段二仅提供可见报表计数；覆盖率分母按 §3.6 在指标/评分阶段计算')}
+    meta = {'data_coverage': coverage.build_data_coverage(conn, code, as_of, mode, sels=sels)}
     if any_conflict:
         meta.update({'quality': 'conflict', 'disclosure_status': '数据存在差异', 'warnings': ['数据存在差异']})
     elif visible_count == 0:
@@ -347,13 +330,17 @@ def _handle_reports(conn, code, as_of, mode, one):
 
 def _handle_overview(conn, code, as_of, mode, one):
     sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
-    ok_sels = [s for s in sels if s.get('chosen') and s['status'] != 'missing']
     company = conn.execute('SELECT * FROM companies WHERE code=?', (code,)).fetchone()
-    data = {'company': dict(company) if company else None, 'latest_period': None, 'summary': {}}
+    cov = coverage.build_data_coverage(conn, code, as_of, mode, sels=sels)
+    data = {'company': dict(company) if company else None, 'latest_period': None,
+            'summary': {}, 'summary_quality': {}, 'risks': {'max_level': None, 'count': 0, 'findings': []}}
     warnings = []
-    if ok_sels:
-        latest = max(s['period_key'] for s in ok_sels)
+    mres, by_key = metrics.metric_values(sels)
+    latest = mres.get('period')
+    any_conflict = any(s['status'] == 'conflict' for s in sels)
+    if latest:
         data['latest_period'] = latest
+        sel_map = {(s['group'].get('statement_type'), s['period_key']): s for s in sels if s['status'] == 'ok'}
         mapping = {'revenue': ('income', 'TOTAL_OPERATE_INCOME'),
                    'net_profit_parent': ('income', 'PARENT_NETPROFIT'),
                    'net_profit': ('income', 'NETPROFIT'),
@@ -362,10 +349,9 @@ def _handle_overview(conn, code, as_of, mode, one):
                    'total_liabilities': ('balance', 'TOTAL_LIABILITIES'),
                    'total_equity': ('balance', 'TOTAL_EQUITY'),
                    'operating_cashflow': ('cashflow', 'NETCASH_OPERATE')}
-        by_key = {(s['group'].get('statement_type'), s['period_key']): s for s in ok_sels}
-        summary = {}
+        summary, summary_quality = {}, {}
         for field, (st, item_key) in mapping.items():
-            sel = by_key.get((st, latest))
+            sel = sel_map.get((st, latest))
             val = None
             if sel and sel.get('chosen'):
                 try:
@@ -373,27 +359,111 @@ def _handle_overview(conn, code, as_of, mode, one):
                 except ValueError:
                     val = None
             summary[field] = val
+            summary_quality[field] = {'quality': 'ok' if val is not None else 'missing',
+                                      'disclosure_status': '已披露数据' if val is not None else '该期未披露'}
             if val is None:
-                warnings.append('%s:未披露或缺失' % field)
+                warnings.append('%s：该期未披露或缺失' % field)
+        for mk in ('gross_margin', 'net_margin', 'roe', 'roa', 'debt_ratio', 'current_ratio'):
+            rec = by_key.get(mk)
+            summary[mk] = rec['value'] if rec else None
+            summary_quality[mk] = {'quality': rec['quality'] if rec else 'missing',
+                                   'disclosure_status': rec['disclosure_status'] if rec else '数据暂不可获取'}
+            if rec and rec['value'] is None:
+                warnings.append('%s：%s' % (mk, rec['missing_reason'] or rec['disclosure_status']))
+        for key, label in (('shareholder_count', '股东人数（阶段四）'),
+                           ('institution_ratio', '机构持股比例（阶段四）'),
+                           ('total_score', '综合评分（阶段六）')):
+            summary[key] = None
+            summary_quality[key] = {'quality': 'missing', 'disclosure_status': '数据暂不可获取'}
+            warnings.append(label + '尚未实现')
         data['summary'] = summary
-        data['summary_quality'] = {}
-        for field, (st, _k) in mapping.items():
-            sel = by_key.get((st, latest))
-            data['summary_quality'][field] = ({
-                'quality': 'conflict' if (sel and sel['status'] == 'conflict') else
-                           ('ok' if (sel and sel['status'] == 'ok') else 'missing'),
-                'disclosure_status': ('数据存在差异' if (sel and sel['status'] == 'conflict') else
-                                      ('已披露数据' if (sel and sel['status'] == 'ok') else '数据暂不可获取')),
-            })
-        warnings.append('评分/风险/股东指标在阶段三至阶段六实现，本响应仅汇总阶段二已入库三表数据')
+        data['summary_quality'] = summary_quality
+        rres = risks.evaluate(list(by_key.values()), period=latest)
+        data['risks'] = {'rule_version': rres['rule_version'], 'max_level': rres['max_level'],
+                         'count': len(rres['findings']), 'findings': rres['findings']}
+        if rres['skipped_rules']:
+            warnings.append('部分风险规则因指标缺失未评估：%d 条' % len(rres['skipped_rules']))
+        if mres['summary']['industry_available'] == 0:
+            warnings.append('行业分位：' + metrics.INDUSTRY_NOTE)
+        if any_conflict:
+            warnings.insert(0, '数据存在差异：冲突字段已排除出指标计算')
+        meta = {'quality': 'conflict' if any_conflict else 'partial',
+                'disclosure_status': '数据存在差异' if any_conflict else '已披露数据',
+                'warnings': warnings, 'data_coverage': cov}
+        return _envelope(code, as_of, mode, data, meta, ok=True), 200
+    warnings.append('数据暂不可获取：截至 as_of 无可见财务数据')
+    meta = {'quality': 'missing', 'disclosure_status': '数据暂不可获取',
+            'warnings': warnings, 'data_coverage': cov}
+    return _envelope(code, as_of, mode, data, meta, ok=False, error='无可见财务数据'), 200
+
+
+def _handle_metrics(conn, code, as_of, mode, one):
+    group = _opt_enum(one, 'group', metrics.GROUPS)
+    sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
+    res = metrics.compute(sels, group=group)
+    cov = coverage.build_data_coverage(conn, code, as_of, mode, sels=sels)
+    any_conflict = any(s['status'] == 'conflict' for s in sels)
+    if res['period'] is None:
+        meta = {'quality': 'missing', 'disclosure_status': '数据暂不可获取',
+                'warnings': ['截至 as_of 无可计算财务数据'], 'data_coverage': cov}
+        return _envelope(code, as_of, mode, res, meta, ok=False, error='无可见财务数据'), 200
+    summ = res['summary']
+    warnings, labels = [], {}
+    for recs in res['groups'].values():
+        for r in recs:
+            if r['quality'] != 'ok':
+                labels.setdefault(r['disclosure_status'], []).append(r['metric_key'])
+    for lab, keys in labels.items():
+        warnings.append('%s：%d 项指标（如 %s）' % (lab, len(keys), keys[0]))
+    if summ['industry_available'] == 0:
+        warnings.append('行业分位：' + metrics.INDUSTRY_NOTE)
+    if any_conflict:
+        warnings.insert(0, '数据存在差异：冲突字段已排除出指标计算')
+    computable = summ['ok'] + summ['partial']
+    if any_conflict:
+        quality, disc = 'conflict', '数据存在差异'
+    elif summ['ok'] == summ['total']:
+        quality, disc = 'ok', '已披露数据'
+    elif computable > 0:
+        quality, disc = 'partial', '已披露数据'
     else:
-        warnings.append('数据暂不可获取：截至 as_of 无可见财务数据')
-    meta = {'quality': 'partial' if ok_sels else 'missing',
-            'disclosure_status': '已披露数据' if ok_sels else '数据暂不可获取',
-            'warnings': warnings}
-    if any(s['status'] == 'conflict' for s in ok_sels):
-        meta.update({'quality': 'conflict', 'disclosure_status': '数据存在差异'})
-    return _envelope(code, as_of, mode, data, meta, ok=bool(ok_sels)), 200
+        quality, disc = 'missing', (next(iter(labels)) if labels else '数据暂不可获取')
+    meta = {'quality': quality, 'disclosure_status': disc, 'warnings': warnings, 'data_coverage': cov}
+    ok = computable > 0
+    return _envelope(code, as_of, mode, res, meta, ok=ok, error=None if ok else '所有指标均不可计算'), 200
+
+
+def _handle_risks(conn, code, as_of, mode, one):
+    level = _opt_enum(one, 'level', ('normal', 'watch', 'medium', 'high'))
+    sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
+    cov = coverage.build_data_coverage(conn, code, as_of, mode, sels=sels)
+    mres, by_key = metrics.metric_values(sels)
+    cfg = risks.load_config()
+    if not mres.get('period') or not by_key:
+        data = {'period': None, 'rule_version': cfg['rule_version'], 'max_level': None,
+                'findings': [], 'findings_total': 0, 'evaluated_rules': 0,
+                'skipped_rules': [], 'rules_total': len(cfg['rules'])}
+        meta = {'quality': 'missing', 'disclosure_status': '数据暂不可获取',
+                'warnings': ['截至 as_of 无可评估财务数据'], 'data_coverage': cov}
+        return _envelope(code, as_of, mode, data, meta, ok=False, error='无可见财务数据'), 200
+    res = risks.evaluate(list(by_key.values()), cfg, period=mres['period'])
+    all_findings = res['findings']
+    res['findings_total'] = len(all_findings)
+    warnings = []
+    any_conflict = any(s['status'] == 'conflict' for s in sels)
+    if level:
+        res['findings'] = [f for f in all_findings if f['level'] == level]
+        res['filter_level'] = level
+    if res['skipped_rules']:
+        warnings.append('部分规则因指标缺失未评估：%d 条' % len(res['skipped_rules']))
+    if any_conflict:
+        warnings.append('数据存在差异：存在多源冲突记录，相关字段未参与规则评估')
+    if not all_findings:
+        warnings.append('规则评估未触发风险事项')
+    meta = {'quality': 'conflict' if any_conflict else 'ok',
+            'disclosure_status': '数据存在差异' if any_conflict else '已披露数据',
+            'warnings': warnings, 'data_coverage': cov}
+    return _envelope(code, as_of, mode, res, meta, ok=True), 200
 
 
 def _handle_status(conn, code, as_of, mode, one):
@@ -482,6 +552,10 @@ def _execute(conn, name, code, as_of, mode, one):
         return _handle_reports(conn, code, as_of, mode, one)
     if name == 'overview':
         return _handle_overview(conn, code, as_of, mode, one)
+    if name == 'metrics':
+        return _handle_metrics(conn, code, as_of, mode, one)
+    if name == 'risks':
+        return _handle_risks(conn, code, as_of, mode, one)
     if name == 'status':
         return _handle_status(conn, code, as_of, mode, one)
     raise _BadRequest('未知端点')
