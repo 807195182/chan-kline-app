@@ -1,0 +1,33 @@
+{
+  "rule_version": "link-v1.0",
+  "note": "阶段六基本面×技术面联动研究面板规则（只读引用，不覆盖缠论信号；bar_end 之后 K 线不得参与）。",
+  "research_only": true,
+  "does_not_override_chan_signals": true,
+  "fundamental": {
+    "profit_bull": 0.6,
+    "profit_bear": 0.35,
+    "growth_bull": 0.6,
+    "growth_bear": 0.35,
+    "cash_bull": 0.6,
+    "cash_bear": 0.3,
+    "leverage_safe": 45.0,
+    "leverage_risk": 65.0
+  },
+  "technical": {
+    "ret_60_bull": 5.0,
+    "ret_60_bear": -5.0,
+    "range_pos_bull": 0.6,
+    "range_pos_bear": 0.4
+  },
+  "agreement": {
+    "positive+up": {"status": "consistent", "label": "同向偏强", "note": "基本面改善与技术面走强一致，仅研究参考"},
+    "negative+down": {"status": "consistent", "label": "同向偏弱", "note": "基本面走弱与技术面偏弱一致，仅研究参考"},
+    "positive+down": {"status": "divergent", "label": "基本面与技术面背离", "note": "基本面改善但技术面偏弱，可能是估值/情绪或周期预期差，需等待结构确认"},
+    "negative+up": {"status": "divergent", "label": "技术面与基本面背离", "note": "技术面强于基本面，警惕资金/主题驱动，不构成买卖依据"},
+    "neutral+up": {"status": "mixed", "label": "中性偏强", "note": "基本面信号中性，技术面偏强"},
+    "neutral+down": {"status": "mixed", "label": "中性偏弱", "note": "基本面信号中性，技术面偏弱"},
+    "positive+sideways": {"status": "mixed", "label": "基本面偏强、技术面震荡", "note": "等待技术结构选择方向"},
+    "negative+sideways": {"status": "mixed", "label": "基本面偏弱、技术面震荡", "note": "等待技术结构选择方向"},
+    "neutral+sideways": {"status": "mixed", "label": "双向中性", "note": "无明确一致性或背离结论"}
+  }
+}

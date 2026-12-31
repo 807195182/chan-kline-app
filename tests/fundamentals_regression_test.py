@@ -112,10 +112,11 @@ r = run([PY, '-m', 'py_compile', 'server.py', 'fundamentals/store.py', 'fundamen
          'fundamentals/normalize.py', 'fundamentals/api.py', 'fundamentals/collect.py',
          'fundamentals/sources/base.py', 'fundamentals/sources/registry.py', 'fundamentals/sources/akshare_em.py',
          'fundamentals/sources/cninfo.py', 'fundamentals/sources/baostock.py',
-         'fundamentals/conflicts.py', 'fundamentals/valuation.py'])
+         'fundamentals/conflicts.py', 'fundamentals/valuation.py',
+         'fundamentals/score.py', 'fundamentals/link.py'])
 check('python 语法检查', r.returncode == 0, r.stderr.strip()[:100])
 r = run(['node', '--check', 'app.js', 'chan.js', 'tests/chan.test.js', 'strategy.js', 'notify_scan.js',
-         'boot.js', 'sw.js'])
+         'boot.js', 'sw.js', 'fundamentals/chan_eval.js'])
 check('node --check 既有脚本', r.returncode == 0, r.stderr.strip()[:100])
 
 # 6) 既有基线命令不回退
@@ -129,6 +130,7 @@ BASE_CMDS = [
     ('fundamentals unit 149', [PY, 'tests/fundamentals_unit_test.py'], '单元测试：149 通过，0 失败'),
     ('fundamentals api 125', [PY, 'tests/fundamentals_api_test.py'], 'API/异常隔离测试：125 通过，0 失败'),
     ('fundamentals valuation 51', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：51 通过，0 失败'),
+    ('fundamentals stage6 30', [PY, 'tests/fundamentals_stage6_test.py'], '阶段六测试：30 通过，0 失败'),
 ]
 for name, cmd, needle in BASE_CMDS:
     try:

@@ -10,7 +10,7 @@ import sqlite3
 import time
 from datetime import date, datetime, timedelta
 
-from . import coverage, industry, metrics, normalize, risks, store, timegate, valuation
+from . import coverage, industry, link, metrics, normalize, risks, score, store, timegate, valuation
 
 CODE_RE = re.compile(r'^\d{6}$')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -43,8 +43,6 @@ ROUTES = {
 
 PENDING_STAGE = {
     'industry': ('阶段四（行业横向比较）', 'industry_not_implemented'),
-    'score': ('阶段六（综合评分）', 'score_not_implemented'),
-    'link': ('阶段六（技术面联动）', 'link_not_implemented'),
     'report': ('阶段七（前端集成与研究报告）', 'report_not_implemented'),
 }
 
@@ -439,9 +437,18 @@ def _handle_overview(conn, code, as_of, mode, one):
             summary['institution_ratio'] = None
             summary_quality['institution_ratio'] = {'quality': 'missing', 'disclosure_status': '数据暂不可获取'}
             warnings.append('机构持股：截至 as_of 无可见已核验数据')
-        summary['total_score'] = None
-        summary_quality['total_score'] = {'quality': 'missing', 'disclosure_status': '数据暂不可获取'}
-        warnings.append('综合评分（阶段六）尚未实现')
+        sres = score.compute_score(conn, code, as_of, mode)
+        summary['total_score'] = sres.get('total_score')
+        summary['total_score_status'] = sres.get('total_score_status')
+        summary_quality['total_score'] = {
+            'quality': 'ok' if sres.get('total_score') is not None else 'partial',
+            'disclosure_status': sres.get('disclosure_status') or '数据不足',
+            'rule_version': sres.get('rule_version'),
+            'coverage_rule_version': sres.get('coverage_rule_version'),
+            'note': '分项、权重、原始指标与覆盖率见 /api/fund/score；不独输出总分',
+        }
+        if sres.get('total_score') is None:
+            warnings.append('综合评分：数据不足或存在未决冲突，按 §3.6 不输出总分')
         data['summary'] = summary
         data['summary_quality'] = summary_quality
         rres = risks.evaluate(list(by_key.values()), period=latest)
@@ -1294,6 +1301,53 @@ def _handle_valuation(conn, code, as_of, mode, one):
     return _envelope(code, as_of, mode, res, meta, ok=ok), 200
 
 
+def _handle_score(conn, code, as_of, mode, one):
+    """阶段六综合评分：必须同时返回分项、权重、原始指标与覆盖率，不独输出总分。"""
+    res = score.compute_score(conn, code, as_of, mode)
+    dq = res.get('data_quality') or {}
+    meta = {
+        'source_id': score.SOURCE_ID,
+        'formula_version': res.get('formula_version') or score.FORMULA_VERSION,
+        'rule_version': res.get('rule_version'),
+        'coverage_rule_version': res.get('coverage_rule_version'),
+        'quality': dq.get('quality') or 'partial',
+        'disclosure_status': res.get('disclosure_status') or '数据不足',
+        'data_coverage': res.get('data_coverage'),
+        'warnings': res.get('warnings') or [],
+        'reference_only': res.get('total_score') is None,
+    }
+    return _envelope(code, as_of, mode, res, meta, ok=res.get('total_score') is not None), 200
+
+
+def _handle_link(conn, code, as_of, mode, one):
+    """阶段六联动研究面板：基本面 as_of/mode、技术面 bar_end 双时点隔离；仅研究信息。"""
+    period = _param(one, 'period') or '4'
+    fq = _param(one, 'fq') or '1'
+    bar_end = _param(one, 'bar_end') or as_of
+    market = _param(one, 'market') or '1'
+    use_chan = (_param(one, 'chan') or '1') != '0'
+    res = link.build_link(conn, code, as_of, mode, period, fq, bar_end,
+                          market=market, use_chan=use_chan)
+    dq = res.get('data_quality') or {}
+    tech = res.get('technical') or {}
+    meta = {
+        'source_id': link.SOURCE_ID,
+        'formula_version': res.get('formula_version') or link.FORMULA_VERSION,
+        'rule_version': res.get('rule_version'),
+        'score_rule_version': res.get('score_rule_version'),
+        'coverage_rule_version': res.get('coverage_rule_version'),
+        'quality': dq.get('quality') or 'partial',
+        'disclosure_status': dq.get('disclosure_status') or '数据不足',
+        'data_coverage': (res.get('fundamental') or {}).get('data_coverage'),
+        'warnings': res.get('warnings') or [],
+        'bar_end': bar_end, 'period': period, 'fq': fq, 'market': market,
+        'research_only': True, 'does_not_override_chan_signals': True,
+        'technical_available': bool(tech.get('available')),
+    }
+    ok = (res.get('agreement') or {}).get('status') != 'insufficient' and bool(tech.get('available'))
+    return _envelope(code, as_of, mode, res, meta, ok=ok), 200
+
+
 def _pending_endpoint(name, code, as_of, mode):
     stage, warn = PENDING_STAGE[name]
     return _envelope(code, as_of, mode, {}, {
@@ -1325,13 +1379,14 @@ def _dispatch(path, one, u):
         period = _param(one, 'period') or '4'
         if not re.match(r'^\d{1,2}$', period):
             raise _BadRequest('period 取值非法')
-        bar_end = _param(one, 'bar_end')
-        if bar_end:
-            if not _valid_date(bar_end):
-                raise _BadRequest('bar_end 必须为合法日期 YYYY-MM-DD')
-            if bar_end > as_of:
-                raise _BadRequest('bar_end 不能晚于 as_of')
+        bar_end = _param(one, 'bar_end') or as_of
+        if not _valid_date(bar_end):
+            raise _BadRequest('bar_end 必须为合法日期 YYYY-MM-DD')
+        if bar_end > as_of:
+            raise _BadRequest('bar_end 不能晚于 as_of')
+        _opt_enum(one, 'market', ('0', '1'), default='1')
         _opt_enum(one, 'fq', ('0', '1', '2'))
+        _opt_enum(one, 'chan', ('0', '1'), default='1')
     if name == 'sh_profile':
         holder_id = _param(one, 'holder_id')
         if not holder_id:
@@ -1378,12 +1433,18 @@ def _execute(conn, name, code, as_of, mode, one):
         return _handle_forecast(conn, code, as_of, mode, one)
     if name == 'valuation':
         return _handle_valuation(conn, code, as_of, mode, one)
+    if name == 'score':
+        return _handle_score(conn, code, as_of, mode, one)
+    if name == 'link':
+        return _handle_link(conn, code, as_of, mode, one)
     raise _BadRequest('未知端点')
 
 
 def _config_stamp():
-    parts = [metrics.FORMULA_VERSION, valuation.FORMULA_VERSION]
-    for p in (risks.config_path(), industry.config_path(), valuation.config_path()):
+    parts = [metrics.FORMULA_VERSION, valuation.FORMULA_VERSION,
+             score.FORMULA_VERSION, link.FORMULA_VERSION]
+    for p in (risks.config_path(), industry.config_path(), valuation.config_path(),
+              score.config_path(), link.config_path()):
         try:
             parts.append(os.stat(p).st_mtime_ns)
         except OSError:
@@ -1427,7 +1488,9 @@ def _db_flow(name, code, as_of, mode, one, query):
                 code, as_of, mode, params=params, raw_ids=raw_ids, adopted_ids=adopted_ids,
                 rule_version=_rule_version(), coverage_rule_version=coverage.COVERAGE_RULE_VERSION,
                 formula_version=metrics.FORMULA_VERSION + (
-                    '+' + valuation.FORMULA_VERSION if name in ('forecast', 'valuation') else ''),
+                    '+' + valuation.FORMULA_VERSION if name in ('forecast', 'valuation') else '') + (
+                    '+' + score.FORMULA_VERSION if name in ('score', 'overview') else '') + (
+                    '+' + link.FORMULA_VERSION if name == 'link' else ''),
                 industry_version=_industry_version())
     except _DbMissing:
         return _stale_or_503(base_key, missing=True)
