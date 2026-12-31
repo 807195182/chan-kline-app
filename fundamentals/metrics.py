@@ -585,6 +585,20 @@ def _aux_value(ctx, mdef, period):
     return rec
 
 
+def _restated_involved(ctx, mdef, period):
+    periods = [period]
+    if mdef['avg']:
+        periods.append(prev_period(period))
+    if mdef['yoy']:
+        periods.append(yoy_period(period))
+    for st in mdef['stmts']:
+        for p in periods:
+            sel = ctx.sel(p, st)
+            if sel and sel.get('restated_after_as_of'):
+                return True
+    return False
+
+
 def compute(sels, group=None, period=None):
     """计算指标集；返回 {period, formula_version, groups, summary}。"""
     ctx = Context(sels)
@@ -592,8 +606,9 @@ def compute(sels, group=None, period=None):
     groups = {group: []} if group else {g: [] for g in GROUPS}
     if period is None:
         return {'period': None, 'formula_version': FORMULA_VERSION, 'groups': groups,
+                'restated_after_as_of': False,
                 'summary': {'total': 0, 'ok': 0, 'partial': 0, 'missing': 0, 'conflict': 0,
-                            'industry_available': 0}}
+                            'restated': 0, 'industry_available': 0}}
     fy_periods = sorted([p for p in ctx.periods if p[5:10] == '12-31'], reverse=True)[:5]
     counts = {'ok': 0, 'partial': 0, 'missing': 0, 'conflict': 0}
     records = []
@@ -629,13 +644,21 @@ def compute(sels, group=None, period=None):
             'industry_note': INDUSTRY_NOTE,
             'inputs': _inputs(ctx, mdef, period),
         }
-        counts[cur['quality']] = counts.get(cur['quality'], 0) + 1
+        rec['restated_after_as_of'] = _restated_involved(ctx, mdef, period)
+        rec['warnings'] = []
+        if rec['restated_after_as_of']:
+            if rec['quality'] == 'ok':
+                rec['quality'] = 'partial'
+            rec['warnings'].append('更新日晚于 as_of（重述数据），数值可能包含后续重述')
+        counts[rec['quality']] = counts.get(rec['quality'], 0) + 1
         groups[mdef['group']].append(rec)
         records.append(rec)
     return {
         'period': period, 'formula_version': FORMULA_VERSION, 'groups': groups,
+        'restated_after_as_of': any(r['restated_after_as_of'] for r in records),
         'summary': {'total': len(records), 'ok': counts['ok'], 'partial': counts['partial'],
                     'missing': counts['missing'], 'conflict': counts['conflict'],
+                    'restated': sum(1 for r in records if r['restated_after_as_of']),
                     'industry_available': sum(1 for r in records if r['industry_percentile'] is not None)},
     }
 

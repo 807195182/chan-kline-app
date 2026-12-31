@@ -52,6 +52,28 @@ def _table(name, cols, pk=None, unique=None):
     return 'CREATE TABLE IF NOT EXISTS "%s" (\n    %s\n);' % (name, ',\n    '.join(parts))
 
 
+ADOPTED_UNIQUE = 'code, dataset, period_key, as_of, adoption_rule_version, chosen_raw_ref'
+_ADOPTED_COLS = [
+    '"adopted_id" TEXT PRIMARY KEY',
+    '"code" TEXT NOT NULL',
+    '"dataset" TEXT NOT NULL',
+    '"period_key" TEXT NOT NULL',
+    '"as_of" TEXT NOT NULL',
+    '"adoption_rule_version" TEXT NOT NULL',
+    '"chosen_raw_ref" TEXT NOT NULL',
+    '"chosen_fact_pk" TEXT',
+    '"candidate_raw_refs_json" TEXT',
+    '"authority_ref" TEXT',
+    '"adoption_basis" TEXT NOT NULL',
+    '"confidence" REAL',
+    '"status" TEXT NOT NULL',
+    '"adopted_by" TEXT',
+    '"adopted_at" TEXT NOT NULL',
+    '"announce_date" TEXT',
+    '"valid_from" TEXT',
+    '"valid_to" TEXT',
+]
+
 SCHEMA = '\n'.join([
     # 1 raw_records：原始落地，只追加
     _table('raw_records', [
@@ -345,27 +367,8 @@ SCHEMA = '\n'.join([
         '"quality_status" TEXT NOT NULL DEFAULT \'ok\'',
         '"disclosure_status" TEXT',
     ]),
-    # 21 adopted_records：核验采用记录，只追加
-    _table('adopted_records', [
-        '"adopted_id" TEXT PRIMARY KEY',
-        '"code" TEXT NOT NULL',
-        '"dataset" TEXT NOT NULL',
-        '"period_key" TEXT NOT NULL',
-        '"as_of" TEXT NOT NULL',
-        '"adoption_rule_version" TEXT NOT NULL',
-        '"chosen_raw_ref" TEXT NOT NULL',
-        '"chosen_fact_pk" TEXT',
-        '"candidate_raw_refs_json" TEXT',
-        '"authority_ref" TEXT',
-        '"adoption_basis" TEXT NOT NULL',
-        '"confidence" REAL',
-        '"status" TEXT NOT NULL',
-        '"adopted_by" TEXT',
-        '"adopted_at" TEXT NOT NULL',
-        '"announce_date" TEXT',
-        '"valid_from" TEXT',
-        '"valid_to" TEXT',
-    ], unique='code, dataset, period_key, as_of, adoption_rule_version'),
+    # 21 adopted_records：核验采用记录，只追加（同一业务键下不同 chosen_raw_ref 追加新行）
+    _table('adopted_records', _ADOPTED_COLS, unique=ADOPTED_UNIQUE),
     # 22 analysis_snapshots
     _table('analysis_snapshots', [
         '"snapshot_id" TEXT PRIMARY KEY',
@@ -470,8 +473,21 @@ def _pk_columns(conn, t):
     return [r[1] for r in sorted((r for r in info if r[5] > 0), key=lambda r: r[5])]
 
 
+def _unique_indexes(conn, t):
+    """返回表的唯一索引列集合（含表级 UNIQUE 与 CREATE UNIQUE INDEX）。"""
+    out = []
+    for idx in conn.execute('PRAGMA index_list("%s")' % t).fetchall():
+        if not idx[2]:
+            continue
+        cols = [r[2] for r in sorted(conn.execute('PRAGMA index_info("%s")' % idx[1]).fetchall(),
+                                     key=lambda r: r[0]) if r[2]]
+        if cols:
+            out.append((idx[1], cols))
+    return out
+
+
 def _ensure_triggers(conn):
-    """除 MUTABLE_TABLES 外的全部表加只追加触发器；BEFORE INSERT 幂等忽略同主键，挡住 REPLACE 改写。"""
+    """除 MUTABLE_TABLES 外的全部表加只追加触发器；BEFORE INSERT 覆盖主键与唯一键，挡住 REPLACE 改写。"""
     for t in _append_only_tables(conn):
         conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_update BEFORE UPDATE ON "%s" '
                      "BEGIN SELECT RAISE(ABORT, '%s is append-only'); END" % (t, t, t))
@@ -483,6 +499,13 @@ def _ensure_triggers(conn):
             conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_replace BEFORE INSERT ON "%s" '
                          'WHEN EXISTS (SELECT 1 FROM "%s" WHERE %s) BEGIN SELECT RAISE(IGNORE); END'
                          % (t, t, t, cond))
+        for i, (_iname, cols) in enumerate(_unique_indexes(conn, t)):
+            if set(cols) == set(pk):
+                continue
+            cond = ' AND '.join('"%s" IS NEW."%s"' % (c, c) for c in cols)
+            conn.execute('CREATE TRIGGER IF NOT EXISTS trg_%s_no_replace_u%d BEFORE INSERT ON "%s" '
+                         'WHEN EXISTS (SELECT 1 FROM "%s" WHERE %s) BEGIN SELECT RAISE(IGNORE); END'
+                         % (t, i, t, t, cond))
 
 
 def db_path(path=None):
@@ -514,10 +537,33 @@ def connect(path=None, readonly=False):
     return conn
 
 
+def _migrate_adopted_unique(conn):
+    """旧库 adopted_records 唯一键不含 chosen_raw_ref 时重建表（保留全部历史行），支持同日换值追加采用。"""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='adopted_records'").fetchone()
+    if not row or not row['sql']:
+        return
+    uniq_new = 'UNIQUE (%s)' % ', '.join('"%s"' % c.strip() for c in ADOPTED_UNIQUE.split(','))
+    if uniq_new in row['sql']:
+        return
+    for trg in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='adopted_records'").fetchall():
+        conn.execute('DROP TRIGGER IF EXISTS "%s"' % trg['name'])
+    cols = [c.strip().strip('"') for c in (
+        'adopted_id, code, dataset, period_key, as_of, adoption_rule_version, chosen_raw_ref, chosen_fact_pk, '
+        'candidate_raw_refs_json, authority_ref, adoption_basis, confidence, status, adopted_by, adopted_at, '
+        'announce_date, valid_from, valid_to').split(',')]
+    collist = ', '.join('"%s"' % c for c in cols)
+    conn.execute('ALTER TABLE adopted_records RENAME TO adopted_records_old')
+    conn.execute(_table('adopted_records', _ADOPTED_COLS, unique=ADOPTED_UNIQUE))
+    conn.execute('INSERT INTO adopted_records (%s) SELECT %s FROM adopted_records_old' % (collist, collist))
+    conn.execute('DROP TABLE adopted_records_old')
+    conn.commit()
+
+
 def init_db(path=None):
     conn = connect(path, readonly=False)
     conn.executescript(SCHEMA)
     conn.executescript(INDEXES)
+    _migrate_adopted_unique(conn)
     _ensure_triggers(conn)
     conn.commit()
     return conn
@@ -594,11 +640,12 @@ def insert_raw_record(conn, rec):
 
 
 def insert_adopted(conn, rec):
-    """追加式采用指针；同业务键（code,dataset,period_key,as_of,rule_version）已存在则幂等忽略。"""
+    """追加式采用指针；同业务键且同 chosen_raw_ref 才幂等忽略，同日换值/换来源追加新采用记录。"""
     old = conn.execute(
         'SELECT adopted_id FROM adopted_records WHERE code=? AND dataset=? AND period_key=? AND as_of=? '
-        'AND adoption_rule_version=?',
-        (rec['code'], rec['dataset'], rec['period_key'], rec['as_of'], rec['adoption_rule_version'])).fetchone()
+        'AND adoption_rule_version=? AND chosen_raw_ref=?',
+        (rec['code'], rec['dataset'], rec['period_key'], rec['as_of'], rec['adoption_rule_version'],
+         rec['chosen_raw_ref'])).fetchone()
     if old:
         return old['adopted_id'], False
     conn.execute(
@@ -613,14 +660,47 @@ def insert_adopted(conn, rec):
     return rec['adopted_id'], True
 
 
+_CONFLICT_KEY_SQL = ("code IS ? AND dataset=? AND period_key IS ? AND raw_id_a IS ? AND raw_id_b IS ? "
+                     "AND conflict_type=?")
+
+
+def _conflict_key(rec):
+    return (rec.get('code'), rec['dataset'], rec.get('period_key'), rec.get('raw_id_a'), rec.get('raw_id_b'),
+            rec['conflict_type'])
+
+
+def latest_conflicts(conn, code=None, dataset=None, period_key=None, resolution_status=None):
+    """每个冲突键只取最新一条（按 created_at, rowid），可按 code/dataset/period/状态过滤。"""
+    sql = ('SELECT c.* FROM source_conflicts c WHERE NOT EXISTS ('
+           'SELECT 1 FROM source_conflicts n WHERE n.code IS c.code AND n.dataset=c.dataset '
+           'AND n.period_key IS c.period_key AND n.raw_id_a IS c.raw_id_a AND n.raw_id_b IS c.raw_id_b '
+           'AND n.conflict_type=c.conflict_type AND (n.created_at > c.created_at '
+           'OR (n.created_at = c.created_at AND n.rowid > c.rowid)))')
+    params = []
+    if code is not None:
+        sql += ' AND c.code=?'
+        params.append(code)
+    if dataset is not None:
+        sql += ' AND c.dataset=?'
+        params.append(dataset)
+    if period_key is not None:
+        sql += ' AND c.period_key=?'
+        params.append(period_key)
+    if resolution_status is not None:
+        sql += ' AND c.resolution_status=?'
+        params.append(resolution_status)
+    sql += ' ORDER BY c.created_at, c.rowid'
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
 def record_conflict(conn, rec):
-    """写入多源冲突台账（同冲突键幂等）。返回 conflict_id。"""
+    """写入多源冲突台账（同冲突键同处置状态幂等；不同处置状态追加新行，保留全部历史）。返回 conflict_id。"""
+    key = _conflict_key(rec)
     old = conn.execute(
-        'SELECT conflict_id FROM source_conflicts WHERE code IS ? AND dataset=? AND period_key IS ? '
-        'AND raw_id_a=? AND raw_id_b=? AND conflict_type=?',
-        (rec.get('code'), rec['dataset'], rec.get('period_key'), rec.get('raw_id_a'), rec.get('raw_id_b'),
-         rec['conflict_type'])).fetchone()
-    if old:
+        'SELECT conflict_id, resolution_status FROM source_conflicts WHERE ' + _CONFLICT_KEY_SQL +
+        ' ORDER BY created_at DESC, rowid DESC LIMIT 1', key).fetchone()
+    status = rec.get('resolution_status', 'open')
+    if old and old['resolution_status'] == status:
         return old['conflict_id']
     cid = new_id('conf')
     conn.execute(
@@ -631,6 +711,27 @@ def record_conflict(conn, rec):
         (cid, rec.get('code'), rec['dataset'], rec.get('period_key'), rec.get('raw_id_a'), rec.get('raw_id_b'),
          rec.get('provider_a'), rec.get('provider_b'), rec.get('source_id_a'), rec.get('source_id_b'),
          rec.get('source_record_id_a'), rec.get('source_record_id_b'), rec.get('field_diffs_json'),
-         rec['conflict_type'], rec.get('resolution_status', 'open'), rec.get('authority_ref'),
+         rec['conflict_type'], status, rec.get('authority_ref'),
          rec.get('adopted_id'), rec.get('verified_by'), rec.get('verified_at'), now_iso()))
     return cid
+
+
+def resolve_conflict(conn, conflict_id, resolution_status, authority_ref=None, adopted_id=None,
+                     verified_by=None, verified_at=None):
+    """冲突处置：按 conflict_id 复制原冲突并追加一条带新 resolution_status 的台账行。"""
+    if resolution_status not in ('open', 'manual_confirmed', 'resolved_by_authority'):
+        raise ValueError('resolution_status 非法：%s' % resolution_status)
+    old = conn.execute('SELECT * FROM source_conflicts WHERE conflict_id=?', (conflict_id,)).fetchone()
+    if not old:
+        raise ValueError('conflict_id 不存在：%s' % conflict_id)
+    d = dict(old)
+    return record_conflict(conn, {
+        'code': d.get('code'), 'dataset': d['dataset'], 'period_key': d.get('period_key'),
+        'raw_id_a': d.get('raw_id_a'), 'raw_id_b': d.get('raw_id_b'), 'provider_a': d.get('provider_a'),
+        'provider_b': d.get('provider_b'), 'source_id_a': d.get('source_id_a'), 'source_id_b': d.get('source_id_b'),
+        'source_record_id_a': d.get('source_record_id_a'), 'source_record_id_b': d.get('source_record_id_b'),
+        'field_diffs_json': d.get('field_diffs_json'), 'conflict_type': d['conflict_type'],
+        'resolution_status': resolution_status, 'authority_ref': authority_ref or d.get('authority_ref'),
+        'adopted_id': adopted_id or d.get('adopted_id'), 'verified_by': verified_by or d.get('verified_by'),
+        'verified_at': verified_at or now_iso(),
+    })

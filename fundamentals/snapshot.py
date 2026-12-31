@@ -5,13 +5,17 @@
 """
 import argparse
 import json
+import os
 import sys
 
 from . import coverage, industry, metrics, risks, store, timegate
 
 
 def generate(code, as_of, mode=timegate.DEFAULT_MODE, db_path=None, params=None):
-    conn = store.connect(db_path)
+    p = store.db_path(db_path)
+    if not os.path.exists(p):
+        raise RuntimeError('数据库不存在：%s' % p)
+    conn = store.connect(p)
     try:
         sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
         mres, by_key = metrics.metric_values(sels)

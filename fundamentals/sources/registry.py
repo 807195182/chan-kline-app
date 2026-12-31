@@ -3,8 +3,6 @@
 新增供应商只需在此登记规格并新增适配器模块（fundamentals/sources/<provider_key>.py），
 分析计算层与 api 层不 import 任何供应商 SDK。
 """
-import importlib
-
 from . import base  # noqa: F401  (保持包可导入；Data Source 协议见 base.DataSource)
 
 FUTURE_PROVIDERS = {
@@ -115,11 +113,3 @@ def register_all(conn):
     from .. import store
     for s in SPECS:
         store.register_source(conn, s)
-
-
-def load_adapter(provider_key):
-    """按 provider_key 延迟加载适配器模块；未实现的预留供应商返回 None。"""
-    try:
-        return importlib.import_module('fundamentals.sources.%s' % provider_key)
-    except ImportError:
-        return None

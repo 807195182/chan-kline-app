@@ -16,8 +16,12 @@ DEFAULT_PEERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'i
 MIN_SAMPLES = metrics.INDUSTRY_MIN_SAMPLES
 
 
+def config_path(path=None):
+    return path or os.environ.get('FUND_INDUSTRY_PEERS') or DEFAULT_PEERS_PATH
+
+
 def load_peer_config(path=None):
-    p = path or os.environ.get('FUND_INDUSTRY_PEERS') or DEFAULT_PEERS_PATH
+    p = config_path(path)
     with open(p, encoding='utf-8') as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict) or not isinstance(cfg.get('groups'), list):
@@ -37,15 +41,25 @@ def group_of(code, cfg=None):
 
 
 def _cohort_values(conn, code, period, as_of, mode, codes):
-    """返回 {metric_key: {code: value}}：各成员在 period 期通过同一闸门后的指标值（仅非空值）。"""
+    """返回 ({metric_key: {code: value}}, peer_inputs)：同业指标值与其引用 raw_ref/adopted_id 血缘。"""
     out = {}
+    prov, seen = [], set()
     for c in codes:
         sels = timegate.select_many(conn, 'financial_reports', c, as_of, mode)
         _, by_key = metrics.metric_values(sels, period=period)
         for k, rec in by_key.items():
             if rec.get('value') is not None:
                 out.setdefault(k, {})[c] = rec['value']
-    return out
+            for inp in (rec.get('inputs') or []):
+                if inp.get('status') not in ('ok', 'conflict'):
+                    continue
+                key = (c, inp.get('statement'), inp.get('period'), inp.get('raw_ref'), inp.get('adopted_id'))
+                if key in seen or not inp.get('raw_ref'):
+                    continue
+                seen.add(key)
+                prov.append({'code': c, 'statement': inp.get('statement'), 'period': inp.get('period'),
+                             'raw_ref': inp.get('raw_ref'), 'adopted_id': inp.get('adopted_id')})
+    return out, prov
 
 
 SKIP_METRICS = ('free_cash_flow',)
@@ -59,7 +73,7 @@ def attach_industry(conn, code, res, as_of, mode, cfg=None, min_samples=MIN_SAMP
     period = res.get('period')
     info = {'industry_code': None, 'industry_name': None, 'universe_codes': [], 'universe_size': 0,
             'min_samples': min_samples, 'source': None, 'status': '历史覆盖不足',
-            'version': None, 'valid_from': None}
+            'version': None, 'valid_from': None, 'peer_inputs': []}
     if not period:
         res['industry'] = info
         return res
@@ -86,7 +100,8 @@ def attach_industry(conn, code, res, as_of, mode, cfg=None, min_samples=MIN_SAMP
                  'version': version, 'valid_from': valid_from})
     if before_valid:
         info['warning'] = '样本池为事后选定：valid_from=%s，as_of=%s 早于生效日，分位仅供参考' % (valid_from, as_of)
-    cohort = _cohort_values(conn, code, period, as_of, mode, peers)
+    cohort, peer_inputs = _cohort_values(conn, code, period, as_of, mode, peers)
+    info['peer_inputs'] = peer_inputs
     any_pct = False
     for recs in res['groups'].values():
         for r in recs:

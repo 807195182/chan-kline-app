@@ -1,4 +1,11 @@
-"""覆盖率计算（§3.6 六模块分域；阶段三实现财务模块，其余模块保留分域占位）。"""
+"""覆盖率计算（§3.6 六模块分域；阶段四已实现财务、股东人数、十大股东模块，其余显式标注）。
+
+口径：
+- 已核验 = 有 authority 采用记录（科目级/数值核对通过）且 status='adopted'；仅核对公告日的
+  priority_rule 采用不算已核验，计入 disclosed/unverified 与 excluded_counts['未核验']；
+- 未核验字段既不计入分子也不计入分母（从分母剔除，避免自相矛盾）；
+- 排除项（未到期/未核验/不适用等）单独列示，不计入分母；分母为 0 时 overall=None（N/A）。
+"""
 import json
 from datetime import date
 
@@ -16,11 +23,12 @@ MODULES = (
 STATUS_LABELS = ('已披露数据', '历史覆盖不足', '该期未披露', '数据暂不可获取', '数据存在差异', '待核验')
 EXCLUDED_LABELS = ('未到期', '无披露义务', '不适用', '无披露事项', '披露义务不可判定', '未核验')
 CORE_FIELDS = normalize.KEY_FIELDS
+SH_COUNT_FIELDS = ('holder_count', 'stat_date', 'announce_date')
+TOP_FIELDS = ('name_as_reported', 'shares', 'ratio', 'rank')
+TOP_SEATS_EXPECTED = 10
 MODULE_PENDING_NOTE = {
-    'shareholder_count': '阶段四已接入采集；披露义务目录未接入，覆盖率不可计算（披露义务不可判定）',
-    'top_shareholders': '阶段四已接入采集；披露义务目录未接入，覆盖率不可计算（披露义务不可判定）',
-    'institutional': '阶段四已接入采集；机构持股仅部分机构有强制披露义务，覆盖率不可计算（披露义务不可判定）',
-    'shareholder_events': '阶段四已接入采集；事件驱动披露无固定应披露目录，覆盖率不可计算（披露义务不可判定）',
+    'institutional': '机构持股按机构类型分别设分母，机构披露义务目录尚未接入（阶段四扩展）',
+    'shareholder_events': '事件驱动披露无固定应披露目录，暂不计分母（披露义务不可判定）',
     'risk_events': '公告事件类风险尚未采集（阶段五扩展）',
 }
 
@@ -62,6 +70,10 @@ def _empty_excluded():
     return {k: 0 for k in EXCLUDED_LABELS}
 
 
+def _empty_status():
+    return {k: 0 for k in STATUS_LABELS}
+
+
 def _minus_years(d, n):
     try:
         return d.replace(year=d.year - n)
@@ -84,12 +96,54 @@ def _window_start(conn, code, as_date):
     return start
 
 
-def financial_coverage(conn, code, as_of, mode, sels=None):
-    """财务模块覆盖率：应披露核心字段数（分母） vs 已核验的可见核心字段数（分子，严格）。
+def _verified(sel):
+    """已核验（数值已核对）：manual authority 采用且 status='adopted'。
 
-    另返回 disclosed（已披露字段数，含未核验）与 unverified（已披露未核验字段数）；
-    分子只计已通过采用记录的已核验字段，未核验字段标「待核验」且进 excluded_counts['未核验']。
+    仅公告日核对通过的 priority_rule，以及旧版自动采集误标为 authority（adopt-1.0/cli:collect）
+    的记录都不算数值已核验。
     """
+    a = sel.get('authority_adopted') or sel.get('adopted') or {}
+    if not a or a.get('status') != 'adopted' or a.get('adoption_basis') != 'authority':
+        return False
+    by = str(a.get('adopted_by') or '')
+    rule = str(a.get('adoption_rule_version') or '')
+    return by.startswith('manual') or rule.startswith('adopt-manual')
+
+
+def _result(numerator, denominator, disclosed, unverified, status_counts, excluded, note, extra=None):
+    res = {
+        'numerator': numerator, 'denominator': denominator,
+        'overall': round(numerator / denominator, 4) if denominator else None,
+        'disclosed': disclosed, 'unverified': unverified,
+        'disclosed_overall': round(disclosed / (denominator + unverified), 4)
+        if (denominator + unverified) else None,
+        'status_counts': status_counts, 'excluded_counts': excluded,
+        'coverage_rule_version': COVERAGE_RULE_VERSION, 'note': note,
+    }
+    if extra:
+        res.update(extra)
+    return res
+
+
+def _tally_field(sel, n, present, verified, st):
+    """按字段数记一笔：verified 计入分子/分母；未核验只进 excluded 未核验；缺失字段进分母。"""
+    if verified:
+        st['denominator'] += n
+        st['numerator'] += present
+        st['status']['已披露数据'] += present
+        if present < n:
+            st['status']['该期未披露'] += (n - present)
+    else:
+        st['unverified'] += present
+        st['excluded']['未核验'] += present
+        st['status']['待核验'] += present
+        if present < n:
+            st['denominator'] += (n - present)
+            st['status']['该期未披露'] += (n - present)
+
+
+def financial_coverage(conn, code, as_of, mode, sels=None):
+    """财务模块覆盖率（§3.6）：分母为应披露核心字段中可判定项，分子仅计已核验（authority）字段。"""
     if sels is None:
         sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
     sel_map = {(s['period_key'], s['group'].get('statement_type')): s for s in sels}
@@ -98,83 +152,187 @@ def financial_coverage(conn, code, as_of, mode, sels=None):
         "FROM financial_reports WHERE code = ?", (code,)).fetchall()
     as_date = date(int(as_of[:4]), int(as_of[5:7]), int(as_of[8:10]))
     if not rows:
-        return {'numerator': 0, 'denominator': 0, 'overall': None, 'disclosed': 0, 'unverified': 0,
-                'disclosed_overall': None, 'status_counts': {}, 'excluded_counts': _empty_excluded(),
-                'coverage_rule_version': COVERAGE_RULE_VERSION, 'due_periods': 0, 'window_start': None,
-                'note': 'N/A（无应披露项）'}
+        return _result(0, 0, 0, 0, {}, _empty_excluded(), 'N/A（无应披露项）',
+                       {'due_periods': 0, 'window_start': None})
     periods = _quarter_ends(_window_start(conn, code, as_date).strftime('%Y-%m-%d'), as_date)
     unverified_pairs = {(r['report_period'], r['statement_type']) for r in rows if r['ann_null']}
-    status_counts = {k: 0 for k in STATUS_LABELS}
-    excluded = _empty_excluded()
-    numerator = denominator = disclosed = unverified = due_count = 0
+    st = {'numerator': 0, 'denominator': 0, 'disclosed': 0, 'unverified': 0,
+          'status': _empty_status(), 'excluded': _empty_excluded()}
+    due_count = 0
     for p in periods:
         due = disclosure_deadline(p) < as_date
         for stmt, fields in CORE_FIELDS.items():
             n = len(fields)
             if not due:
-                excluded['未到期'] += n
+                st['excluded']['未到期'] += n
                 continue
             sel = sel_map.get((p, stmt))
             if sel is None:
                 if (p, stmt) in unverified_pairs:
-                    excluded['未核验'] += n
-                    status_counts['待核验'] += n
+                    st['excluded']['未核验'] += n
+                    st['status']['待核验'] += n
                 else:
-                    denominator += n
-                    status_counts['数据暂不可获取'] += n
+                    st['denominator'] += n
+                    st['status']['数据暂不可获取'] += n
                 continue
-            denominator += n
             due_count += 1
             if sel['status'] == 'conflict':
-                status_counts['数据存在差异'] += n
+                st['denominator'] += n
+                st['status']['数据存在差异'] += n
                 continue
             if sel['status'] != 'ok' or not sel.get('chosen'):
+                st['denominator'] += n
                 lab = sel.get('disclosure_status') or '数据暂不可获取'
-                status_counts[lab] = status_counts.get(lab, 0) + n
+                st['status'][lab] = st['status'].get(lab, 0) + n
                 continue
             try:
                 items = json.loads(sel['chosen'].get('items_json') or '{}')
             except ValueError:
                 items = {}
             present = sum(1 for k in fields if items.get(k) is not None)
-            disclosed += present
-            verified = bool(sel.get('adopted')) and (sel.get('adopted') or {}).get('status') == 'adopted'
-            if verified:
-                numerator += present
-                status_counts['已披露数据'] += present
-            else:
-                unverified += present
-                excluded['未核验'] += present
-                status_counts['待核验'] += present
-            if present < n:
-                status_counts['该期未披露'] += (n - present)
-    overall = round(numerator / denominator, 4) if denominator else None
-    disclosed_overall = round(disclosed / denominator, 4) if denominator else None
-    note = 'N/A（无应披露项）' if not denominator else (
-        '按 §3.6 财务模块口径：窗口为 max(上市日, as_of 前 5 年)；分母为应披露核心字段数，'
-        '分子只计已核验（有采用记录）的可见字段；已披露未核验字段计入 disclosed 并列「待核验」')
-    return {'numerator': numerator, 'denominator': denominator, 'overall': overall,
-            'disclosed': disclosed, 'unverified': unverified, 'disclosed_overall': disclosed_overall,
-            'status_counts': status_counts, 'excluded_counts': excluded,
-            'coverage_rule_version': COVERAGE_RULE_VERSION, 'due_periods': due_count,
-            'window_start': _window_start(conn, code, as_date).strftime('%Y-%m-%d'), 'note': note}
+            st['disclosed'] += present
+            _tally_field(sel, n, present, _verified(sel), st)
+    note = 'N/A（无应披露项）' if not st['denominator'] else (
+        '按 §3.6 财务模块口径：窗口为 max(上市日, as_of 前 5 年)；分子仅计数值已核对（manual authority 采用）的可见字段；'
+        '仅公告日核对的 priority_rule 采用计入 disclosed/unverified 并列入 excluded_counts.未核验，不计入分母')
+    return _result(st['numerator'], st['denominator'], st['disclosed'], st['unverified'],
+                   st['status'], st['excluded'], note,
+                   {'due_periods': due_count,
+                    'window_start': _window_start(conn, code, as_date).strftime('%Y-%m-%d')})
+
+
+def shareholder_count_coverage(conn, code, as_of, mode):
+    """股东人数模块（§3.6）：分母=截至 as_of 已公告统计期数 ×（户数、统计截止日、公告日）。"""
+    sels = timegate.select_many(conn, 'shareholder_counts', code, as_of, mode)
+    sel_map = {s['period_key']: s for s in sels}
+    rows = conn.execute(
+        "SELECT stat_date, announce_date, announce_date IS NULL AS ann_null FROM shareholder_counts WHERE code=?",
+        (code,)).fetchall()
+    periods = {}
+    for r in rows:
+        d = periods.setdefault(r['stat_date'], {'ann': [], 'null': False})
+        if r['ann_null']:
+            d['null'] = True
+        elif r['announce_date'] and r['announce_date'] <= as_of:
+            d['ann'].append(r['announce_date'])
+    st = {'numerator': 0, 'denominator': 0, 'disclosed': 0, 'unverified': 0,
+          'status': _empty_status(), 'excluded': _empty_excluded()}
+    n = len(SH_COUNT_FIELDS)
+    for p in sorted(periods):
+        info = periods[p]
+        if info['ann']:
+            sel = sel_map.get(p)
+            if sel is None:
+                st['denominator'] += n
+                st['status']['数据暂不可获取'] += n
+                continue
+            if sel['status'] == 'conflict':
+                st['denominator'] += n
+                st['status']['数据存在差异'] += n
+                continue
+            if sel['status'] != 'ok' or not sel.get('chosen'):
+                st['denominator'] += n
+                lab = sel.get('disclosure_status') or '数据暂不可获取'
+                st['status'][lab] = st['status'].get(lab, 0) + n
+                continue
+            row = sel['chosen']
+            present = sum(1 for f in SH_COUNT_FIELDS if row.get(f) is not None)
+            st['disclosed'] += present
+            _tally_field(sel, n, present, _verified(sel), st)
+        elif info['null']:
+            st['excluded']['未核验'] += n
+            st['status']['待核验'] += n
+        else:
+            st['excluded']['未到期'] += n
+    note = ('N/A（无应披露项）' if not st['denominator'] else
+            '按 §3.6 股东人数口径：分母=截至 as_of 有公告日的统计期数 × 3 字段（户数/统计截止日/公告日）；'
+            '未公告期间不计分母；未核验记录列入 excluded_counts.未核验')
+    return _result(st['numerator'], st['denominator'], st['disclosed'], st['unverified'],
+                   st['status'], st['excluded'], note, {'periods_announced': sum(1 for v in periods.values() if v['ann'])})
+
+
+def top_shareholders_coverage(conn, code, as_of, mode):
+    """十大股东模块（§3.6）：分母=已公告定期报告期数 × 实际应列示席位（≤10 席）× 4 字段。"""
+    sels = timegate.select_many(conn, 'shareholder_holdings', code, as_of, mode)
+    by_period = {}
+    for s in sels:
+        by_period.setdefault(s['period_key'], []).append(s)
+    periods = [r['report_period'] for r in conn.execute(
+        "SELECT DISTINCT report_period FROM financial_reports WHERE code=? AND announce_date IS NOT NULL "
+        "AND announce_date <= ? ORDER BY report_period", (code, as_of)).fetchall()]
+    st = {'numerator': 0, 'denominator': 0, 'disclosed': 0, 'unverified': 0,
+          'status': _empty_status(), 'excluded': _empty_excluded()}
+    nfield = len(TOP_FIELDS)
+    for p in periods:
+        plist = by_period.get(p, [])
+        ok_sels = sorted([s for s in plist if s['status'] == 'ok' and s.get('chosen')],
+                         key=lambda s: (s['group'].get('holder_id'), str(s['group'].get('rank'))))
+        conflict_sels = [s for s in plist if s['status'] == 'conflict']
+        if not plist:
+            seats = TOP_SEATS_EXPECTED
+            st['denominator'] += seats * nfield
+            st['status']['数据暂不可获取'] += seats * nfield
+            continue
+        if ok_sels:
+            seats = min(TOP_SEATS_EXPECTED, len(ok_sels))
+        else:
+            seats = min(TOP_SEATS_EXPECTED, len(conflict_sels)) if conflict_sels else TOP_SEATS_EXPECTED
+        for s in ok_sels[:seats]:
+            row = s['chosen']
+            present = sum(1 for f in TOP_FIELDS if row.get(f) is not None)
+            st['disclosed'] += present
+            _tally_field(s, nfield, present, _verified(s), st)
+        for _s in conflict_sels[:max(0, seats - min(seats, len(ok_sels)))]:
+            st['denominator'] += nfield
+            st['status']['数据存在差异'] += nfield
+        used = min(seats, len(ok_sels)) + min(len(conflict_sels), max(0, seats - len(ok_sels)))
+        missing_seats = max(0, seats - used)
+        if missing_seats:
+            st['denominator'] += missing_seats * nfield
+            st['status']['该期未披露'] += missing_seats * nfield
+    note = ('N/A（无应披露项）' if not st['denominator'] else
+            '按 §3.6 十大股东口径：分母=已公告定期报告期数 × 实际应列示席位（≤10 席，按公告口径）× 4 字段'
+            '（名称/持股数/比例/名次）；席位不足按公告口径，未核验记录列入 excluded_counts.未核验')
+    return _result(st['numerator'], st['denominator'], st['disclosed'], st['unverified'],
+                   st['status'], st['excluded'], note, {'periods_announced': len(periods)})
+
+
+def _placeholder(label, key):
+    return {'label': label, 'numerator': 0, 'denominator': 0, 'overall': None,
+            'disclosed': 0, 'unverified': 0, 'disclosed_overall': None,
+            'status_counts': _empty_status(), 'excluded_counts': _empty_excluded(),
+            'coverage_rule_version': COVERAGE_RULE_VERSION, 'note': MODULE_PENDING_NOTE.get(key, '')}
 
 
 def build_data_coverage(conn, code, as_of, mode, sels=None):
-    """组装 meta.data_coverage：六模块分域结构（阶段三仅财务模块有数据，其余显式标注待实现）。"""
+    """组装 meta.data_coverage：六模块分域 + 总体聚合（未核验字段已从分母剔除）。"""
     fin = financial_coverage(conn, code, as_of, mode, sels=sels)
-    by_module = {'financial': dict(fin, label='财务')}
+    shc = shareholder_count_coverage(conn, code, as_of, mode)
+    top = top_shareholders_coverage(conn, code, as_of, mode)
+    mods = {'financial': dict(fin, label='财务'),
+            'shareholder_count': dict(shc, label='股东人数'),
+            'top_shareholders': dict(top, label='十大股东')}
     for key, label in MODULES:
-        if key == 'financial':
-            continue
-        by_module[key] = {
-            'label': label, 'numerator': 0, 'denominator': 0, 'overall': None,
-            'status_counts': {k: 0 for k in STATUS_LABELS}, 'excluded_counts': _empty_excluded(),
-            'coverage_rule_version': COVERAGE_RULE_VERSION, 'note': MODULE_PENDING_NOTE.get(key, ''),
-        }
+        if key not in mods:
+            mods[key] = _placeholder(label, key)
+    numerator = sum(m['numerator'] for m in mods.values())
+    denominator = sum(m['denominator'] for m in mods.values())
+    disclosed = sum(m.get('disclosed', 0) for m in mods.values())
+    unverified = sum(m.get('unverified', 0) for m in mods.values())
+    status_counts = _empty_status()
+    excluded = _empty_excluded()
+    for m in mods.values():
+        for k, v in (m.get('status_counts') or {}).items():
+            status_counts[k] = status_counts.get(k, 0) + v
+        for k, v in (m.get('excluded_counts') or {}).items():
+            excluded[k] = excluded.get(k, 0) + v
     return {
-        'overall': fin['overall'], 'by_module': by_module,
-        'numerator': fin['numerator'], 'denominator': fin['denominator'],
-        'status_counts': dict(fin['status_counts']), 'excluded_counts': dict(fin['excluded_counts']),
-        'coverage_rule_version': COVERAGE_RULE_VERSION, 'note': fin['note'],
+        'overall': round(numerator / denominator, 4) if denominator else None,
+        'disclosed_overall': round(disclosed / (denominator + unverified), 4)
+        if (denominator + unverified) else None,
+        'by_module': mods, 'numerator': numerator, 'denominator': denominator,
+        'disclosed': disclosed, 'unverified': unverified,
+        'status_counts': status_counts, 'excluded_counts': excluded,
+        'coverage_rule_version': COVERAGE_RULE_VERSION,
+        'note': '总体=六模块分域聚合；分子仅计已核验（authority 采用）字段，未核验字段列入 excluded_counts.未核验 且不计入分母',
     }

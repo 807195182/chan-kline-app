@@ -11,6 +11,8 @@
 import hashlib
 import json
 
+from . import normalize
+
 MODES = ('public_information', 'system_known')
 DEFAULT_MODE = 'public_information'
 
@@ -47,8 +49,9 @@ DATASETS = {
     'shareholder_holdings': {
         'table': 'shareholder_holdings',
         'period_col': 'report_period',
-        'group_cols': ('holder_id',),
-        'adoption_dataset': lambda row: 'shareholder_holdings:%s' % row['holder_id'],
+        'group_cols': ('holder_id', 'rank'),
+        'adoption_dataset': lambda row: 'shareholder_holdings:%s:%s' % (
+            row['holder_id'], normalize.rank_key(row.get('rank'))),
         'core_fields': lambda row: ('shares', 'ratio'),
     },
     'institutional_holdings': {
@@ -61,8 +64,8 @@ DATASETS = {
     'shareholder_transactions': {
         'table': 'shareholder_transactions',
         'period_col': 'event_date',
-        'group_cols': ('person_name', 'event_type'),
-        'adoption_dataset': lambda row: 'shareholder_transactions:%s:%s' % (row['person_name'], row['event_type']),
+        'group_cols': ('person_name', 'event_type', 'shares'),
+        'adoption_dataset': lambda row: 'shareholder_transactions:%s' % normalize.txn_key(row),
         'core_fields': lambda row: ('shares', 'event_type'),
     },
     'equity_pledges': {
@@ -165,42 +168,62 @@ def _group_id(cfg, row):
     return tuple(key)
 
 
-def _resolve_group(cfg, rows, adopted, mode, as_of, has_blocked_announce):
-    """rows 已按模式预过滤（announce_date 可见，SK 另含 fetched_at 可见）。"""
+def _resolve_group(cfg, rows, adopted_list, mode, as_of, has_blocked_announce):
+    """rows 已按模式与版本预过滤（announce_date 可见、SK 另含 fetched_at 可见、update_date<=as_of 优先）。"""
     if not rows:
         if mode == 'system_known':
-            return {'status': 'missing', 'chosen': None, 'candidates': [], 'adopted': adopted,
-                    'field_diffs': {}, 'reason': 'no_adoption', 'disclosure_status': '数据暂不可获取'}
+            return {'status': 'missing', 'chosen': None, 'candidates': [], 'adopted': None,
+                    'authority_adopted': None, 'field_diffs': {}, 'reason': 'no_adoption',
+                    'disclosure_status': '数据暂不可获取'}
         if has_blocked_announce:
             return {'status': 'missing', 'chosen': None, 'candidates': [], 'adopted': None,
-                    'field_diffs': {}, 'reason': 'announce_after_as_of', 'disclosure_status': '该期未披露'}
+                    'authority_adopted': None, 'field_diffs': {}, 'reason': 'announce_after_as_of',
+                    'disclosure_status': '该期未披露'}
         return {'status': 'missing', 'chosen': None, 'candidates': [], 'adopted': None,
-                'field_diffs': {}, 'reason': 'no_data', 'disclosure_status': '数据暂不可获取'}
+                'authority_adopted': None, 'field_diffs': {}, 'reason': 'no_data',
+                'disclosure_status': '数据暂不可获取'}
 
+    refs = {r.get('raw_ref') for r in rows}
     adopted_row = None
-    if adopted:
-        matched = [r for r in rows if r.get('raw_ref') == adopted.get('chosen_raw_ref')]
-        if matched:
-            adopted_row = adopted
-            chosen = _pick_latest(matched)
-            candidates = _dedupe(rows)
-            fields = cfg['core_fields'](chosen)
-            diffs = {}
-            for other in [r for r in candidates if r.get('source_id') != chosen.get('source_id')]:
-                diffs.update(_field_diffs(chosen, other, fields))
-            if adopted.get('status') != 'adopted':
-                return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
-                        'field_diffs': diffs, 'reason': 'adoption_conflict', 'disclosure_status': '数据存在差异'}
-            if diffs and adopted.get('adoption_basis') != 'authority':
-                return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
-                        'field_diffs': diffs, 'reason': 'multi_source_conflict',
-                        'disclosure_status': '数据存在差异'}
-            return {'status': 'ok', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
-                    'field_diffs': {}, 'reason': 'adopted', 'disclosure_status': None}
+    if adopted_list:
+        auth = [a for a in adopted_list if a.get('adoption_basis') == 'authority'
+                and a.get('status') == 'adopted' and a.get('chosen_raw_ref') in refs]
+        if auth:
+            adopted_row = auth[-1]
+        else:
+            for cand in reversed(adopted_list):
+                if cand.get('chosen_raw_ref') in refs:
+                    adopted_row = cand
+                    break
+    if adopted_row:
+        matched = [r for r in rows if r.get('raw_ref') == adopted_row.get('chosen_raw_ref')]
+        chosen = _pick_latest(matched)
+        candidates = _dedupe(rows)
+        fields = cfg['core_fields'](chosen)
+        diffs = {}
+        for other in [r for r in candidates if r.get('source_id') != chosen.get('source_id')]:
+            diffs.update(_field_diffs(chosen, other, fields))
+        authority = None
+        for a in adopted_list:
+            if a.get('adoption_basis') == 'authority' and a.get('status') == 'adopted' \
+                    and a.get('chosen_raw_ref') == chosen.get('raw_ref'):
+                authority = a
+        if adopted_row.get('status') != 'adopted':
+            return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
+                    'authority_adopted': authority, 'field_diffs': diffs, 'reason': 'adoption_conflict',
+                    'disclosure_status': '数据存在差异'}
+        if diffs and adopted_row.get('adoption_basis') != 'authority':
+            return {'status': 'conflict', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
+                    'authority_adopted': authority, 'field_diffs': diffs, 'reason': 'multi_source_conflict',
+                    'disclosure_status': '数据存在差异'}
+        return {'status': 'ok', 'chosen': chosen, 'candidates': candidates, 'adopted': adopted_row,
+                'authority_adopted': authority, 'field_diffs': {}, 'reason': 'adopted',
+                'disclosure_status': None}
 
     if mode == 'system_known':
         return {'status': 'missing', 'chosen': None, 'candidates': _dedupe(rows), 'adopted': None,
-                'field_diffs': {}, 'reason': 'no_adoption', 'disclosure_status': '数据暂不可获取'}
+                'authority_adopted': None, 'field_diffs': {}, 'reason': 'no_adoption',
+                'disclosure_status': '数据暂不可获取'}
 
     chosen = _pick_by_priority(rows)
     others = [r for r in _dedupe(rows) if r.get('source_id') != chosen.get('source_id')]
@@ -209,10 +232,10 @@ def _resolve_group(cfg, rows, adopted, mode, as_of, has_blocked_announce):
         diffs = _field_diffs(chosen, other, fields)
         if diffs:
             return {'status': 'conflict', 'chosen': chosen, 'candidates': _dedupe(rows), 'adopted': None,
-                    'field_diffs': diffs, 'reason': 'multi_source_conflict',
+                    'authority_adopted': None, 'field_diffs': diffs, 'reason': 'multi_source_conflict',
                     'disclosure_status': '数据存在差异'}
     return {'status': 'ok', 'chosen': chosen, 'candidates': _dedupe(rows), 'adopted': None,
-            'field_diffs': {}, 'reason': 'priority_rule', 'disclosure_status': None}
+            'authority_adopted': None, 'field_diffs': {}, 'reason': 'priority_rule', 'disclosure_status': None}
 
 
 def _dedupe(rows):
@@ -226,9 +249,9 @@ def _dedupe(rows):
 
 
 def _fetch_adopted(conn, code, as_of):
-    """返回 {(adoption_dataset, period_key): 最新 adopted_row(dict)}，含 adopted_at<=as_of 的各状态记录。
+    """返回 {(adoption_dataset, period_key): [adopted_row(dict), ...]}（按 adopted_at, rowid 升序）。
 
-    取每键最新一条（adopted_at, rowid）后再由调用方判断状态：后续追加的 conflict 记录可撤销旧采用。
+    仅含 adopted_at <= as_of 的指针；调用方按「authority 优先、否则取最新匹配」解析。
     """
     cur = conn.execute(
         "SELECT * FROM adopted_records WHERE code=? AND substr(adopted_at,1,10) <= ? "
@@ -236,7 +259,7 @@ def _fetch_adopted(conn, code, as_of):
     out = {}
     for row in cur.fetchall():
         d = dict(row)
-        out[(d['dataset'], d['period_key'])] = d
+        out.setdefault((d['dataset'], d['period_key']), []).append(d)
     return out
 
 
@@ -257,6 +280,9 @@ def select_many(conn, dataset, code, as_of, mode, period_key=None):
     for r in all_rows:
         if r.get('announce_date') is None:
             continue
+        # 历史遗留：旧版质押用 stat_date 顶替公告日（derived_snapshot），按 §6.4 不得进入可见视图
+        if r.get('announce_date_status') == 'derived_snapshot':
+            continue
         key = (r.get(cfg['period_col']),) + _group_id(cfg, r)
         groups.setdefault(key, []).append(r)
 
@@ -265,15 +291,20 @@ def select_many(conn, dataset, code, as_of, mode, period_key=None):
         period = key[0]
         grp = rows[0]
         adoption_ds = cfg['adoption_dataset'](grp)
-        adopted = adopted_map.get((adoption_ds, period))
+        adopted_list = adopted_map.get((adoption_ds, period), [])
         announce_visible = [r for r in rows if _date10(r.get('announce_date')) <= as_of]
         if mode == 'system_known':
             visible = [r for r in announce_visible if _date10(r.get('fetched_at')) <= as_of]
         else:
             visible = announce_visible
-        res = _resolve_group(cfg, visible, adopted, mode, as_of, bool(rows) and not announce_visible)
-        ch = res.get('chosen')
-        if ch and ch.get('is_restated') and _date10(ch.get('update_date')) > as_of:
+        # 版本时点：有 update_date 不晚于 as_of 的版本时只在这些版本中选；只有重述版时选它并标 restated_after_as_of
+        eligible = [r for r in visible
+                    if not _date10(r.get('update_date')) or _date10(r.get('update_date')) <= as_of]
+        restated_only = bool(visible) and not eligible
+        if restated_only:
+            eligible = visible
+        res = _resolve_group(cfg, eligible, adopted_list, mode, as_of, bool(rows) and not announce_visible)
+        if res.get('chosen') and restated_only:
             res['restated_after_as_of'] = True
         res.update({'period_key': period,
                     'group': {c: grp.get(c) for c in cfg['group_cols']},

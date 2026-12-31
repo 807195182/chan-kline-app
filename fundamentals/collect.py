@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import time
+from datetime import date, timedelta
 
 from . import normalize, store, timegate
 from .sources import akshare_em, baostock, cninfo, registry
@@ -145,10 +146,21 @@ def match_announcement(period, ann_rows):
 
 
 def _open_value_conflicts(conn, code, statement, period):
-    return conn.execute(
-        "SELECT conflict_id, raw_id_a, raw_id_b FROM source_conflicts WHERE code=? AND dataset=? "
-        "AND period_key=? AND conflict_type='value_differ' AND resolution_status='open'",
-        (code, 'financial_reports:%s' % statement, period)).fetchall()
+    rows = store.latest_conflicts(conn, code=code, dataset='financial_reports:%s' % statement,
+                                  period_key=period, resolution_status='open')
+    return [r for r in rows if r['conflict_type'] == 'value_differ']
+
+
+def _authority_adopted(conn, code, dataset, period, chosen_ref=None):
+    """已有 authority 且 status=adopted 的采用记录（可选限定 chosen_raw_ref）。返回最新一条。"""
+    sql = ("SELECT * FROM adopted_records WHERE code=? AND dataset=? AND period_key=? "
+           "AND adoption_basis='authority' AND status='adopted'")
+    args = [code, dataset, period]
+    if chosen_ref is not None:
+        sql += ' AND chosen_raw_ref=?'
+        args.append(chosen_ref)
+    sql += ' ORDER BY adopted_at DESC, rowid DESC LIMIT 1'
+    return conn.execute(sql, args).fetchone()
 
 
 def verify_with_cninfo(conn, code, targets, raw_by_stmt):
@@ -203,22 +215,27 @@ def verify_with_cninfo(conn, code, targets, raw_by_stmt):
                         candidates.append(x)
             adopted_ok = date_ok and not value_conflicts
             now = store.now_iso()
-            aid, created = store.insert_adopted(conn, {
-                'adopted_id': store.new_id('adopt'), 'code': code,
-                'dataset': 'financial_reports:%s' % statement, 'period_key': period,
-                'as_of': store.today(), 'adoption_rule_version': ADOPT_RULE_VERSION,
-                'chosen_raw_ref': akshare_raw,
-                'chosen_fact_pk': '%s|%s|financial_reports:%s|akshare_em' % (code, period, statement),
-                'candidate_raw_refs_json': json.dumps(candidates, ensure_ascii=False),
-                'authority_ref': ann['url'], 'adoption_basis': 'priority_rule',
-                'confidence': 0.9 if adopted_ok else 0.5,
-                'status': 'adopted' if adopted_ok else 'conflict',
-                'adopted_by': 'cli:collect', 'adopted_at': now, 'announce_date': ann['announce_date'],
-                'valid_from': ann['announce_date'], 'valid_to': None,
-            })
+            locked = _authority_adopted(conn, code, 'financial_reports:%s' % statement, period)
+            if locked:
+                aid = locked['adopted_id']
+                created = False
+            else:
+                aid, created = store.insert_adopted(conn, {
+                    'adopted_id': store.new_id('adopt'), 'code': code,
+                    'dataset': 'financial_reports:%s' % statement, 'period_key': period,
+                    'as_of': store.today(), 'adoption_rule_version': ADOPT_RULE_VERSION,
+                    'chosen_raw_ref': akshare_raw,
+                    'chosen_fact_pk': '%s|%s|financial_reports:%s|akshare_em' % (code, period, statement),
+                    'candidate_raw_refs_json': json.dumps(candidates, ensure_ascii=False),
+                    'authority_ref': ann['url'], 'adoption_basis': 'priority_rule',
+                    'confidence': 0.9 if adopted_ok else 0.5,
+                    'status': 'adopted' if adopted_ok else 'conflict',
+                    'adopted_by': 'cli:collect', 'adopted_at': now, 'announce_date': ann['announce_date'],
+                    'valid_from': ann['announce_date'], 'valid_to': None,
+                })
             if created and adopted_ok:
                 adopted += 1
-            if not adopted_ok:
+            if not adopted_ok and not locked:
                 conflicts += 1
             if not date_ok:
                 store.record_conflict(conn, {
@@ -236,65 +253,81 @@ def verify_with_cninfo(conn, code, targets, raw_by_stmt):
 
 
 def cross_check_baostock(conn, code, targets, raw_by_stmt):
-    """BaoStock 年度盈利指标交叉校验：多源并存 + 核心字段不一致时写入冲突台账与冲突采用记录。"""
+    """BaoStock 年度盈利指标交叉校验：逐期隔离失败，多源不一致写冲突台账（已有 authority 采用不降级）。"""
     spec = registry.spec_of('baostock:query_profit_data')
-    checked, conflicts, inserted = 0, 0, 0
+    out = {'checked': 0, 'conflicts': 0, 'inserted': 0, 'failed': []}
     for period in targets:
         if period[5:10] != '12-31':
             continue
-        started = store.now_iso()
-        run_id = store.new_id('run')
+        started, run_id = store.now_iso(), store.new_id('run')
         try:
             batch = baostock.fetch_profit(code, int(period[:4]), 4)
         except Exception as e:
             _insert_failed_run(conn, spec, started, e)
             conn.commit()
-            raise
-        rows = [r for r in batch.rows if normalize.parse_date(r.get('statDate')) == period]
-        raw_ids, coverage = [], []
-        for row in rows:
-            announce = normalize.parse_date(row.get('pubDate'))
-            chash = store.content_hash(row)
-            raw_id = store.raw_id_for(spec['source_id'], spec['dataset'], code, period, '', announce or '', chash)
-            rid, _c = store.insert_raw_record(conn, {
-                'raw_id': raw_id, 'source_id': spec['source_id'], 'provider_key': 'baostock',
-                'dataset': 'income', 'code': code, 'period_key': period, 'source_record_id': '',
-                'source_record_id_basis': 'derived', 'raw_version': announce or '',
-                'content_hash': chash, 'raw_json': json.dumps(row, ensure_ascii=False, sort_keys=True),
-                'fetch_run_id': run_id, 'endpoint': spec['endpoint'],
-                'params_json': json.dumps(batch.params, ensure_ascii=False), 'http_status': 200,
-                'fetched_at': store.now_iso(), 'announce_date': announce,
-                'announce_date_status': 'known' if announce else 'missing',
-                'announce_date_source_attempted': 'pubDate', 'parse_status': 'parsed',
-                'normalize_version': normalize.NORMALIZE_VERSION, 'quality_status': 'ok' if announce else 'partial',
-            })
-            raw_ids.append(rid)
-            meta = {'code': code, 'source_id': spec['source_id'], 'source_record_id': '',
-                    'provider_key': 'baostock', 'source_endpoint': spec['endpoint'], 'source_version': None,
-                    'fetch_run_id': run_id, 'raw_ref': rid, 'raw_version': announce or '',
-                    'data_version': 1, 'fetched_at': store.now_iso()}
-            normalize.insert_financial_report(conn, normalize.normalize_baostock_profit(row, meta))
-            coverage.append(1.0)
-            inserted += 1
-            akshare_raw = raw_by_stmt.get(('income', period))
-            if akshare_raw:
-                checked += 1
-                a = conn.execute('SELECT items_json FROM financial_reports WHERE raw_ref=? AND statement_type=?',
-                                 (akshare_raw, 'income')).fetchone()
-                b = conn.execute('SELECT items_json FROM financial_reports WHERE raw_ref=?',
-                                 (rid,)).fetchone()
-                diffs = timegate._field_diffs(
-                    json.loads(a['items_json']) if a else {}, json.loads(b['items_json']) if b else {},
-                    ('TOTAL_OPERATE_INCOME', 'NETPROFIT'))
-                if diffs:
-                    conflicts += 1
-                    store.record_conflict(conn, {
-                        'code': code, 'dataset': 'financial_reports:income', 'period_key': period,
-                        'raw_id_a': akshare_raw, 'raw_id_b': rid, 'provider_a': 'akshare_em',
-                        'provider_b': 'baostock', 'source_id_a': 'akshare_em:stock_profit_sheet_by_report_em',
-                        'source_id_b': spec['source_id'],
-                        'field_diffs_json': json.dumps(diffs, ensure_ascii=False), 'conflict_type': 'value_differ',
-                    })
+            out['failed'].append(period)
+            continue
+        try:
+            r = _cross_check_period(conn, spec, code, period, batch, raw_by_stmt, started, run_id)
+            for k in ('checked', 'conflicts', 'inserted'):
+                out[k] += r[k]
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            _insert_failed_run(conn, spec, started, e)
+            conn.commit()
+            out['failed'].append(period)
+        time.sleep(0.1)
+    return out
+
+
+def _cross_check_period(conn, spec, code, period, batch, raw_by_stmt, started, run_id):
+    checked = conflicts = inserted = 0
+    rows = [r for r in batch.rows if normalize.parse_date(r.get('statDate')) == period]
+    raw_ids, coverage = [], []
+    for row in rows:
+        announce = normalize.parse_date(row.get('pubDate'))
+        chash = store.content_hash(row)
+        raw_id = store.raw_id_for(spec['source_id'], spec['dataset'], code, period, '', announce or '', chash)
+        rid, _c = store.insert_raw_record(conn, {
+            'raw_id': raw_id, 'source_id': spec['source_id'], 'provider_key': 'baostock',
+            'dataset': 'income', 'code': code, 'period_key': period, 'source_record_id': '',
+            'source_record_id_basis': 'derived', 'raw_version': announce or '',
+            'content_hash': chash, 'raw_json': json.dumps(row, ensure_ascii=False, sort_keys=True),
+            'fetch_run_id': run_id, 'endpoint': spec['endpoint'],
+            'params_json': json.dumps(batch.params, ensure_ascii=False), 'http_status': 200,
+            'fetched_at': store.now_iso(), 'announce_date': announce,
+            'announce_date_status': 'known' if announce else 'missing',
+            'announce_date_source_attempted': 'pubDate', 'parse_status': 'parsed',
+            'normalize_version': normalize.NORMALIZE_VERSION, 'quality_status': 'ok' if announce else 'partial',
+        })
+        raw_ids.append(rid)
+        meta = {'code': code, 'source_id': spec['source_id'], 'source_record_id': '',
+                'provider_key': 'baostock', 'source_endpoint': spec['endpoint'], 'source_version': None,
+                'fetch_run_id': run_id, 'raw_ref': rid, 'raw_version': announce or '',
+                'data_version': 1, 'fetched_at': store.now_iso()}
+        normalize.insert_financial_report(conn, normalize.normalize_baostock_profit(row, meta))
+        coverage.append(1.0)
+        inserted += 1
+        akshare_raw = raw_by_stmt.get(('income', period))
+        if akshare_raw:
+            checked += 1
+            a = conn.execute('SELECT items_json FROM financial_reports WHERE raw_ref=? AND statement_type=?',
+                             (akshare_raw, 'income')).fetchone()
+            b = conn.execute('SELECT items_json FROM financial_reports WHERE raw_ref=?', (rid,)).fetchone()
+            diffs = timegate._field_diffs(
+                json.loads(a['items_json']) if a else {}, json.loads(b['items_json']) if b else {},
+                ('TOTAL_OPERATE_INCOME', 'NETPROFIT'))
+            if diffs:
+                conflicts += 1
+                store.record_conflict(conn, {
+                    'code': code, 'dataset': 'financial_reports:income', 'period_key': period,
+                    'raw_id_a': akshare_raw, 'raw_id_b': rid, 'provider_a': 'akshare_em',
+                    'provider_b': 'baostock', 'source_id_a': 'akshare_em:stock_profit_sheet_by_report_em',
+                    'source_id_b': spec['source_id'],
+                    'field_diffs_json': json.dumps(diffs, ensure_ascii=False), 'conflict_type': 'value_differ',
+                })
+                if not _authority_adopted(conn, code, 'financial_reports:income', period):
                     store.insert_adopted(conn, {
                         'adopted_id': store.new_id('adopt'), 'code': code,
                         'dataset': 'financial_reports:income', 'period_key': period,
@@ -305,8 +338,8 @@ def cross_check_baostock(conn, code, targets, raw_by_stmt):
                         'adoption_basis': 'priority_rule', 'confidence': 0.5, 'status': 'conflict',
                         'adopted_by': 'cli:collect', 'adopted_at': store.now_iso(),
                     })
-        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, coverage,
-                          len(raw_ids))
+    _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, coverage,
+                      len(raw_ids))
     return {'checked': checked, 'conflicts': conflicts, 'inserted': inserted}
 
 
@@ -357,8 +390,10 @@ def _fact_meta(code, spec, source_record_id, rid, raw_version, run_id, fetched_a
 
 
 def _adopt(conn, code, dataset, period_key, raw_ref, announce):
-    """单源采用：有公告日才写采用指针（无公告日按 §6.4 保持不可见）。"""
+    """单源采用：有公告日才写采用指针（无公告日按 §6.4 保持不可见）；已有 authority 采用不降级覆盖。"""
     if not announce:
+        return
+    if _authority_adopted(conn, code, dataset, period_key, chosen_ref=raw_ref):
         return
     store.insert_adopted(conn, {
         'adopted_id': store.new_id('adopt'), 'code': code, 'dataset': dataset, 'period_key': period_key,
@@ -399,7 +434,7 @@ def collect_shareholder_counts(conn, code):
 
 def collect_top_holders(conn, code, periods):
     spec = registry.spec_of('akshare_em:stock_gdfx_top_10_em')
-    out = {'periods': 0, 'rows': 0, 'missing_announce': 0}
+    out = {'periods': 0, 'rows': 0, 'missing_announce': 0, 'failed_periods': []}
     for period in sorted(periods):
         started, run_id = store.now_iso(), store.new_id('run')
         try:
@@ -407,37 +442,47 @@ def collect_top_holders(conn, code, periods):
         except Exception as e:
             _insert_failed_run(conn, spec, started, e)
             conn.commit()
-            raise
-        announce = _announce_of(conn, code, period)
-        raw_ids = []
-        if batch.rows:
-            out['periods'] += 1
-        for row in batch.rows:
-            name = normalize.text(row.get('股东名称'))
-            if not name:
-                continue
-            srid = '%s|%s' % (period, name)
-            rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_holdings', period, srid, announce or '',
-                                             row, announce, run_id, batch.params)
-            raw_ids.append(rid)
-            hid = normalize.ensure_shareholder(conn, name, 'holder', source_ref=rid, seen_date=announce)
-            meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid)
-            if normalize.insert_fact(conn, 'shareholder_holdings',
-                                     normalize.normalize_shareholder_holding(row, period, announce, meta)):
-                out['rows'] += 1
-            _adopt(conn, code, 'shareholder_holdings:%s' % hid, period, rid, announce)
-            if not announce:
-                out['missing_announce'] += 1
-        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
-                          len(raw_ids))
-        conn.commit()
+            out['failed_periods'].append(period)
+            continue
+        try:
+            announce = _announce_of(conn, code, period)
+            raw_ids = []
+            if batch.rows:
+                out['periods'] += 1
+            for row in batch.rows:
+                name = normalize.text(row.get('股东名称'))
+                if not name:
+                    continue
+                srid = '%s|%s' % (period, name)
+                rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_holdings', period, srid,
+                                                 announce or '', row, announce, run_id, batch.params)
+                raw_ids.append(rid)
+                hid = normalize.ensure_shareholder(conn, name, 'holder', source_ref=rid, seen_date=announce)
+                meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid)
+                rec = normalize.normalize_shareholder_holding(row, period, announce, meta)
+                if normalize.insert_fact(conn, 'shareholder_holdings', rec):
+                    out['rows'] += 1
+                _adopt(conn, code, 'shareholder_holdings:%s:%s' % (hid, normalize.rank_key(rec['rank'])),
+                       period, rid, announce)
+                if not announce:
+                    out['missing_announce'] += 1
+            _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
+                              [1.0] * len(raw_ids), len(raw_ids))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            _insert_failed_run(conn, spec, started, e)
+            conn.commit()
+            out['failed_periods'].append(period)
+            continue
         time.sleep(0.3)
     return out
 
 
 def collect_institution_holdings(conn, code, periods):
+    """机构持股：数据源无机构自身披露日，按 §6.4 公告日置空（待核验），不借用上市公司报告公告日。"""
     spec = registry.spec_of('akshare_em:stock_institute_hold_detail')
-    out = {'periods': 0, 'rows': 0, 'missing_announce': 0}
+    out = {'periods': 0, 'rows': 0, 'missing_announce': 0, 'failed_periods': []}
     for period in sorted(periods)[-4:]:
         q = SH_QUARTER.get(period[5:10])
         if not q:
@@ -449,33 +494,38 @@ def collect_institution_holdings(conn, code, periods):
         except Exception as e:
             _insert_failed_run(conn, spec, started, e)
             conn.commit()
-            raise
-        announce = _announce_of(conn, code, period)
-        raw_ids = []
-        if batch.rows:
-            out['periods'] += 1
-        for row in batch.rows:
-            name = normalize.text(row.get('持股机构全称')) or normalize.text(row.get('持股机构简称'))
-            if not name:
-                continue
-            inst_code = normalize.text(row.get('持股机构代码'))
-            srid = '%s|%s' % (quarter, inst_code or name)
-            rid, fetched = _raw_common_store(conn, spec, code, 'institutional_holdings', period, srid,
-                                             announce or '', row, announce, run_id, batch.params)
-            raw_ids.append(rid)
-            hid = normalize.ensure_shareholder(conn, name, normalize.text(row.get('持股机构类型')),
-                                               key_kind='inst', id_key=inst_code or name, source_ref=rid,
-                                               seen_date=announce)
-            meta = _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid)
-            rec = normalize.normalize_institution_holding(row, period, announce, meta)
-            if normalize.insert_fact(conn, 'institutional_holdings', rec):
-                out['rows'] += 1
-            _adopt(conn, code, 'institutional_holdings:%s:%s' % (rec['inst_type'], hid), period, rid, announce)
-            if not announce:
+            out['failed_periods'].append(period)
+            continue
+        try:
+            raw_ids = []
+            if batch.rows:
+                out['periods'] += 1
+            for row in batch.rows:
+                name = normalize.text(row.get('持股机构全称')) or normalize.text(row.get('持股机构简称'))
+                if not name:
+                    continue
+                inst_code = normalize.text(row.get('持股机构代码'))
+                srid = '%s|%s' % (quarter, inst_code or name)
+                rid, fetched = _raw_common_store(conn, spec, code, 'institutional_holdings', period, srid,
+                                                 '', row, None, run_id, batch.params)
+                raw_ids.append(rid)
+                hid = normalize.ensure_shareholder(conn, name, normalize.text(row.get('持股机构类型')),
+                                                   key_kind='inst', id_key=inst_code or name, source_ref=rid,
+                                                   seen_date=None)
+                meta = _fact_meta(code, spec, srid, rid, '', run_id, fetched, holder_id=hid)
+                rec = normalize.normalize_institution_holding(row, period, None, meta)
+                if normalize.insert_fact(conn, 'institutional_holdings', rec):
+                    out['rows'] += 1
                 out['missing_announce'] += 1
-        _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
-                          len(raw_ids))
-        conn.commit()
+            _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
+                              [1.0] * len(raw_ids), len(raw_ids))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            _insert_failed_run(conn, spec, started, e)
+            conn.commit()
+            out['failed_periods'].append(period)
+            continue
         time.sleep(0.3)
     return out
 
@@ -494,31 +544,40 @@ def collect_holder_transactions(conn, code):
     raw_ids, n = [], 0
     for row in batch.rows:
         event_date = normalize.parse_date(row.get('变动日期'))
-        person = normalize.text(row.get('姓名')) or normalize.text(row.get('董监高姓名')) or \
-            normalize.text(row.get('股份变动人姓名'))
+        person, _related = normalize.transaction_person(row)
         if not event_date or not person:
             continue
         announce = normalize.parse_date(row.get('填报日期'))
-        srid = '%s|%s' % (event_date, person)
+        shares_raw = normalize._num(row.get('变动数'))
+        if shares_raw is None:
+            shares_raw = normalize._num(row.get('变动股份数量'))
+        srid = '%s|%s|%s' % (event_date, person,
+                             ('%.2f' % abs(shares_raw)) if shares_raw is not None else '')
         rid, fetched = _raw_common_store(conn, spec, code, 'shareholder_transactions', event_date, srid,
                                          announce or '', row, announce, run_id, batch.params)
         raw_ids.append(rid)
-        hid = normalize.ensure_shareholder(conn, person, 'person', source_ref=rid, seen_date=event_date)
+        hid = normalize.ensure_shareholder(conn, person, 'person', key_kind='person',
+                                           id_key='%s|%s' % (code, person), source_ref=rid, seen_date=event_date)
+        for other in conn.execute(
+                "SELECT holder_id FROM shareholders WHERE current_name=? AND holder_id<>? "
+                "AND id_basis='person' ORDER BY holder_id", (person, hid)).fetchall():
+            normalize.record_identity_candidate(
+                conn, other['holder_id'], hid, 'same_name_cross_company',
+                {'name': person, 'code': code, 'raw_ref': rid, 'event_date': event_date}, confidence=0.3)
         rec = normalize.normalize_holder_transaction(
             row, _fact_meta(code, spec, srid, rid, announce or '', run_id, fetched, holder_id=hid))
         if not rec:
             continue
         if normalize.insert_fact(conn, 'shareholder_transactions', rec):
             n += 1
-        _adopt(conn, code, 'shareholder_transactions:%s:%s' % (rec['person_name'], rec['event_type']),
-               event_date, rid, announce)
+        _adopt(conn, code, 'shareholder_transactions:%s' % normalize.txn_key(rec), event_date, rid, announce)
     _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids, [1.0] * len(raw_ids),
                       len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
 
 
-def _pledge_dates(today_str):
-    """质押快照候选交易日：最近的两个季末（倒序）。"""
+def _pledge_candidate_dates(today_str, max_back=9):
+    """质押快照候选日：最近两个季末前最后一个工作日（逐日回退，跳过周末）。"""
     y, q = int(today_str[:4]), (int(today_str[5:7]) - 1) // 3 + 1
     ends = []
     while len(ends) < 2:
@@ -526,16 +585,25 @@ def _pledge_dates(today_str):
         if q == 0:
             y, q = y - 1, 4
         em = q * 3
-        d = '%04d-%02d-%02d' % (y, em, {3: 31, 6: 30, 9: 30, 12: 31}[em])
-        if d <= today_str:
+        d = date(y, em, {3: 31, 6: 30, 9: 30, 12: 31}[em])
+        if d.strftime('%Y-%m-%d') <= today_str:
             ends.append(d)
-    return ends
+    out = []
+    for d in ends:
+        for back in range(0, max_back + 1):
+            dd = d - timedelta(days=back)
+            if dd.weekday() < 5:
+                ds = dd.strftime('%Y-%m-%d')
+                if ds not in out:
+                    out.append(ds)
+    return out
 
 
 def collect_pledges(conn, code):
+    """质押快照：数据源无公告日，按 §6.4 announce_date=NULL（待核验），不写采用指针。"""
     spec = registry.spec_of('akshare_em:stock_gpzy_pledge_ratio_em')
     batch = None
-    for stat_date in _pledge_dates(store.today()):
+    for stat_date in _pledge_candidate_dates(store.today())[:14]:
         started = store.now_iso()
         try:
             b = akshare_em.fetch_pledges(code, stat_date)
@@ -548,22 +616,21 @@ def collect_pledges(conn, code):
             break
     if batch is None:
         return {'rows': 0, 'raw': 0, 'error': True}
-    run_id = store.new_id('run')
+    started, run_id = store.now_iso(), store.new_id('run')
     raw_ids, n = [], 0
     for row in batch.rows:
         stat_date = normalize.parse_date(row.get('交易日期'))
         if not stat_date:
             continue
         srid = 'pledge|%s' % stat_date
-        rid, fetched = _raw_common_store(conn, spec, code, 'equity_pledges', stat_date, srid, '', row, stat_date,
+        rid, fetched = _raw_common_store(conn, spec, code, 'equity_pledges', stat_date, srid, '', row, None,
                                          run_id, batch.params)
         raw_ids.append(rid)
         rec = normalize.normalize_pledge(row, _fact_meta(code, spec, srid, rid, '', run_id, fetched,
                                                          holder_id='agg_total'))
         if normalize.insert_fact(conn, 'equity_pledges', rec):
             n += 1
-        _adopt(conn, code, 'equity_pledges:agg_total', stat_date, rid, stat_date)
-    _insert_fetch_run(conn, spec['source_id'], spec, batch, store.now_iso(), run_id, raw_ids,
+    _insert_fetch_run(conn, spec['source_id'], spec, batch, started, run_id, raw_ids,
                       [1.0] * len(raw_ids), len(raw_ids))
     return {'rows': n, 'raw': len(raw_ids)}
 
@@ -660,10 +727,19 @@ def run(code, annual=6, quarters=12, verify=True, cross_check=False, db_path=Non
             time.sleep(0.3)
         result['targets'] = targets
         if cross_check:
-            result['cross_check'] = cross_check_baostock(conn, code, targets, raw_by_stmt)
+            try:
+                result['cross_check'] = cross_check_baostock(conn, code, targets, raw_by_stmt)
+            except Exception as e:
+                conn.rollback()
+                result['cross_check'] = {'error': str(e)[:200], 'checked': 0, 'conflicts': 0, 'inserted': 0}
             conn.commit()
         if verify:
-            result['verify'] = verify_with_cninfo(conn, code, targets, raw_by_stmt)
+            try:
+                result['verify'] = verify_with_cninfo(conn, code, targets, raw_by_stmt)
+            except Exception as e:
+                conn.rollback()
+                result['verify'] = {'error': str(e)[:200], 'total': len(targets), 'matched': 0,
+                                    'adopted': 0, 'conflicts': 0, 'missing': []}
             conn.commit()
         if shareholders:
             result['shareholders'] = collect_shareholders(conn, code, targets)

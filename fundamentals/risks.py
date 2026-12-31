@@ -10,8 +10,12 @@ SEVERITY = {'normal': 0, 'watch': 1, 'medium': 2, 'high': 3}
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'risk_rules.json')
 
 
+def config_path(path=None):
+    return path or os.environ.get('FUND_RISK_RULES') or DEFAULT_CONFIG_PATH
+
+
 def load_config(path=None):
-    p = path or os.environ.get('FUND_RISK_RULES') or DEFAULT_CONFIG_PATH
+    p = config_path(path)
     with open(p, encoding='utf-8') as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict) or not isinstance(cfg.get('rules'), list) or not cfg.get('rule_version'):
@@ -98,6 +102,7 @@ def evaluate(metric_records, config=None, period=None):
             continue
         best = max(hits, key=lambda t: SEVERITY.get(t.get('level', 'normal'), 0))
         primary = basis_recs[0]
+        restated = any(b.get('restated_after_as_of') for b in basis_recs)
         evidence = {
             'metric': metric_ref, 'value': round(value, 4), 'threshold': best['value'],
             'op': rule.get('op'), 'thresholds': rule.get('thresholds'),
@@ -113,10 +118,14 @@ def evaluate(metric_records, config=None, period=None):
             'event_date': period,
             'announce_date': max((d for d in (_announce_date(b) for b in basis_recs) if d), default=None),
             'disclosure_status': '已披露数据',
+            'restated_after_as_of': restated,
+            'quality': 'partial' if restated else 'ok',
+            'warnings': (['更新日晚于 as_of（重述数据），结论可能包含后续重述'] if restated else []),
         })
     order = {'high': 0, 'medium': 1, 'watch': 2}
     findings.sort(key=lambda f: (order.get(f['level'], 9), f['rule_id']))
     max_level = findings[0]['level'] if findings else ('normal' if evaluated else None)
     return {'period': period, 'rule_version': cfg['rule_version'], 'max_level': max_level,
             'findings': findings, 'evaluated_rules': evaluated, 'skipped_rules': skipped,
-            'rules_total': len(cfg['rules'])}
+            'rules_total': len(cfg['rules']),
+            'restated_after_as_of': any(r.get('restated_after_as_of') for r in metric_records)}

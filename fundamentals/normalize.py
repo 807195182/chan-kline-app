@@ -5,6 +5,7 @@
 import hashlib
 import json
 import re
+from datetime import datetime
 
 NORMALIZE_VERSION = 'norm-1.0'
 REPORT_TYPES = {'一季报': 'Q1', '中报': 'H1', '半年报': 'H1', '三季报': 'Q3', '年报': 'FY'}
@@ -169,12 +170,6 @@ def insert_financial_report(conn, rec):
     return cur.rowcount > 0
 
 
-def fact_pk(rec):
-    return '|'.join(str(rec.get(k, '')) for k in (
-        'code', 'report_period', 'report_type', 'statement_type', 'source_id', 'source_record_id',
-        'raw_version', 'raw_ref', 'data_version', 'normalize_version'))
-
-
 def upsert_company(conn, code, name, exchange, market, is_ah=None):
     conn.execute(
         'INSERT INTO companies (code, name, market, exchange, is_ah) VALUES (?,?,?,?,?) '
@@ -197,6 +192,63 @@ def holder_key(kind, key):
     """与供应商无关的稳定身份键：kind ∈ {name, inst}；不依赖原始名称大小写与空白。"""
     norm = re.sub(r'\s+', '', str(key or ''))
     return '%s_%s' % (kind, hashlib.sha1(('%s|%s' % (kind, norm)).encode('utf-8')).hexdigest()[:16])
+
+
+def rank_key(rank):
+    """十大股东席位区分键：同一持有人不同名次/股份类型不折叠。"""
+    if rank is None or rank == '':
+        return ''
+    try:
+        return str(int(rank))
+    except (TypeError, ValueError):
+        return str(rank)
+
+
+def txn_key(row):
+    """逐笔交易稳定键：日期 + 变动人 + 方向 + 股数（同日同人同向多笔不折叠）。"""
+    shares = row.get('shares')
+    try:
+        sv = '%.4f' % float(shares) if shares is not None else ''
+    except (TypeError, ValueError):
+        sv = str(shares or '')
+    return '%s|%s|%s|%s' % (row.get('event_date') or '', row.get('person_name') or '',
+                            row.get('event_type') or '', sv)
+
+
+def transaction_person(row):
+    """返回 (实际变动人, 关联高管)。深市股份变动人姓名优先，避免把亲属交易记到高管本人名下。"""
+    person = text(row.get('姓名')) or text(row.get('股份变动人姓名')) or text(row.get('董监高姓名'))
+    exec_name = text(row.get('董监高姓名'))
+    related = exec_name if (exec_name and exec_name != person) else None
+    return person, related
+
+
+def record_identity_candidate(conn, from_holder_id, to_holder_id, basis, evidence, confidence=0.3,
+                              status='manual_pending'):
+    """追加身份合并候选证据（只追加、待人工确认，不自动归一）。返回 link_id。"""
+    if not from_holder_id or not to_holder_id or from_holder_id == to_holder_id:
+        return None
+    eh = hashlib.sha1(json.dumps(evidence, ensure_ascii=False, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')).hexdigest()[:16]
+    old = conn.execute(
+        'SELECT link_id FROM shareholder_identity_links WHERE from_holder_id=? AND to_holder_id=? '
+        'AND basis=? AND evidence_hash=?', (from_holder_id, to_holder_id, basis, eh)).fetchone()
+    if old:
+        return old['link_id']
+    ver = conn.execute(
+        'SELECT COALESCE(MAX(version), 0) + 1 FROM shareholder_identity_links '
+        'WHERE from_holder_id=? AND to_holder_id=? AND basis=?',
+        (from_holder_id, to_holder_id, basis)).fetchone()[0]
+    link_id = 'link_' + hashlib.sha1(('%s|%s|%s|%s|%d' % (
+        from_holder_id, to_holder_id, basis, eh, ver)).encode('utf-8')).hexdigest()[:16]
+    conn.execute(
+        'INSERT INTO shareholder_identity_links (link_id, from_holder_id, to_holder_id, basis, evidence_hash, '
+        'version, confidence, match_features_json, evidence_json, authority_ref, decided_by, decided_at, status) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (link_id, from_holder_id, to_holder_id, basis, eh, ver, confidence, None,
+         json.dumps(evidence, ensure_ascii=False, sort_keys=True), None, 'collect:auto_candidate',
+         datetime.now().strftime('%Y-%m-%d %H:%M:%S'), status))
+    return link_id
 
 
 def ensure_shareholder(conn, name, holder_type=None, key_kind='name', id_key=None, source_ref=None, seen_date=None):
@@ -297,8 +349,8 @@ def normalize_institution_holding(row, report_period, announce, meta):
 
 
 def normalize_holder_transaction(row, meta):
-    """董监高持股变动：填报日期为公告日；变动数正负决定增持/减持；交易所披露为已完成变动。"""
-    person = text(row.get('姓名')) or text(row.get('董监高姓名')) or text(row.get('股份变动人姓名'))
+    """董监高/关联人持股变动：填报日期为公告日；变动人优先，关联高管记入 role；变动数正负决定方向。"""
+    person, related = transaction_person(row)
     event_date = parse_date(row.get('变动日期'))
     shares = _num(row.get('变动数'))
     if shares is None:
@@ -309,9 +361,12 @@ def normalize_holder_transaction(row, meta):
     price = _num(row.get('变动平均价格'))
     if price is None:
         price = _num(row.get('成交均价'))
+    role = text(row.get('职务'))
+    if related:
+        role = ('%s；关联高管：%s' % (role, related)) if role else ('关联高管：%s' % related)
     rec = {
         'code': meta['code'], 'holder_id': meta.get('holder_id'), 'person_name': person,
-        'role': text(row.get('职务')), 'event_date': event_date,
+        'role': role, 'event_date': event_date,
         'event_type': '增持' if shares > 0 else '减持', 'plan_status': 'completed',
         'shares': abs(shares), 'price': price, 'currency': text(row.get('货币种类')) or 'CNY',
     }
@@ -320,7 +375,10 @@ def normalize_holder_transaction(row, meta):
 
 
 def normalize_pledge(row, meta):
-    """质押快照：质押股数原始单位万股，换算为股；分母口径=总股本；公告日取快照交易日（保守口径）。"""
+    """质押快照：质押股数原始单位万股，换算为股；分母口径=总股本。
+
+    数据源未提供公告日期，按 §6.4 置 announce_date=NULL（待核验），不得用 stat_date 顶替。
+    """
     stat_date = parse_date(row.get('交易日期'))
     wan = _num(row.get('质押股数'))
     rec = {
@@ -329,9 +387,7 @@ def normalize_pledge(row, meta):
         'pledge_ratio': _num(row.get('质押比例')), 'denominator_basis': '总股本（东财质押比例快照）',
         'new_pledge': None, 'released_pledge': None,
     }
-    rec.update(_fact_audit(meta['code'], meta, stat_date, 'ok' if (stat_date and wan is not None) else 'partial'))
-    if stat_date:
-        rec['announce_date_status'] = 'derived_snapshot'
+    rec.update(_fact_audit(meta['code'], meta, None, 'partial'))
     return rec
 
 
