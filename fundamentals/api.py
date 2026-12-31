@@ -1440,6 +1440,23 @@ def _execute(conn, name, code, as_of, mode, one):
     raise _BadRequest('未知端点')
 
 
+def _config_digests():
+    """估值参数集及评分/联动/风险/行业规则的规范化内容摘要（内容变即改变哈希与缓存键）。"""
+    out = {}
+    for name, loader in (
+        ('valuation_params', valuation.load_config),
+        ('score_rules', score.load_config),
+        ('link_rules', link.load_config),
+        ('risk_rules', risks.load_config),
+        ('industry_peers', industry.load_peer_config),
+    ):
+        try:
+            out[name] = timegate.config_digest(loader())
+        except (OSError, ValueError, TypeError):
+            out[name] = 'unavailable'
+    return out
+
+
 def _config_stamp():
     parts = [metrics.FORMULA_VERSION, valuation.FORMULA_VERSION,
              score.FORMULA_VERSION, link.FORMULA_VERSION]
@@ -1449,6 +1466,7 @@ def _config_stamp():
             parts.append(os.stat(p).st_mtime_ns)
         except OSError:
             parts.append(None)
+    parts.append(tuple(sorted(_config_digests().items())))
     return tuple(parts)
 
 
@@ -1467,6 +1485,30 @@ def _industry_version():
         return ''
 
 
+def input_hash_for(name, code, as_of, mode, data, query=''):
+    """API 与 CLI 共用的唯一 input_hash 计算入口（含全部引用、配置内容摘要与 K 线摘要）。"""
+    raw_ids, adopted_ids = timegate.collect_refs(data)
+    params = {}
+    for kv in (query or '').split('&'):
+        k, _, v = kv.partition('=')
+        if k and k != 'mode':
+            params[k] = v
+    extra = {}
+    if name == 'link':
+        bd = ((data or {}).get('technical') or {}).get('bars_digest')
+        if bd:
+            extra['bars_digest'] = bd
+    return timegate.input_hash(
+        code, as_of, mode, params=params, raw_ids=raw_ids, adopted_ids=adopted_ids,
+        rule_version=_rule_version(), coverage_rule_version=coverage.COVERAGE_RULE_VERSION,
+        formula_version=metrics.FORMULA_VERSION + (
+            '+' + valuation.FORMULA_VERSION if name in ('forecast', 'valuation') else '') + (
+            '+' + score.FORMULA_VERSION if name in ('score', 'overview') else '') + (
+            '+' + link.FORMULA_VERSION if name == 'link' else ''),
+        industry_version=_industry_version(),
+        config_digests=_config_digests(), extra=extra)
+
+
 def _db_flow(name, code, as_of, mode, one, query):
     base_key = (name, code, as_of, mode, query or '', os.path.abspath(store.db_path()), _config_stamp())
     stamp = _db_stamp()
@@ -1478,20 +1520,8 @@ def _db_flow(name, code, as_of, mode, one, query):
         conn = _open_ro()
         payload, status = _execute(conn, name, code, as_of, mode, one)
         if isinstance(payload, dict) and isinstance(payload.get('meta'), dict):
-            raw_ids, adopted_ids = timegate.collect_refs(payload.get('data'))
-            params = {}
-            for kv in (query or '').split('&'):
-                k, _, v = kv.partition('=')
-                if k and k != 'mode':
-                    params[k] = v
-            payload['meta']['input_hash'] = timegate.input_hash(
-                code, as_of, mode, params=params, raw_ids=raw_ids, adopted_ids=adopted_ids,
-                rule_version=_rule_version(), coverage_rule_version=coverage.COVERAGE_RULE_VERSION,
-                formula_version=metrics.FORMULA_VERSION + (
-                    '+' + valuation.FORMULA_VERSION if name in ('forecast', 'valuation') else '') + (
-                    '+' + score.FORMULA_VERSION if name in ('score', 'overview') else '') + (
-                    '+' + link.FORMULA_VERSION if name == 'link' else ''),
-                industry_version=_industry_version())
+            payload['meta']['input_hash'] = input_hash_for(
+                name, code, as_of, mode, payload.get('data'), query=query)
     except _DbMissing:
         return _stale_or_503(base_key, missing=True)
     except _DbBusy:

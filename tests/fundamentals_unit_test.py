@@ -32,6 +32,11 @@ def check(name, cond, extra=''):
 
 TMP = tempfile.mkdtemp(prefix='fund_unit_')
 DB = os.path.join(TMP, 't.db')
+_ORIG_FUND_DB_PATH = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = DB
+assert (os.path.abspath(store.db_path()) == os.path.abspath(DB)
+        and os.path.commonpath([os.path.abspath(TMP), os.path.abspath(store.db_path())]) == os.path.abspath(TMP)), \
+    'P0-1 unit test db_path must stay in TMP: %s' % store.db_path()
 conn = store.init_db(DB)
 registry.register_all(conn)
 
@@ -1844,6 +1849,10 @@ else:
     check('旧库迁移中断恢复', False, '构建失败')
 
 
+if _ORIG_FUND_DB_PATH is None:
+    os.environ.pop('FUND_DB_PATH', None)
+else:
+    os.environ['FUND_DB_PATH'] = _ORIG_FUND_DB_PATH
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n单元测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))
 sys.exit(1 if FAIL else 0)

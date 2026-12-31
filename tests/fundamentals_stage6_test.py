@@ -36,25 +36,34 @@ def check(name, cond, extra=''):
 
 TMP = tempfile.mkdtemp(prefix='fund_stage6_')
 DB = os.path.join(TMP, 'fundamentals.db')
+_ORIG_FUND_DB_PATH = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = DB
+
+# 失败断言（P0-1）：库路径必须落在临时目录，不得误读真实 tools/fundamentals.db
+assert (os.path.abspath(store.db_path()) == os.path.abspath(DB)
+        and os.path.commonpath([os.path.abspath(TMP), os.path.abspath(store.db_path())]) == os.path.abspath(TMP)), \
+    'P0-1 stage6 test db_path must stay in TMP: %s' % store.db_path()
 SIDS = {'income': 'akshare_em:stock_profit_sheet_by_report_em',
         'balance': 'akshare_em:stock_balance_sheet_by_report_em',
         'cashflow': 'akshare_em:stock_cash_flow_sheet_by_report_em'}
 
 
 def add_report(conn, code, period, stmt, items, announce, fetched='2026-01-10 09:00:00',
-               adopted_at='2026-01-12 10:00:00', manual=True, source_id=None, rid=None):
+               adopted_at='2026-01-12 10:00:00', manual=True, source_id=None, rid=None,
+               update_date=None, is_restated=0):
     sid = source_id or SIDS[stmt]
     rid = rid or ('raw|%s|%s|%s' % (code, period, stmt))
+    ver = update_date or announce
     conn.execute(
         'INSERT INTO financial_reports '
         '(code, report_period, report_type, statement_type, currency, update_date, items_json, '
         'source_id, provider_key, fetch_run_id, raw_ref, raw_version, data_version, normalize_version, '
         'fetched_at, is_restated, quality_status, announce_date, announce_date_status, adopted_id) '
         'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        (code, period, '年报' if period.endswith('12-31') else '季报', stmt, 'CNY', announce,
+        (code, period, '年报' if period.endswith('12-31') else '季报', stmt, 'CNY', ver,
          json.dumps(items, ensure_ascii=False, sort_keys=True),
-         sid, sid.split(':')[0], 'run1', rid, announce, 1, 'test-norm', fetched,
-         0, 'ok', announce, 'known' if announce else 'missing', None))
+         sid, sid.split(':')[0], 'run1', rid, ver, 1, 'test-norm', fetched,
+         is_restated, 'ok', announce, 'known' if announce else 'missing', None))
     if manual and announce:
         conn.execute(
             'INSERT INTO adopted_records (adopted_id, code, dataset, period_key, as_of, '
@@ -319,7 +328,156 @@ check('PENDING_STAGE 不含 score/link',
 check('阶段六规则配置可加载', bool(score.load_config()['rule_version'])
       and bool(link.load_config()['rule_version']))
 
+# ---------- 10. P0-3 未来重述不得进入总分 + 默认规则测试 ----------
+R_TMP = tempfile.mkdtemp(prefix='fund_stage6_r_')
+R_DB = os.path.join(R_TMP, 'r.db')
+rconn = store.init_db(R_DB)
+registry.register_all(rconn)
+_orig_env_r = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = R_DB
+api._CACHE.clear()
+try:
+    for period in coverage._quarter_ends('2021-12-31', date(2026, 9, 30)):
+        if period == '2025-09-30':
+            continue
+        ann = (coverage.disclosure_deadline(period) - timedelta(days=3)).strftime('%Y-%m-%d')
+        for stmt, items in make_items(period).items():
+            add_report(rconn, '601808', period, stmt, items, ann)
+    # Q3 只有 2026-12-20 的重述版（公告日 2025-10-28）
+    for stmt, items in make_items('2025-09-30').items():
+        add_report(rconn, '601808', '2025-09-30', stmt, items, '2025-10-28',
+                   fetched='2026-12-20', manual=False, rid='raw|restated|2025q3|%s' % stmt,
+                   update_date='2026-12-20', is_restated=1)
+    s_def = score.compute_score(rconn, '601808', '2026-12-31', 'public_information')
+    check('默认规则（未裁剪股东覆盖域）可正常出总分',
+          s_def['total_score'] is not None and s_def['total_score_status'] == 'scored',
+          str(s_def['total_score']))
+    s_rest = score.compute_score(rconn, '601808', '2026-11-30', 'public_information')
+    check('P0-3 未来重述版进入评分时不输出总分且有警告',
+          s_rest['total_score'] is None and any('重述' in w for w in s_rest['warnings'])
+          and any(v.get('restated_after_as_of') for v in s_rest['raw_indicators'].values()),
+          str(s_rest['data_quality'].get('status_reason'))[:80])
+    check('P0-3 总分状态写明未来重述原因',
+          s_rest['total_score_status'] == 'insufficient_data'
+          and '重述' in (s_rest['data_quality'].get('status_reason') or ''))
+    _u = type('U', (), {'path': '/api/fund/overview', 'query': 'code=601808&as_of=2026-11-30'})()
+    _one = lambda k, d='': {'code': '601808', 'as_of': '2026-11-30'}.get(k, d)
+    ov, ov_st = api._dispatch('/api/fund/overview', _one, _u)
+    check('P0-3 overview 总分同步为空且带重述提示',
+          ov_st == 200 and ov['data']['summary']['total_score'] is None
+          and any('重述' in w for w in (ov['meta'].get('warnings') or [])))
+    _orig_srv = link._server_module
+    link._server_module = lambda: FakeServer
+    link._TECH_CACHE.clear()
+    try:
+        lk_r = link.build_link(rconn, '601808', '2026-11-30', 'public_information',
+                               '4', '1', '2026-11-30', use_chan=False)
+        check('P0-3 link 同步体现重述阻断',
+              lk_r['agreement']['status'] == 'insufficient'
+              and any('重述' in w for w in lk_r['warnings']))
+    finally:
+        link._server_module = _orig_srv
+        link._TECH_CACHE.clear()
+finally:
+    if _orig_env_r is None:
+        os.environ.pop('FUND_DB_PATH', None)
+    else:
+        os.environ['FUND_DB_PATH'] = _orig_env_r
+    api._CACHE.clear()
+    rconn.close()
+    shutil.rmtree(R_TMP, ignore_errors=True)
+
+# ---------- 11. P0-4 输入变化必须改变 input_hash ----------
+H_TMP = tempfile.mkdtemp(prefix='fund_stage6_h_')
+H_DB = os.path.join(H_TMP, 'h.db')
+hconn = store.init_db(H_DB)
+registry.register_all(hconn)
+_orig_env_h = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = H_DB
+api._CACHE.clear()
+try:
+    for period in coverage._quarter_ends('2021-12-31', date(2026, 9, 30)):
+        ann = (coverage.disclosure_deadline(period) - timedelta(days=3)).strftime('%Y-%m-%d')
+        for stmt, items in make_items(period).items():
+            add_report(hconn, '601808', period, stmt, items, ann)
+
+    def call_score():
+        api._CACHE.clear()
+        u = type('U', (), {'path': '/api/fund/score', 'query': 'code=601808&as_of=2026-12-31'})()
+        return api._dispatch('/api/fund/score',
+                             lambda k, d='': {'code': '601808', 'as_of': '2026-12-31'}.get(k, d), u)[0]
+
+    sc1 = call_score()
+    items_corr = dict(make_items('2025-12-31')['balance'], TOTAL_PARENT_EQUITY=900.0)
+    add_report(hconn, '601808', '2025-12-31', 'balance', items_corr, '2026-03-25',
+               fetched='2026-06-01', adopted_at='2026-06-02 10:00:00',
+               rid='raw|corrected|2025|balance', update_date='2026-06-01')
+    sc2 = call_score()
+    check('P0-4 更正上年末归母权益后总分与 input_hash 均变化',
+          sc1['data']['total_score'] != sc2['data']['total_score']
+          and sc1['meta']['input_hash'] != sc2['meta']['input_hash'],
+          '%s -> %s / %s -> %s' % (sc1['data']['total_score'], sc2['data']['total_score'],
+                                   sc1['meta']['input_hash'][:8], sc2['meta']['input_hash'][:8]))
+    r1 = score.compute_score(hconn, '601808', '2026-12-31', 'public_information')
+    w1 = score.persist(hconn, '601808', '2026-12-31', r1, sc1['meta']['input_hash'])
+    w2 = score.persist(hconn, '601808', '2026-12-31', r1, sc2['meta']['input_hash'])
+    check('P0-4 新哈希落库不丢失且同哈希幂等', w1['created'] is True and w2['created'] is True
+          and score.persist(hconn, '601808', '2026-12-31', r1, sc2['meta']['input_hash'])['created'] is False)
+    check('P0-4 每个指标输出完整 source_refs',
+          any(len(v.get('source_refs') or []) > 1 for v in r1['raw_indicators'].values()))
+
+    class VarServer:
+        HIST_PERIOD_NAME = {'4': '日', '5': '周', '6': '月'}
+        delta = 0.0
+
+        @classmethod
+        def get_kline(cls, code, market, period, dsrc, fq):
+            bars = []
+            start = date(2025, 1, 2)
+            px = 10.0 + cls.delta
+            for i in range(400):
+                px += 0.02 if i < 200 else -0.015
+                bars.append({'d': (start + timedelta(days=i)).strftime('%Y-%m-%d'),
+                             'o': px, 'h': px + 0.2, 'l': px - 0.2, 'c': px, 'v': 1000.0 + i})
+            return bars, '测试股票', 'fake'
+
+    _orig_srv_h = link._server_module
+    link._server_module = lambda: VarServer
+    link._TECH_CACHE.clear()
+
+    def call_link():
+        api._CACHE.clear()
+        link._TECH_CACHE.clear()
+        u = type('U', (), {'path': '/api/fund/link',
+                           'query': 'code=601808&as_of=2026-12-31&bar_end=2026-12-31&period=4&fq=1'})()
+        one = lambda k, d='': {'code': '601808', 'as_of': '2026-12-31', 'bar_end': '2026-12-31',
+                               'period': '4', 'fq': '1'}.get(k, d)
+        return api._dispatch('/api/fund/link', one, u)[0]
+
+    try:
+        l1 = call_link()
+        VarServer.delta = 1.5
+        l2 = call_link()
+        check('P0-4 K 线变化后 link input_hash 变化',
+              l1['meta']['input_hash'] != l2['meta']['input_hash'],
+              '%s -> %s' % (l1['meta']['input_hash'][:8], l2['meta']['input_hash'][:8]))
+    finally:
+        link._server_module = _orig_srv_h
+        link._TECH_CACHE.clear()
+finally:
+    if _orig_env_h is None:
+        os.environ.pop('FUND_DB_PATH', None)
+    else:
+        os.environ['FUND_DB_PATH'] = _orig_env_h
+    api._CACHE.clear()
+    hconn.close()
+    shutil.rmtree(H_TMP, ignore_errors=True)
+
 conn.close()
+if _ORIG_FUND_DB_PATH is None:
+    os.environ.pop('FUND_DB_PATH', None)
+else:
+    os.environ['FUND_DB_PATH'] = _ORIG_FUND_DB_PATH
 shutil.rmtree(TMP, ignore_errors=True)
 print('\n阶段六测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))
 sys.exit(1 if FAIL else 0)

@@ -191,7 +191,7 @@ def technical_snapshot(code, period, fq, bar_end, market='1', use_chan=True, for
             'source': source, 'source_api': '/api/kline (server.get_kline 只读复用)',
             'code': code, 'market': str(market), 'period': str(period), 'fq': str(fq),
             'pname': pname, 'bar_end': bar_end, 'actual_last_bar': str(bars[-1].get('d') or ''),
-            'truncated_to_bar_end': True,
+            'truncated_to_bar_end': True, 'bars_digest': timegate.config_digest(bars),
             'features': _features(bars, cfg),
             'chan_reference': _chan_reference(bars, code, name, period, pname, fq) if use_chan
                               else {'available': False, 'reason': '调用方未启用缠论只读摘要'},

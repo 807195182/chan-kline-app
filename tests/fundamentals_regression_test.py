@@ -129,8 +129,8 @@ BASE_CMDS = [
     ('sectest', [PY, 'tests/sectest.py'], '全部通过'),
     ('fundamentals unit 149', [PY, 'tests/fundamentals_unit_test.py'], '单元测试：149 通过，0 失败'),
     ('fundamentals api 125', [PY, 'tests/fundamentals_api_test.py'], 'API/异常隔离测试：125 通过，0 失败'),
-    ('fundamentals valuation 51', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：51 通过，0 失败'),
-    ('fundamentals stage6 30', [PY, 'tests/fundamentals_stage6_test.py'], '阶段六测试：30 通过，0 失败'),
+    ('fundamentals valuation 55', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：55 通过，0 失败'),
+    ('fundamentals stage6 39', [PY, 'tests/fundamentals_stage6_test.py'], '阶段六测试：39 通过，0 失败'),
 ]
 for name, cmd, needle in BASE_CMDS:
     try:

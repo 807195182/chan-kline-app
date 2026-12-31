@@ -38,6 +38,11 @@ def check(name, cond, extra=''):
 
 TMP = tempfile.mkdtemp(prefix='fund_api_')
 FIXTURE = os.path.join(TMP, 'fixture.db')
+_ORIG_FUND_DB_PATH = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = FIXTURE
+assert (os.path.abspath(store.db_path()) == os.path.abspath(FIXTURE)
+        and os.path.commonpath([os.path.abspath(TMP), os.path.abspath(store.db_path())]) == os.path.abspath(TMP)), \
+    'P0-1 api test db_path must stay in TMP: %s' % store.db_path()
 
 INCOME = 'akshare_em:stock_profit_sheet_by_report_em'
 
@@ -1211,6 +1216,10 @@ for idx, (name, broken_code) in enumerate([('syntax', 'def broken(:\n'), ('missi
         sp.wait(timeout=10)
         shutil.rmtree(d, ignore_errors=True)
 
+if _ORIG_FUND_DB_PATH is None:
+    os.environ.pop('FUND_DB_PATH', None)
+else:
+    os.environ['FUND_DB_PATH'] = _ORIG_FUND_DB_PATH
 shutil.rmtree(TMP, ignore_errors=True)
 print('\nAPI/异常隔离测试：%d 通过，%d 失败 %s' % (PASS, len(FAIL), FAIL or ''))
 sys.exit(1 if FAIL else 0)

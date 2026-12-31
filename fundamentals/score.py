@@ -97,6 +97,19 @@ def _latest_sel(conn, table, code, as_of, mode, period_col):
     return ok, sels
 
 
+def _sel_ref(sel):
+    """从时点闸门选择结果取引用；adopted_id 必须来自 adopted 而非事实行。"""
+    ch = (sel or {}).get('chosen') or {}
+    ad = (sel or {}).get('adopted') or {}
+    return {
+        'raw_ref': ch.get('raw_ref'),
+        'adopted_id': ad.get('adopted_id') or ch.get('adopted_id'),
+        'announce_date': ch.get('announce_date'),
+        'period_key': (sel or {}).get('period_key'),
+        'source_id': ch.get('source_id'),
+    }
+
+
 def _shareholder_indicators(conn, code, as_of, mode, cfg, warnings):
     """股东维度衍生指标，全部经统一时点闸门；返回 (指标集, 是否存在未决冲突)。"""
     out = {}
@@ -105,13 +118,15 @@ def _shareholder_indicators(conn, code, as_of, mode, cfg, warnings):
     conflict = conflict or any(s['status'] == 'conflict' for s in ins_sels)
     if ins_ok:
         lp = ins_ok[0]['period_key']
-        rows = [s['chosen'] for s in ins_ok if s['period_key'] == lp]
+        sel_rows = [s for s in ins_ok if s['period_key'] == lp and s.get('chosen')]
+        rows = [s['chosen'] for s in sel_rows]
         ratio = sum(_num(r.get('ratio')) or 0.0 for r in rows)
+        refs = [_sel_ref(s) for s in sel_rows]
         out['institution_ratio'] = {
             'value': round(ratio, 4), 'unit': '%', 'period': lp,
             'quality': 'ok', 'disclosure_status': '已披露数据',
             'note': '披露口径加总，机构类型可能重叠，不等于全部机构持仓',
-            'source_ref': {'raw_ref': rows[0].get('raw_ref'), 'adopted_id': rows[0].get('adopted_id')},
+            'source_ref': refs[0] if refs else None, 'source_refs': refs,
         }
         warnings.append('机构持股比例为披露口径加总，不同类型可能重叠，不等于全部机构持仓')
     else:
@@ -125,18 +140,19 @@ def _shareholder_indicators(conn, code, as_of, mode, cfg, warnings):
     for s in sorted(shc_ok, key=lambda x: str(x.get('period_key') or ''), reverse=True):
         v = _num((s.get('chosen') or {}).get('holder_count'))
         if v is not None and v > 0 and s['period_key'] not in [p for p, _, _ in seq]:
-            seq.append((s['period_key'], v, s['chosen']))
+            seq.append((s['period_key'], v, s))
         if len(seq) >= min_periods:
             break
     if len(seq) >= min_periods and seq[0][0] != seq[1][0]:
         cur, prev = seq[0][1], seq[1][1]
         chg = (cur - prev) / prev * 100.0
+        refs = [_sel_ref(x[2]) for x in seq[:min_periods]]
         out['shareholder_count_change'] = {
             'value': round(chg, 4), 'unit': '%', 'period': seq[0][0], 'prev_period': seq[1][0],
             'quality': 'ok', 'disclosure_status': '已披露数据',
             'consecutive_periods': len(seq),
             'note': '仅作统计描述，不构成主力吸筹/出货推断',
-            'source_ref': {'raw_ref': seq[0][2].get('raw_ref'), 'adopted_id': seq[0][2].get('adopted_id')},
+            'source_ref': refs[0], 'source_refs': refs,
         }
     else:
         out['shareholder_count_change'] = {
@@ -153,11 +169,12 @@ def _shareholder_indicators(conn, code, as_of, mode, cfg, warnings):
         row = plg_ok[0]['chosen']
         ratio = _num(row.get('pledge_ratio'))
         if ratio is not None:
+            refs = [_sel_ref(plg_ok[0])]
             out['pledge_ratio'] = {
                 'value': round(ratio, 4), 'unit': '%', 'period': plg_ok[0]['period_key'],
                 'denominator_basis': row.get('denominator_basis'),
                 'quality': 'ok', 'disclosure_status': '已披露数据',
-                'source_ref': {'raw_ref': row.get('raw_ref'), 'adopted_id': row.get('adopted_id')},
+                'source_ref': refs[0], 'source_refs': refs,
             }
         else:
             out['pledge_ratio'] = {'value': None, 'unit': '%', 'quality': 'missing',
@@ -226,11 +243,12 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
     # 构造候选项观察值（统一 6 类状态）
     candidates = {}
     for key, rec in by_key.items():
+        refs = _rec_refs(rec)
         candidates[key] = {
             'value': rec.get('value'), 'unit': rec.get('unit'), 'period': rec.get('period'),
             'quality': rec.get('quality'), 'disclosure_status': rec.get('disclosure_status'),
-            'formula': rec.get('formula'), 'source_ref': _rec_ref(rec),
-            'restated_after_as_of': rec.get('restated_after_as_of'),
+            'formula': rec.get('formula'), 'source_ref': refs[0] if refs else None,
+            'source_refs': refs, 'restated_after_as_of': rec.get('restated_after_as_of'),
         }
     for key, rec in dict(sh_ind, **val_ind).items():
         candidates.setdefault(key, rec)
@@ -242,6 +260,12 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
                     or sh_conflict)
     if any_conflict:
         warnings.insert(0, '数据存在差异：冲突指标已排除出评分且不补零')
+    restated_sels = [s for s in sels if s.get('restated_after_as_of') and s.get('chosen')]
+    for s in restated_sels:
+        upd = (s['chosen'].get('update_date') or s['chosen'].get('raw_version') or '')
+        warnings.append('未来重述数据：%s %s 更新日 %s 晚于 as_of=%s，已纳入时点闸门可见集'
+                        % (s.get('period_key'), (s.get('group') or {}).get('statement_type') or '',
+                           upd, as_of))
 
     min_cov = float(cfg.get('min_verified_coverage') or 0.6)
     domain_covs = {d: _domain_coverage(cov, d, cfg)
@@ -295,6 +319,9 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
                     'period': cand.get('period'), 'quality': qual,
                     'disclosure_status': status, 'normalized_score': None,
                     'status': st, 'period_basis': 'derived' if key in sh_ind or key in val_ind else 'reported',
+                    'restated_after_as_of': bool(cand.get('restated_after_as_of')),
+                    'source_ref': cand.get('source_ref'),
+                    'source_refs': cand.get('source_refs') or [],
                 }
         picked_by_group[gkey] = picked
 
@@ -331,6 +358,7 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
     weight_factor = scale / enabled_max_total if enabled_max_total > 0 else 0.0
     nominal_weights, effective_weights = {}, {}
     group_totals = {g['key']: 0.0 for g in cfg['groups']}
+    restated_picked = []
 
     # 3) 组内动态重算有效权重并打分
     for g in cfg['groups']:
@@ -359,11 +387,14 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
                 pts = _round(eff * norm, 4) if norm is not None else None
                 st = 'scored'
                 group_totals[gkey] += pts or 0.0
+                if cand.get('restated_after_as_of'):
+                    restated_picked.append(key)
             effective_weights[key] = eff
             raw_indicators[key].update({
                 'normalized_score': _round(norm, 4), 'effective_weight': _round(eff, 4),
                 'score': pts, 'status': st, 'band': band,
-                'source_ref': cand.get('source_ref'), 'value': value,
+                'source_ref': cand.get('source_ref'), 'source_refs': cand.get('source_refs') or [],
+                'value': value,
             })
             ms['items'].append({
                 'key': key, 'family': fam, 'nominal_weight': nominal,
@@ -387,16 +418,21 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
     applied_ded = min(raw_ded, cap)
     total_score = max(0.0, total - applied_ded)
 
-    # 4) 总分门禁：有效权重 ≥ 阈值、无未决冲突、至少一个启用组
+    # 4) 总分门禁：有效权重 ≥ 阈值、无未决冲突、计分项不含未来重述
     min_weight = float(cfg.get('min_total_effective_weight') or 60.0)
-    can_score = (enabled_max_total >= min_weight) and (not any_conflict)
+    can_score = (enabled_max_total >= min_weight) and (not any_conflict) and (not restated_picked)
+    status_reason = None
     if not can_score:
         total_score = None
         if any_conflict:
-            warnings.append('存在未决多源冲突，按 §5.2.1 不输出综合总分')
+            status_reason = '存在未决多源冲突，按 §5.2.1 不输出综合总分'
+        elif restated_picked:
+            status_reason = ('计分项涉及更新日晚于 as_of 的未来重述数据（%s），不输出综合总分'
+                             % '、'.join(sorted(restated_picked)))
         else:
-            warnings.append('启用分组有效满分 %.1f < %.1f，按 §3.6 标记「数据不足」不输出综合总分'
-                            % (enabled_max_total, min_weight))
+            status_reason = ('启用分组有效满分 %.1f < %.1f，按 §3.6 标记「数据不足」不输出综合总分'
+                             % (enabled_max_total, min_weight))
+        warnings.append(status_reason)
     status = '数据存在差异' if any_conflict else ('已披露数据' if can_score else '数据不足')
     quality = 'conflict' if any_conflict else ('ok' if can_score and not warnings else 'partial')
 
@@ -430,18 +466,24 @@ def compute_score(conn, code, as_of, mode=timegate.DEFAULT_MODE, config=None,
         'data_quality': {
             'quality': quality, 'disclosure_status': status, 'query_mode': mode,
             'metrics_period': mres.get('period'), 'warnings': warnings,
+            'status_reason': status_reason, 'restated_picked': restated_picked,
         },
         'warnings': warnings,
     }
     return result
 
 
-def _rec_ref(rec):
+def _rec_refs(rec):
+    """返回指标涉及的全部输入期次与报表引用（不折叠为首条）。"""
+    refs = []
     for inp in (rec.get('inputs') or []):
-        if inp.get('raw_ref') or inp.get('adopted_id'):
-            return {'raw_ref': inp.get('raw_ref'), 'adopted_id': inp.get('adopted_id'),
-                    'announce_date': inp.get('announce_date')}
-    return None
+        if inp.get('raw_ref') or inp.get('adopted_id') or inp.get('announce_date'):
+            refs.append({
+                'raw_ref': inp.get('raw_ref'), 'adopted_id': inp.get('adopted_id'),
+                'announce_date': inp.get('announce_date'),
+                'period_key': inp.get('period_key'), 'source_id': inp.get('source_id'),
+            })
+    return refs
 
 
 def persist(conn, code, as_of, res, input_hash):
@@ -458,9 +500,10 @@ def persist(conn, code, as_of, res, input_hash):
     created = _now()
     refs = set()
     for rec in (res.get('raw_indicators') or {}).values():
-        sr = rec.get('source_ref') or {}
-        if sr.get('raw_ref'):
-            refs.add(sr['raw_ref'])
+        srs = rec.get('source_refs') or ([rec['source_ref']] if rec.get('source_ref') else [])
+        for sr in srs:
+            if isinstance(sr, dict) and sr.get('raw_ref'):
+                refs.add(sr['raw_ref'])
     conn.execute(
         'INSERT INTO fundamental_scores (code, as_of, rule_version, coverage_rule_version, input_hash, '
         'created_at, module_scores_json, weights_json, raw_indicators_json, data_quality_json, '
@@ -487,13 +530,10 @@ def main(argv=None):
     conn = sqlite3.connect(args.db or store.db_path())
     conn.row_factory = sqlite3.Row
     try:
+        from . import api
         res = compute_score(conn, args.code, args.as_of, args.mode)
-        raw_ids, adopted_ids = timegate.collect_refs(res)
-        ih = timegate.input_hash(args.code, args.as_of, args.mode, params={'view': 'score'},
-                                 raw_ids=raw_ids, adopted_ids=adopted_ids,
-                                 rule_version=res['rule_version'],
-                                 coverage_rule_version=res['coverage_rule_version'],
-                                 formula_version=FORMULA_VERSION)
+        ih = api.input_hash_for('score', args.code, args.as_of, args.mode, res,
+                                query='code=%s&as_of=%s' % (args.code, args.as_of))
         written = persist(conn, args.code, args.as_of, res, ih) if args.write else None
         print(json.dumps({'ok': True, 'code': args.code, 'as_of': args.as_of, 'mode': args.mode,
                           'total_score': res['total_score'], 'total_score_status': res['total_score_status'],

@@ -495,9 +495,17 @@ def select(conn, dataset, code, as_of, mode, period_key):
     return res[0]
 
 
+def config_digest(obj):
+    """配置规范化内容摘要（与字段顺序、空白无关；内容变则摘要变）。"""
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
 def input_hash(code, as_of, mode, params=None, raw_ids=(), adopted_ids=(), rule_version='',
-               coverage_rule_version='', formula_version='', industry_version=''):
-    """统一输入哈希：必须包含 query_mode/as_of/code/参数/引用 raw_id+adopted_id/规则版本。"""
+               coverage_rule_version='', formula_version='', industry_version='',
+               config_digests=None, extra=None):
+    """统一输入哈希：包含 query_mode/as_of/code/参数/全部 raw_id+adopted_id/规则版本/
+    估值参数与规则配置的规范化内容摘要/额外输入（如截断后 K 线摘要）。"""
     validate_mode(mode)
     payload = {
         'code': code,
@@ -510,6 +518,8 @@ def input_hash(code, as_of, mode, params=None, raw_ids=(), adopted_ids=(), rule_
         'coverage_rule_version': coverage_rule_version or '',
         'formula_version': formula_version or '',
         'industry_version': industry_version or '',
+        'config_digests': dict(sorted((config_digests or {}).items())),
+        'extra': dict(sorted((extra or {}).items())),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()

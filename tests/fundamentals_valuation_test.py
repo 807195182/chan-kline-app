@@ -21,6 +21,14 @@ PASS, FAIL = 0, []
 TMP = tempfile.mkdtemp(prefix='fund_val_')
 DB = os.path.join(TMP, 'val.db')
 CFG = os.path.join(TMP, 'params.json')
+_ORIG_FUND_DB_PATH = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = DB
+
+# 失败断言（P0-1）：库路径必须落在临时目录，不得误读真实 tools/fundamentals.db
+assert (os.path.abspath(store.db_path()) == os.path.abspath(DB)
+        and os.path.commonpath([os.path.abspath(TMP), os.path.abspath(store.db_path())]) == os.path.abspath(TMP)), \
+    'P0-1 valuation test db_path must stay in TMP: %s' % store.db_path()
+
 conn = store.init_db(DB)
 registry.register_all(conn)
 SRC_INC = 'akshare_em:stock_profit_sheet_by_report_em'
@@ -44,6 +52,7 @@ def base_config():
     p['param_set_version'] = 'test-dcf-v1.0'
     p['effective_from'] = '2020-01-01'
     p['updated_at'] = '2020-01-01'
+    p['based_on_periods'] = ['2024-12-31', '2025-12-31']
     p['scenarios']['optimistic']['g_rev'] = [0.04] * 5
     p['scenarios']['base']['g_rev'] = [0.03] * 5
     p['scenarios']['conservative']['g_rev'] = [0.01] * 5
@@ -247,6 +256,30 @@ for st in ('income', 'balance', 'cashflow'):
 check('system_known 有采用指针后可见当期基期',
       valuation.load_base(conn, '601808', '2026-12-31', 'system_known', p)['period'] == '2025-12-31')
 
+# ---------- 5b. P0-2 参数形成时点与引用财报时点可见性 ----------
+check('P0-2 真实参数不得倒填：2025-01-15 与 2026-01-15 均未形成',
+      valuation.load_params('601808', '2025-01-15') is None
+      and valuation.load_params('601808', '2026-01-15') is None)
+_check_based = copy.deepcopy(cfg_hist)
+_p_based = _check_based['param_sets'][0]
+_p_based['effective_from'] = '2020-01-01'
+_p_based['updated_at'] = '2020-01-01'
+_p_based['based_on_periods'] = ['2025-12-31']
+_check_based['param_sets'] = [_p_based]
+CB = os.path.join(TMP, 'based_on.json')
+open(CB, 'w', encoding='utf-8').write(json.dumps(_check_based, ensure_ascii=False))
+try:
+    p_early = valuation.load_params('601808', '2026-01-15', conn=conn, path=CB)
+except TypeError:
+    p_early = 'signature-unsupported'
+check('P0-2 引用财报在 as_of 不可见时返回参数尚未形成', p_early is None, str(p_early)[:80])
+try:
+    p_visible = valuation.load_params('601808', '2026-12-31', conn=conn, path=CB)
+except TypeError:
+    p_visible = None
+check('P0-2 引用财报可见后同一参数集可用',
+      isinstance(p_visible, dict) and p_visible['param_set_version'] == _p_based['param_set_version'])
+
 # ---------- 6. 只追加持久化 ----------
 fc_all = valuation.compute_forecast(conn, '601808', '2026-12-31', 'public_information', path=CFG)
 w1 = valuation.persist(conn, '601808', '2026-12-31', 'public_information', fc_all, v)
@@ -264,8 +297,6 @@ check('模型产出表只追加不可覆盖', blocked
 # ---------- 7. API 端点（临时夹具 + monkeypatch 配置路径） ----------
 orig_path = valuation.config_path
 valuation.config_path = lambda: CFG
-orig_db = os.environ.get('FUND_DB')
-os.environ['FUND_DB'] = DB
 api._CACHE.clear()
 
 
@@ -295,6 +326,20 @@ try:
           status == 200 and not payload['ok'] and payload['meta']['quality'] == 'missing')
     check('PENDING_STAGE 不含 forecast/valuation',
           'forecast' not in api.PENDING_STAGE and 'valuation' not in api.PENDING_STAGE)
+    va1, _ = call_api('/api/fund/valuation?code=601808&as_of=2026-12-31')
+    cfg_mod = copy.deepcopy(CFG_DATA)
+    cfg_mod['param_sets'][0]['wacc']['erp'] = 0.08
+    open(CFG, 'w', encoding='utf-8').write(json.dumps(cfg_mod, ensure_ascii=False, indent=2))
+    api._CACHE.clear()
+    va2, _ = call_api('/api/fund/valuation?code=601808&as_of=2026-12-31')
+    check('P0-4 修改估值参数内容后估值与 input_hash 均变化',
+          va1['data']['dcf_range']['value_mid'] != va2['data']['dcf_range']['value_mid']
+          and va1['meta']['input_hash'] != va2['meta']['input_hash'],
+          '%s -> %s / %s -> %s' % (va1['data']['dcf_range']['value_mid'],
+                                   va2['data']['dcf_range']['value_mid'],
+                                   va1['meta']['input_hash'][:8], va2['meta']['input_hash'][:8]))
+    open(CFG, 'w', encoding='utf-8').write(json.dumps(CFG_DATA, ensure_ascii=False, indent=2))
+    api._CACHE.clear()
     try:
         api._dispatch('/api/fund/valuation', lambda k, d='': {'code': '601808', 'model': 'invalid'}.get(k, d),
                       type('U', (), {'path': '/api/fund/valuation', 'query': 'code=601808&model=invalid'})())
@@ -304,10 +349,10 @@ try:
     check('非法 model 参数返回 400', bad_ok)
 finally:
     valuation.config_path = orig_path
-    if orig_db is None:
-        os.environ.pop('FUND_DB', None)
+    if _ORIG_FUND_DB_PATH is None:
+        os.environ.pop('FUND_DB_PATH', None)
     else:
-        os.environ['FUND_DB'] = orig_db
+        os.environ['FUND_DB_PATH'] = _ORIG_FUND_DB_PATH
 
 print('阶段五测试：%d 通过，%d 失败' % (PASS, len(FAIL)))
 if FAIL:

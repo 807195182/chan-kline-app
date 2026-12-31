@@ -69,8 +69,25 @@ def load_config(path=None):
         return json.load(f)
 
 
-def load_params(code, as_of, param_set_version=None, path=None):
-    """取该 as_of 时点已形成的按 code 独立参数集；无配置/未形成返回 None（绝不借用他股）。"""
+def _periods_visible(conn, code, as_of, mode, periods):
+    """按同一 (as_of, mode) 时点闸门检查参数集引用的全部报告期是否可见且无未决冲突。"""
+    if conn is None or not periods:
+        return True
+    sels = timegate.select_many(conn, 'financial_reports', code, as_of, mode)
+    by_period = {}
+    for sel in sels:
+        p = sel.get('period_key')
+        if p:
+            by_period.setdefault(p, []).append(sel)
+    for p in periods:
+        groups = by_period.get(p) or []
+        if not groups or any(s.get('status') == 'conflict' or not s.get('chosen') for s in groups):
+            return False
+    return True
+
+
+def load_params(code, as_of, param_set_version=None, path=None, conn=None, mode='public_information'):
+    """取该 as_of 时点已形成的按 code 独立参数集；无配置/未形成/引用财报不可见返回 None（绝不借用他股）。"""
     cfg = load_config(path)
     candidates = []
     for p in cfg.get('param_sets') or ():
@@ -81,6 +98,8 @@ def load_params(code, as_of, param_set_version=None, path=None):
         eff = p.get('effective_from') or ''
         upd = p.get('updated_at') or ''
         if eff > as_of or upd > as_of:
+            continue
+        if not _periods_visible(conn, code, as_of, mode, p.get('based_on_periods') or ()):
             continue
         candidates.append(p)
     if not candidates:
@@ -502,9 +521,9 @@ def _relative_value(base, params, model):
 
 
 def compute_forecast(conn, code, as_of, mode, scenario=None, param_set_version=None, path=None):
-    params = load_params(code, as_of, param_set_version=param_set_version, path=path)
+    params = load_params(code, as_of, param_set_version=param_set_version, path=path, conn=conn, mode=mode)
     if params is None:
-        raise ValuationError('该 as_of 时点尚无已形成的 %s 盈利预测参数集（未配置或参数形成日晚于 as_of），拒绝借用其他标的参数' % code)
+        raise ValuationError('该 as_of 时点尚无已形成的 %s 盈利预测参数集（未配置、参数尚未形成或所引用财报尚未可见），拒绝借用其他标的参数' % code)
     base = load_base(conn, code, as_of, mode, params)
     scens = (scenario,) if scenario else SCENARIOS
     out = {}
@@ -537,9 +556,9 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
     """计算三情景估值区间与敏感性；model 指定时仍计算三情景区间，但主结果聚焦该模型。"""
     if model not in MODELS:
         raise ValuationError('未知估值模型：%s' % model, status='error')
-    params = load_params(code, as_of, param_set_version=param_set_version, path=path)
+    params = load_params(code, as_of, param_set_version=param_set_version, path=path, conn=conn, mode=mode)
     if params is None:
-        raise ValuationError('该 as_of 时点尚无已形成的 %s 估值参数集（未配置或参数形成日晚于 as_of），拒绝借用其他标的参数' % code)
+        raise ValuationError('该 as_of 时点尚无已形成的 %s 估值参数集（未配置、参数尚未形成或所引用财报尚未可见），拒绝借用其他标的参数' % code)
     base = load_base(conn, code, as_of, mode, params)
     rates = discount_rates(base, params)
     g = _num(params['terminal']['g'])
