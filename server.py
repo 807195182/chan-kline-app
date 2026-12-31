@@ -6553,6 +6553,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send({'error': '外盘报价失败：%s' % e})
 
+        if u.path.startswith('/api/fund/'): return __import__('fundamentals.guard', fromlist=['dispatch']).dispatch(u, one, self._send)
         if u.path.startswith('/api/'):
             return self._send({'error': 'not implemented: ' + u.path}, 404)
 
