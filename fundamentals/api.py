@@ -10,7 +10,7 @@ import sqlite3
 import time
 from datetime import date, datetime, timedelta
 
-from . import coverage, industry, metrics, normalize, risks, store, timegate
+from . import coverage, industry, metrics, normalize, risks, store, timegate, valuation
 
 CODE_RE = re.compile(r'^\d{6}$')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -43,8 +43,6 @@ ROUTES = {
 
 PENDING_STAGE = {
     'industry': ('阶段四（行业横向比较）', 'industry_not_implemented'),
-    'forecast': ('阶段五（盈利预测与估值）', 'forecast_not_implemented'),
-    'valuation': ('阶段五（盈利预测与估值）', 'valuation_not_implemented'),
     'score': ('阶段六（综合评分）', 'score_not_implemented'),
     'link': ('阶段六（技术面联动）', 'link_not_implemented'),
     'report': ('阶段七（前端集成与研究报告）', 'report_not_implemented'),
@@ -1239,6 +1237,63 @@ def _handle_status(conn, code, as_of, mode, one):
     return _envelope(code, as_of, mode, data, meta, ok=have_data), 200
 
 
+def _model_meta(res):
+    """阶段五模型产出的统一 meta：绑定基期引用、公式版本与「模型预测」口径声明。"""
+    refs = res.get('base_refs') or []
+    first = refs[0] if refs else {}
+    warnings = list(res.get('warnings') or [])
+    return {
+        'source_id': valuation.SOURCE_ID,
+        'raw_ref': first.get('raw_ref'),
+        'adopted_id': first.get('adopted_id'),
+        'announce_date': first.get('announce_date'),
+        'fetched_at': first.get('fetched_at'),
+        'visibility': 'visible' if refs else 'blocked',
+        'formula_version': res.get('formula_version') or valuation.FORMULA_VERSION,
+        'quality': 'partial' if warnings else 'ok',
+        'disclosure_status': res.get('disclosure_status') or '模型预测',
+        'warnings': warnings,
+        'input_refs_count': len(refs),
+    }
+
+
+def _model_error(code, as_of, mode, exc):
+    status = getattr(exc, 'status', 'missing')
+    quality = 'conflict' if status == 'conflict' else 'missing'
+    meta = {'quality': quality,
+            'disclosure_status': '数据存在差异' if quality == 'conflict' else '数据暂不可获取',
+            'warnings': [str(exc)]}
+    if getattr(exc, 'applicability', None):
+        meta['model_applicability'] = exc.applicability
+    return _envelope(code, as_of, mode, {'error': str(exc), 'status': status}, meta, ok=False), 200
+
+
+def _handle_forecast(conn, code, as_of, mode, one):
+    scenario = _opt_enum(one, 'scenario', valuation.SCENARIOS) or None
+    try:
+        res = valuation.compute_forecast(conn, code, as_of, mode, scenario=scenario)
+    except valuation.ValuationError as exc:
+        return _model_error(code, as_of, mode, exc)
+    return _envelope(code, as_of, mode, res, _model_meta(res), ok=True), 200
+
+
+def _handle_valuation(conn, code, as_of, mode, one):
+    model = _opt_enum(one, 'model', valuation.MODELS, default='dcf')
+    scenario = _opt_enum(one, 'scenario', valuation.SCENARIOS) or None
+    try:
+        res = valuation.compute_valuation(conn, code, as_of, mode, model=model, scenario=scenario)
+    except valuation.ValuationError as exc:
+        return _model_error(code, as_of, mode, exc)
+    meta = _model_meta(res)
+    base_sc = (res.get('scenarios') or {}).get('base') or {}
+    if (base_sc.get('fcfe_cross_check') or {}).get('conflict'):
+        if meta['quality'] == 'ok':
+            meta['quality'] = 'conflict'
+            meta['disclosure_status'] = '数据存在差异'
+    ok = bool(res['model_applicability']['applicable']) and res['dcf_range']['value_mid'] is not None
+    return _envelope(code, as_of, mode, res, meta, ok=ok), 200
+
+
 def _pending_endpoint(name, code, as_of, mode):
     stage, warn = PENDING_STAGE[name]
     return _envelope(code, as_of, mode, {}, {
@@ -1319,12 +1374,16 @@ def _execute(conn, name, code, as_of, mode, one):
         return _handle_sh_profile(conn, code, as_of, mode, one)
     if name == 'status':
         return _handle_status(conn, code, as_of, mode, one)
+    if name == 'forecast':
+        return _handle_forecast(conn, code, as_of, mode, one)
+    if name == 'valuation':
+        return _handle_valuation(conn, code, as_of, mode, one)
     raise _BadRequest('未知端点')
 
 
 def _config_stamp():
-    parts = [metrics.FORMULA_VERSION]
-    for p in (risks.config_path(), industry.config_path()):
+    parts = [metrics.FORMULA_VERSION, valuation.FORMULA_VERSION]
+    for p in (risks.config_path(), industry.config_path(), valuation.config_path()):
         try:
             parts.append(os.stat(p).st_mtime_ns)
         except OSError:
@@ -1367,7 +1426,9 @@ def _db_flow(name, code, as_of, mode, one, query):
             payload['meta']['input_hash'] = timegate.input_hash(
                 code, as_of, mode, params=params, raw_ids=raw_ids, adopted_ids=adopted_ids,
                 rule_version=_rule_version(), coverage_rule_version=coverage.COVERAGE_RULE_VERSION,
-                formula_version=metrics.FORMULA_VERSION, industry_version=_industry_version())
+                formula_version=metrics.FORMULA_VERSION + (
+                    '+' + valuation.FORMULA_VERSION if name in ('forecast', 'valuation') else ''),
+                industry_version=_industry_version())
     except _DbMissing:
         return _stale_or_503(base_key, missing=True)
     except _DbBusy:

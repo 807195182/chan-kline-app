@@ -111,7 +111,8 @@ check('不触碰冻结/账本/浏览器存储', not forbidden, ','.join(forbidde
 r = run([PY, '-m', 'py_compile', 'server.py', 'fundamentals/store.py', 'fundamentals/timegate.py',
          'fundamentals/normalize.py', 'fundamentals/api.py', 'fundamentals/collect.py',
          'fundamentals/sources/base.py', 'fundamentals/sources/registry.py', 'fundamentals/sources/akshare_em.py',
-         'fundamentals/sources/cninfo.py', 'fundamentals/sources/baostock.py'])
+         'fundamentals/sources/cninfo.py', 'fundamentals/sources/baostock.py',
+         'fundamentals/conflicts.py', 'fundamentals/valuation.py'])
 check('python 语法检查', r.returncode == 0, r.stderr.strip()[:100])
 r = run(['node', '--check', 'app.js', 'chan.js', 'tests/chan.test.js', 'strategy.js', 'notify_scan.js',
          'boot.js', 'sw.js'])
@@ -125,6 +126,9 @@ BASE_CMDS = [
     ('sw_startup', ['node', 'tests/sw_startup_test.js'], 'passed'),
     ('smoke', [PY, 'tests/smoke.py'], 'api/kline 000001 日'),
     ('sectest', [PY, 'tests/sectest.py'], '全部通过'),
+    ('fundamentals unit 149', [PY, 'tests/fundamentals_unit_test.py'], '单元测试：149 通过，0 失败'),
+    ('fundamentals api 125', [PY, 'tests/fundamentals_api_test.py'], 'API/异常隔离测试：125 通过，0 失败'),
+    ('fundamentals valuation 51', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：51 通过，0 失败'),
 ]
 for name, cmd, needle in BASE_CMDS:
     try:
