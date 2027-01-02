@@ -80,7 +80,8 @@ check('guard.py 仅 import importlib + 单一 dispatch', imports == ['importlib'
 
 # 4) 分析层/接口层不依赖第三方 SDK、不碰禁碰名称
 STDLIB_OK = {'json', 'os', 're', 'sqlite3', 'time', 'datetime', 'hashlib', 'urllib', 'uuid', 'importlib',
-             'argparse', 'sys', 'dataclasses', 'copy', 'threading', 'statistics'}
+             'argparse', 'sys', 'dataclasses', 'copy', 'threading', 'statistics', 'queue', 'subprocess',
+             'decimal', 'collections', 'functools', 'typing', 'pathlib', 'tempfile', 'shutil'}
 fund_files = []
 for base, _dirs, files in os.walk(os.path.join(ROOT, 'fundamentals')):
     for f in files:
@@ -127,10 +128,10 @@ BASE_CMDS = [
     ('sw_startup', ['node', 'tests/sw_startup_test.js'], 'passed'),
     ('smoke', [PY, 'tests/smoke.py'], 'api/kline 000001 日'),
     ('sectest', [PY, 'tests/sectest.py'], '全部通过'),
-    ('fundamentals unit 149', [PY, 'tests/fundamentals_unit_test.py'], '单元测试：149 通过，0 失败'),
+    ('fundamentals unit 151', [PY, 'tests/fundamentals_unit_test.py'], '单元测试：151 通过，0 失败'),
     ('fundamentals api 125', [PY, 'tests/fundamentals_api_test.py'], 'API/异常隔离测试：125 通过，0 失败'),
-    ('fundamentals valuation 55', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：55 通过，0 失败'),
-    ('fundamentals stage6 39', [PY, 'tests/fundamentals_stage6_test.py'], '阶段六测试：39 通过，0 失败'),
+    ('fundamentals valuation 68', [PY, 'tests/fundamentals_valuation_test.py'], '阶段五测试：68 通过，0 失败'),
+    ('fundamentals stage6 51', [PY, 'tests/fundamentals_stage6_test.py'], '阶段六测试：51 通过，0 失败'),
 ]
 for name, cmd, needle in BASE_CMDS:
     try:
