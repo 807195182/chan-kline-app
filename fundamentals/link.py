@@ -8,7 +8,9 @@
 """
 import json
 import os
+import queue
 import sys
+import threading
 import time
 
 from . import score, timegate
@@ -35,6 +37,8 @@ def load_config(path=None):
         cfg = json.load(f)
     if not isinstance(cfg, dict) or not cfg.get('rule_version'):
         raise ValueError('联动规则配置非法：需包含 rule_version')
+    if not isinstance(cfg.get('technical'), dict) or not isinstance(cfg.get('agreement'), dict):
+        raise ValueError('联动规则配置非法：需包含 technical 与 agreement 对象')
     return cfg
 
 
@@ -122,7 +126,7 @@ def _features(bars, cfg):
     }
 
 
-def _chan_reference(bars, code, name, period, pname, fq):
+def _chan_reference(bars, code, name, period, pname, fq, node_timeout=3.0):
     """只读调用 chan_eval.js 获取缠论结构摘要；失败降级不影响主响应。"""
     if not os.path.exists(CHAN_EVAL_JS) or len(bars) < 8:
         return {'available': False, 'reason': '缠论桥接脚本不可用或 K 线不足', 'quality': 'missing'}
@@ -131,7 +135,8 @@ def _chan_reference(bars, code, name, period, pname, fq):
     try:
         import subprocess
         r = subprocess.run([NODE, CHAN_EVAL_JS], input=json.dumps(payload, ensure_ascii=False),
-                           capture_output=True, text=True, encoding='utf-8', timeout=3.0, cwd=ROOT)
+                           capture_output=True, text=True, encoding='utf-8',
+                           timeout=max(0.1, float(node_timeout)), cwd=ROOT)
         if r.returncode:
             return {'available': False, 'reason': 'node 退出 %s' % r.returncode, 'quality': 'missing'}
         j = json.loads(r.stdout or '{}')
@@ -161,6 +166,9 @@ def _chan_reference(bars, code, name, period, pname, fq):
 
 
 def _server_module():
+    running = sys.modules.get('server')
+    if running is not None:
+        return running
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
     import server as sk
@@ -168,16 +176,45 @@ def _server_module():
 
 
 def technical_snapshot(code, period, fq, bar_end, market='1', use_chan=True, force=False):
-    """只读复用 server.get_kline，按 bar_end 截断并计算技术特征与缠论只读摘要。"""
+    """只读复用 server.get_kline，按 bar_end 截断并计算技术特征与缠论只读摘要。
+
+    P1-8：取数与 node 各受总时限约束（link_rules.technical.total_time_limit_s /
+    chan_node_timeout_s）；超时返回「技术面数据暂不可获取」，主线程不被无限占用，
+    超时结果不写入缓存（不长时间缓存失败态）。
+    """
     key = (code, str(market), str(period), str(fq), bar_end, bool(use_chan))
     now = time.time()
     if not force:
         hit = _TECH_CACHE.get(key)
         if hit and now - hit[0] < TECH_TTL:
             return hit[1]
+    cfg = load_config()
+    tc = cfg.get('technical') or {}
+    total_limit = _num(tc.get('total_time_limit_s')) or 8.0
+    node_limit = min(_num(tc.get('chan_node_timeout_s')) or 3.0, total_limit)
+    deadline = time.monotonic() + float(total_limit)
+    timed_out = False
     try:
         sk = _server_module()
-        bars, name, source = sk.get_kline(code, int(market), str(period), 'auto', int(fq))
+        # K 线取数放后台线程并受总时限约束：超时立即返回，不无限占用请求线程
+        q = queue.Queue(maxsize=1)
+
+        def _fetch():
+            try:
+                q.put(sk.get_kline(code, int(market), str(period), 'auto', int(fq)))
+            except Exception as e:  # noqa: BLE001 - 取数异常统一降级
+                q.put(e)
+
+        t = threading.Thread(target=_fetch, daemon=True)
+        t.start()
+        try:
+            got = q.get(timeout=max(0.1, deadline - time.monotonic()))
+        except queue.Empty:
+            timed_out = True
+            raise ValueError('技术面数据暂不可获取：K 线取数超过总时限 %.1fs' % float(total_limit))
+        if isinstance(got, Exception):
+            raise got
+        bars, name, source = got
         if not bars:
             raise ValueError(source or '取不到 K 线')
         # 严格按 bar_end 截断（含当日）；bar_end 之后的 K 线绝不参与
@@ -185,16 +222,19 @@ def technical_snapshot(code, period, fq, bar_end, market='1', use_chan=True, for
         if len(bars) < 20:
             raise ValueError('截至 bar_end 的 K 线不足 20 根（%d）' % len(bars))
         pname = sk.HIST_PERIOD_NAME.get(str(period), str(period))
-        cfg = load_config()
         out = {
             'available': True, 'quality': 'ok', 'disclosure_status': '已披露数据',
             'source': source, 'source_api': '/api/kline (server.get_kline 只读复用)',
             'code': code, 'market': str(market), 'period': str(period), 'fq': str(fq),
+            'fq_note': ('前复权仅为历史展示口径，不代表当时成交价；当 fq=1 时须以复权数据说明，不得解读为当时价'
+                        if str(fq) == '1' else '不复权数据为本段可见的原始日线口径'),
             'pname': pname, 'bar_end': bar_end, 'actual_last_bar': str(bars[-1].get('d') or ''),
             'truncated_to_bar_end': True, 'bars_digest': timegate.config_digest(bars),
             'features': _features(bars, cfg),
-            'chan_reference': _chan_reference(bars, code, name, period, pname, fq) if use_chan
-                              else {'available': False, 'reason': '调用方未启用缠论只读摘要'},
+            'chan_reference': _chan_reference(bars, code, name, period, pname, fq,
+                                              node_timeout=min(float(node_limit),
+                                                               max(0.1, deadline - time.monotonic())))
+                              if use_chan else {'available': False, 'reason': '调用方未启用缠论只读摘要'},
             'research_only': True, 'does_not_override_chan_signals': True,
         }
     except Exception as e:
@@ -203,9 +243,10 @@ def technical_snapshot(code, period, fq, bar_end, market='1', use_chan=True, for
             'bar_end': bar_end, 'error': str(e)[:200],
             'research_only': True, 'does_not_override_chan_signals': True,
         }
-    if len(_TECH_CACHE) > 64:
-        _TECH_CACHE.clear()
-    _TECH_CACHE[key] = (now, out)
+    if not timed_out:
+        if len(_TECH_CACHE) > 64:
+            _TECH_CACHE.clear()
+        _TECH_CACHE[key] = (now, out)
     return out
 
 
@@ -273,7 +314,10 @@ def _fundamental_stance(sres, cfg):
 
 def build_link(conn, code, as_of, mode, period, fq, bar_end, market='1',
                use_chan=True, config=None, score_result=None):
-    """构造联动研究面板；基本面与技术面时点均严格受控。"""
+    """构造联动研究面板；基本面与技术面时点均严格受控。
+
+    P1-8：score_result 已给定时 conn 可为 None（调用方先算完基本面并关闭连接，再取 K 线）。
+    """
     if bar_end > as_of:
         raise ValueError('bar_end 不能晚于 as_of')
     cfg = config or load_config()

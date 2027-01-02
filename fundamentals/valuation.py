@@ -13,7 +13,7 @@ import argparse
 import json
 import os
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 
 from . import store, timegate
 
@@ -37,7 +37,7 @@ def config_path():
 
 
 def _now():
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')
 
 
 def _num(v):
@@ -66,7 +66,48 @@ def _sum_num(items, keys):
 
 def load_config(path=None):
     with open(path or config_path(), 'r', encoding='utf-8') as f:
-        return json.load(f)
+        cfg = json.load(f)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('param_sets'), list):
+        raise ValueError('估值参数配置非法：需包含 param_sets 列表')
+    for p in cfg['param_sets']:
+        if not isinstance(p, dict):
+            raise ValueError('估值参数配置非法：param_set 必须为对象')
+        required = ('code', 'param_set_version', 'model_version', 'effective_from',
+                    'updated_at', 'based_on_periods', 'base_items', 'tax',
+                    'terminal', 'scenarios')
+        missing = [k for k in required if k not in p]
+        if missing:
+            raise ValueError('估值参数配置非法：缺少 %s' % ', '.join(missing))
+    return cfg
+
+
+def _date10(v):
+    s = str(v or '')[:10]
+    try:
+        date.fromisoformat(s)
+        return s
+    except ValueError:
+        return ''
+
+
+def _market_price(conn, as_of, params):
+    """校验市价时效：不得晚于 as_of，不得超过配置时效天数；失效返回 (None, None, reason)。"""
+    m = params.get('market') or {}
+    price = _num(m.get('price_cny'))
+    pdate = _date10(m.get('price_as_of'))
+    max_age = _num(m.get('max_price_age_days'))
+    max_age = int(max_age) if max_age is not None else 30
+    if price is None or price <= 0 or not pdate:
+        return None, None, '未配置 as_of 收盘价'
+    if pdate > as_of:
+        return None, None, '市价日期 %s 晚于 as_of %s，不得使用' % (pdate, as_of)
+    try:
+        age = (date.fromisoformat(as_of) - date.fromisoformat(pdate)).days
+    except ValueError:
+        return None, None, 'as_of 日期非法'
+    if age > max_age:
+        return None, None, '市价距今 %d 天超过时效上限 %d 天' % (age, max_age)
+    return price, pdate, None
 
 
 def _periods_visible(conn, code, as_of, mode, periods):
@@ -168,6 +209,16 @@ def load_base(conn, code, as_of, mode, params):
             warnings.append('基期 %s %s 含更新日晚于 as_of 的重述版本，结果可能包含后续重述' % (period, st))
 
     inc, bal, cf = (_items(trio[s]) for s in ('income', 'balance', 'cashflow'))
+    # 桥接科目取 as_of 时最新可见资产负债表（预测基期仍为最新年报）
+    bs_sels = sorted([s for s in sels if (s.get('group') or {}).get('statement_type') == 'balance'
+                      and s.get('chosen') and s.get('status') != 'conflict'],
+                     key=lambda s: str(s.get('period_key') or ''), reverse=True)
+    bs_latest = bs_sels[0] if bs_sels else trio['balance']
+    bal_bridge = _items(bs_latest)
+    bs_period = bs_latest.get('period_key')
+    bs_announce = (bs_latest.get('chosen') or {}).get('announce_date')
+    if bs_latest.get('restated_after_as_of'):
+        warnings.append('桥接资产负债表 %s 含更新日晚于 as_of 的重述版本' % bs_period)
     revenue = _first_num(inc, bi['revenue'])
     pbt = _first_num(inc, bi['profit_before_tax'])
     interest = _first_num(inc, bi['interest'])
@@ -178,12 +229,12 @@ def load_base(conn, code, as_of, mode, params):
     ocf = _first_num(cf, bi['ocf'])
     capex = _first_num(cf, bi['capex'])
     da = _sum_num(cf, bi['da'])
-    cash = _first_num(bal, bi['cash'])
-    liquid = _sum_num(bal, bi.get('liquid_trading_assets') or ()) or 0.0
-    debt = _sum_num(bal, bi['interest_bearing_debt'])
-    minority = _first_num(bal, bi['minority_equity'])
-    preferred = _sum_num(bal, bi.get('preferred_stock') or ())
-    non_op = _sum_num(bal, bi.get('non_operating_assets') or ())
+    cash = _first_num(bal_bridge, bi['cash'])
+    liquid = _sum_num(bal_bridge, bi.get('liquid_trading_assets') or ()) or 0.0
+    debt = _sum_num(bal_bridge, bi['interest_bearing_debt'])
+    minority = _first_num(bal_bridge, bi['minority_equity'])
+    preferred = _sum_num(bal_bridge, bi.get('preferred_stock') or ())
+    non_op = _sum_num(bal_bridge, bi.get('non_operating_assets') or ())
     tca = _first_num(bal, bi['total_current_assets'])
     tcl = _first_num(bal, bi['total_current_liab'])
     nwc_assets_excl = _sum_num(bal, bi.get('nwc_exclude_assets') or ()) or 0.0
@@ -191,9 +242,9 @@ def load_base(conn, code, as_of, mode, params):
     nwc = None
     if tca is not None and tcl is not None:
         nwc = (tca - nwc_assets_excl) - (tcl - nwc_liab_excl)
-    equity_book = _first_num(bal, ['TOTAL_PARENT_EQUITY'])
+    equity_book = _first_num(bal_bridge, ['TOTAL_PARENT_EQUITY'])
     if equity_book is None:
-        te = _first_num(bal, ['TOTAL_EQUITY'])
+        te = _first_num(bal_bridge, ['TOTAL_EQUITY'])
         equity_book = (te - (minority or 0.0)) if te is not None else None
 
     required = {'revenue': revenue, 'pbt': pbt, 'interest': interest, 'da': da,
@@ -224,14 +275,14 @@ def load_base(conn, code, as_of, mode, params):
             share_ref = _ref_of(prof, 'company_profiles')
             break
     if share_total is None:
-        sc = _first_num(bal, bi['share_capital'])
+        sc = _first_num(bal_bridge, bi['share_capital'])
         par = _num(bi.get('share_par_value')) or 1.0
         if sc and par > 0:
             share_total = sc / par
             share_source = 'balance:%s / par_value(%s)，A+H 合计总股本' % (
                 ','.join(bi['share_capital']), par)
-            share_announce = (trio['balance'].get('chosen') or {}).get('announce_date')
-            share_ref = _ref_of(trio['balance'], 'financial_reports:balance')
+            share_announce = bs_announce
+            share_ref = _ref_of(bs_latest, 'financial_reports:balance')
     if not share_total or share_total <= 0:
         raise ValuationError('as_of 时点无可用总股本口径，无法计算每股价值')
 
@@ -241,13 +292,21 @@ def load_base(conn, code, as_of, mode, params):
     if parent_ratio is None:
         warnings.append('基期归母净利润占比不可得，预测 EPS 按合并口径近似，未拆分少数股东损益')
 
+    try:
+        stub_years = max(0.0, (date.fromisoformat(as_of) - date.fromisoformat(period)).days / 365.25)
+    except ValueError:
+        stub_years = 0.0
     refs = [_ref_of(trio[s], 'financial_reports:%s' % s) for s in ('income', 'balance', 'cashflow')]
+    bs_ref = _ref_of(bs_latest, 'financial_reports:balance')
+    if bs_ref not in refs:
+        refs.append(bs_ref)
     if share_ref and share_ref not in refs:
         refs.append(share_ref)
     raw_ids = [r['raw_ref'] for r in refs if r.get('raw_ref')]
     adopted_ids = [r['adopted_id'] for r in refs if r.get('adopted_id')]
     return {
-        'period': period,
+        'period': period, 'balance_period': bs_period, 'balance_announce_date': bs_announce,
+        'stub_years': stub_years,
         'revenue': revenue, 'ebit': ebit, 'ebit_source': ebit_source, 'ebitda': ebitda,
         'interest': interest, 'net_profit': net_profit, 'parent_net_profit': parent_net_profit,
         'parent_ratio': parent_ratio, 'income_tax_actual': _first_num(inc, bi['income_tax']),
@@ -262,14 +321,17 @@ def load_base(conn, code, as_of, mode, params):
     }
 
 
-def discount_rates(base, params):
-    """WACC（FCFF）与 Ke（FCFE）；优先市值权重，缺市值时显式标注账面权重偏差。"""
+def discount_rates(base, params, as_of=None):
+    """WACC（FCFF）与 Ke（FCFE）；优先市值权重，过期/晚于 as_of 或缺市值时显式标注账面权重偏差。"""
     w = params['wacc']
     t = params['tax']['tax_rate']
     ke = w['rf'] + w['beta'] * w['erp'] + w['specific_risk_premium']
     kd_after = w['kd'] * (1.0 - t)
-    price = _num((params.get('market') or {}).get('price_cny'))
-    price_as_of = (params.get('market') or {}).get('price_as_of')
+    if as_of:
+        price, price_as_of, _reason = _market_price(None, as_of, params)
+    else:
+        price = _num((params.get('market') or {}).get('price_cny'))
+        price_as_of = _date10((params.get('market') or {}).get('price_as_of')) if price else ''
     e_mkt = price * base['share_total'] if price and price_as_of else None
     if e_mkt is not None and e_mkt > 0:
         E, D = e_mkt, base['debt']
@@ -357,8 +419,8 @@ def forecast_scenario(base, params, scenario, years=None):
         nwc = rev * _num(nwc_arr[i - 1])
         d_nwc = nwc - prev_nwc
         fcff = nopat + da - capex - d_nwc
-        interest = _num(int_arr[i - 1])
-        shield = interest * tax_rate if taxable > 0 else 0.0
+        interest = max(0.0, _num(int_arr[i - 1]) or 0.0)
+        shield = min(interest * tax_rate, op_tax) if taxable > 0 else 0.0
         net_new_debt = _num(nd_arr[i - 1])
         pref_div = _num(pd_arr[i - 1])
         fcfe = fcff - interest + shield + net_new_debt - pref_div
@@ -400,9 +462,26 @@ def dcf_scenario(base, params, rates, scenario, years=None, wacc=None, g=None):
     timing = params.get('discount_timing') or 'end_of_period'
     if timing not in ('end_of_period', 'mid_period'):
         raise ValuationError('折现时点约定非法：%s' % timing, status='error')
-    exponent = lambda i: (i - 0.5) if timing == 'mid_period' else float(i)
+    stub = float(base.get('stub_years') or 0.0)
+    exponent = lambda i: ((i - 0.5) if timing == 'mid_period' else float(i)) + stub
     pv_fcff = sum(r['fcff'] / ((1.0 + w) ** exponent(r['t'])) for r in fc['yearly'])
-    fcff_n1 = fc['yearly'][-1]['fcff'] * (1.0 + gg)
+    # 终值年正常化：CapEx >= D&A，ΔNWC 与 g 一致
+    last = fc['yearly'][-1]
+    da_norm = last['da']
+    capex_norm = max(last['capex'], da_norm)
+    dnwc_norm = last['nwc'] * gg
+    before_fcff = last['fcff'] * (1.0 + gg)
+    after_fcff = last['nopat'] * (1.0 + gg) + da_norm - capex_norm - dnwc_norm
+    normalize = bool(term.get('normalize_terminal_fcff', True))
+    fcff_n1 = after_fcff if normalize else before_fcff
+    term_norm = {
+        'enabled': normalize, 'before_fcff': before_fcff, 'after_fcff': after_fcff,
+        'diff': after_fcff - before_fcff, 'g': gg,
+        'da_normalized': da_norm, 'capex_before': last['capex'], 'capex_normalized': capex_norm,
+        'delta_nwc_before': last['delta_nwc'], 'delta_nwc_normalized': dnwc_norm,
+        'nwc_last': last['nwc'],
+        'note': '终值年正常化：CapEx 不低于 D&A，ΔNWC 与永续增长率 g 一致，列示正常化前后差异',
+    }
     tv = fcff_n1 / (w - gg)
     pv_tv = tv / ((1.0 + w) ** exponent(n))
     ev = pv_fcff + pv_tv
@@ -414,14 +493,17 @@ def dcf_scenario(base, params, rates, scenario, years=None, wacc=None, g=None):
     exit_tv = (fc['yearly'][-1]['ebitda'] * exit_mult) if exit_mult else None
     ev_exit = (pv_fcff + exit_tv / ((1.0 + w) ** exponent(n))) if exit_tv is not None else None
 
-    # FCFE 路径交叉校验：利息税盾仅在此路径体现
+    # FCFE 路径交叉校验：利息税盾仅在此路径体现；税盾不超过当年经营税
     ke = rates['ke']
     pv_fcfe = sum(r['fcfe'] / ((1.0 + ke) ** exponent(r['t'])) for r in fc['yearly'])
     tv_e = None
     equity_e = None
     diff_ratio = None
     if ke > gg:
-        tv_e = fc['yearly'][-1]['fcfe'] * (1.0 + gg) / (ke - gg)
+        shield_norm = min(max(0.0, last['interest']) * rates['tax_rate'], max(0.0, last['operating_tax']))
+        fcfe_n1 = (after_fcff if normalize else before_fcff) - max(0.0, last['interest']) \
+            + shield_norm + last['net_new_debt'] - last['preferred_dividend']
+        tv_e = fcfe_n1 / (ke - gg)
         equity_e = pv_fcfe + tv_e / ((1.0 + ke) ** exponent(n))
         denom = max(abs(equity), 1.0)
         diff_ratio = abs(equity_e - equity) / denom
@@ -430,6 +512,8 @@ def dcf_scenario(base, params, rates, scenario, years=None, wacc=None, g=None):
     return {
         'valid': True, 'scenario': scenario, 'scenario_label': fc['scenario_label'],
         'wacc': w, 'g': gg, 'discount_timing': timing,
+        'discount_anchor': 'as_of', 'stub_years': stub,
+        'terminal_normalization': term_norm,
         'pv_fcff': pv_fcff, 'terminal_value': tv, 'pv_terminal_value': pv_tv,
         'terminal_value_share': (pv_tv / ev) if ev else None,
         'enterprise_value': ev,
@@ -449,7 +533,13 @@ def dcf_scenario(base, params, rates, scenario, years=None, wacc=None, g=None):
         'fcfe_cross_check': {
             'ke': ke, 'pv_fcfe': pv_fcfe, 'terminal_value': tv_e, 'equity_value': equity_e,
             'diff_ratio': diff_ratio, 'threshold': threshold, 'conflict': cross_conflict,
-            'note': 'FCFE 路径含利息税盾与净新增有息负债假设；超阈值标 conflict 并提示排查假设一致性',
+            'bridge_basis_consistency': 'FCFF/FCFE 两条路径共享同一净债务、少数股东权益、优先股与非经营资产口径',
+            'assumption_alignment': {
+                'interest': last['interest'], 'kd': rates['kd'], 'tax_rate': rates['tax_rate'],
+                'net_new_debt': last['net_new_debt'], 'preferred_dividend': last['preferred_dividend'],
+                'interest_tax_shield': last['interest_tax_shield'],
+            },
+            'note': 'FCFE 路径含利息税盾与净新增有息负债假设；超阈值标 conflict 并提示排查利息/Kd/负债假设一致性，不调高阈值',
         },
         'forecast': fc,
     }
@@ -560,7 +650,7 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
     if params is None:
         raise ValuationError('该 as_of 时点尚无已形成的 %s 估值参数集（未配置、参数尚未形成或所引用财报尚未可见），拒绝借用其他标的参数' % code)
     base = load_base(conn, code, as_of, mode, params)
-    rates = discount_rates(base, params)
+    rates = discount_rates(base, params, as_of=as_of)
     g = _num(params['terminal']['g'])
     dcf_results = {sc: dcf_scenario(base, params, rates, sc) for sc in SCENARIOS}
     applicability = _applicability(base, params, rates, g, dcf_results)
@@ -572,6 +662,16 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
     if any(dcf_results[sc].get('fcfe_cross_check', {}).get('conflict') for sc in SCENARIOS if dcf_results[sc].get('valid')):
         warnings.append('FCFE 交叉校验与 FCFF 路径差异超过阈值，已标 conflict，请排查净新增负债/利息税盾假设')
 
+    if not applicability['applicable']:
+        reason = '；'.join(applicability.get('limitations') or []) or 'DCF 模型不适用'
+        for sc in SCENARIOS:
+            dcf_results[sc] = {
+                'valid': False, 'reason': reason, 'scenario': sc,
+                'forecast': dcf_results[sc].get('forecast'),
+                'valuation_empty': True,
+            }
+        warnings.append('DCF 模型不适用：%s，已清空区间/桥接/敏感性/情景估值' % reason)
+
     # 三情景区间（按数值排序得到 low/mid/high；禁止单一点目标价）
     valid_dcf = [(sc, dcf_results[sc]['bridge']['per_share_value']) for sc in SCENARIOS
                  if dcf_results[sc].get('valid')]
@@ -581,19 +681,31 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
         'value_mid': ordered[1][1] if len(ordered) > 1 else None,
         'value_high': ordered[-1][1] if ordered else None,
         'scenario_order': [x[0] for x in ordered],
-        'note': '乐观/基准/谨慎三情景区间（模型预测），非单一点目标价',
+        'note': ('乐观/基准/谨慎三情景区间（模型预测），非单一点目标价' if ordered
+                 else 'DCF 模型不适用，不输出估值区间'),
     }
     sens = {sc: sensitivity_grid(base, params, rates, sc) for sc in SCENARIOS} if applicability['applicable'] else None
 
+    # 相对估值：即便 DCF 不适用，已配置的 PB/PE/EV-EBITDA 仍可单独使用（P2-11）
     rel = None
-    if model != 'dcf' and applicability['applicable']:
-        rel = _relative_value(base, params, model)
-        rel['model'] = model
-    price = _num((params.get('market') or {}).get('price_cny'))
-    price_as_of = (params.get('market') or {}).get('price_as_of')
-    mkt_cap = price * base['share_total'] if (price and price_as_of) else None
+    if model != 'dcf':
+        try:
+            rel = _relative_value(base, params, model)
+            rel['model'] = model
+        except ValuationError as exc:
+            warnings.append('相对估值 %s 不可用：%s' % (model, exc))
+
+    price, price_as_of, price_reason = _market_price(conn, as_of, params)
+    mkt_cap = price * base['share_total'] if price else None
     if mkt_cap is None:
-        warnings.append('当前市值对照缺失（as_of 收盘价未配置），current_market_cap 返回 null，不编造市价')
+        warnings.append('当前市值对照缺失（%s），current_market_cap 返回 null，不编造市价' % price_reason)
+
+    tv_share = dcf_results['base'].get('terminal_value_share')
+    tv_high = _num(params['terminal'].get('terminal_value_share_high')) or 0.75
+    if tv_share is not None and tv_share > tv_high:
+        note = '终值敏感、不确定性高：终值占 EV %.1f%% > %.1f%%' % (tv_share * 100.0, tv_high * 100.0)
+        warnings.append(note)
+        applicability.setdefault('limitations', []).append(note)
 
     scens_out = (scenario,) if scenario else SCENARIOS
     return {
@@ -601,6 +713,7 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
         'model': model, 'scenario': scenario,
         'model_version': params['model_version'], 'param_set_version': params['param_set_version'],
         'formula_version': FORMULA_VERSION,
+        'as_of': as_of, 'query_mode': mode,
         'base_period': base['period'], 'discount_rates': rates,
         'terminal': params['terminal'], 'dcf_range': dcf_range,
         'relative_valuation': rel,
@@ -608,12 +721,15 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
         'sensitivity': {sc: sens[sc] for sc in scens_out} if sens else None,
         'model_applicability': applicability,
         'current_market_cap': mkt_cap,
-        'market_price': {'price_cny': price, 'as_of': price_as_of,
+        'market_price': {'price_cny': price, 'as_of': price_as_of, 'reason': price_reason,
                          'source': (params.get('market') or {}).get('price_source')},
-        'bridge': dcf_results['base']['bridge'] if dcf_results['base'].get('valid') else None,
-        'terminal_value_share': dcf_results['base'].get('terminal_value_share'),
+        'bridge': dcf_results['base'].get('bridge') if dcf_results['base'].get('valid') else None,
+        'terminal_value_share': tv_share,
         'base_summary': {
-            'period': base['period'], 'revenue': base['revenue'], 'ebit': base['ebit'],
+            'period': base['period'], 'balance_period': base.get('balance_period'),
+            'balance_announce_date': base.get('balance_announce_date'),
+            'stub_years': base.get('stub_years'),
+            'revenue': base['revenue'], 'ebit': base['ebit'],
             'ebit_source': base['ebit_source'], 'da': base['da'], 'capex': base['capex'],
             'net_debt': base['net_debt'], 'minority_equity': base['minority_equity'],
             'preferred_stock': base['preferred_stock'],
@@ -623,6 +739,15 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
             'currency': params['currency'], 'fx': params['fx'],
         },
         'assumptions': {
+            'as_of': as_of, 'mode': mode,
+            'discount_anchor': 'as_of', 'stub_years': base.get('stub_years'),
+            'stub_basis': (params.get('discount_anchor_basis')
+                           or '预测基期取最新年报，桥接科目取 as_of 最新可见资产负债表；'
+                              '折现指数加 stub_years 滚动至 as_of，基期年末至 as_of 已过期间不重复注入预测现金流'),
+            'balance_period': base.get('balance_period'), 'balance_announce_date': base.get('balance_announce_date'),
+            'equity_method_treatment': (params.get('base_items') or {}).get('equity_method_treatment'),
+            'equity_method_policy': (params.get('base_items') or {}).get('equity_method_policy'),
+            'market_price_validity_reason': price_reason,
             'tax': params['tax'], 'forecast_years': params['forecast_years'],
             'discount_timing': params['discount_timing'], 'discount_timing_basis': params['discount_timing_basis'],
             'terminal': params['terminal'], 'wacc': params['wacc'],
@@ -631,23 +756,48 @@ def compute_valuation(conn, code, as_of, mode, model='dcf', scenario=None,
             'param_set_version': params['param_set_version'],
             'param_source': params['param_source'], 'updated_at': params['updated_at'],
             'calc_basis': params['calc_basis'], 'formula_version': FORMULA_VERSION,
+            'input_hash': None,
         },
         'base_refs': base['refs'], 'raw_ids': base['raw_ids'], 'adopted_ids': base['adopted_ids'],
         'warnings': warnings,
     }
 
 
-def persist(conn, code, as_of, mode, forecast=None, valuation=None, source_id=SOURCE_ID):
-    """只追加写入 earnings_forecasts / valuation_results（仅 CLI 调用，不开放 HTTP 写）。"""
+def persist(conn, code, as_of, mode, forecast=None, valuation=None, source_id=SOURCE_ID,
+            input_hash=None, scenario=None):
+    """只追加写入 earnings_forecasts / valuation_results；相同 input_hash 幂等，返回实际写入行数。"""
     created = _now()
+    ih = input_hash or ''
+    if ih:
+        checks = [('valuation_results',
+                   'SELECT assumptions_json FROM valuation_results WHERE code=? AND as_of=? AND source_id=? '
+                   'ORDER BY rowid DESC LIMIT 50', (code, as_of, source_id)),
+                  ('earnings_forecasts',
+                   'SELECT assumptions_json FROM earnings_forecasts WHERE code=? AND source_id=? '
+                   'ORDER BY rowid DESC LIMIT 50', (code, source_id))]
+        for _tbl, sql, pars in checks:
+            for (aj,) in conn.execute(sql, pars).fetchall():
+                try:
+                    if (json.loads(aj or '{}') or {}).get('input_hash') == ih:
+                        return {'earnings_forecasts': 0, 'valuation_results': 0,
+                                'created_at': created, 'idempotent': True}
+                except ValueError:
+                    continue
+
+    def _assumptions(obj):
+        a = dict((obj or {}).get('assumptions') or {})
+        a.update({'as_of': as_of, 'mode': mode, 'input_hash': ih})
+        return json.dumps(a, ensure_ascii=False, sort_keys=True)
+
     fc_rows = 0
     if forecast:
-        p = forecast['assumptions']
-        assumptions_json = json.dumps(p, ensure_ascii=False, sort_keys=True)
+        assumptions_json = _assumptions(forecast)
         refs_json = json.dumps(forecast.get('base_refs') or [], ensure_ascii=False, sort_keys=True)
-        for sc, obj in forecast['scenarios'].items():
-            for r in obj['yearly']:
-                conn.execute(
+        scens = (scenario,) if scenario else tuple((forecast.get('scenarios') or {}).keys())
+        for sc in scens:
+            obj = (forecast.get('scenarios') or {}).get(sc) or {}
+            for r in obj.get('yearly') or []:
+                cur = conn.execute(
                     'INSERT OR IGNORE INTO earnings_forecasts '
                     '(code, forecast_year, scenario, model_version, param_set_version, source_id, created_at, '
                     'revenue, gross_margin, net_profit, eps, ocf, fcf, assumptions_json, input_refs_json, is_model) '
@@ -655,28 +805,32 @@ def persist(conn, code, as_of, mode, forecast=None, valuation=None, source_id=SO
                     (code, r['forecast_year'], sc, forecast['model_version'], forecast['param_set_version'],
                      source_id, created, r['revenue'], None, r['net_profit'], r['eps'],
                      r['ocf_model'], r['fcf_model'], assumptions_json, refs_json))
-                fc_rows += 1
+                fc_rows += max(0, cur.rowcount)
     val_rows = 0
     if valuation:
-        dcf = valuation['dcf_range']
-        assumptions_json = json.dumps(valuation['assumptions'], ensure_ascii=False, sort_keys=True)
+        model = valuation['model']
+        rng = (valuation.get('dcf_range') if model == 'dcf' else valuation.get('relative_valuation')) or {}
+        assumptions_json = _assumptions(valuation)
         refs_json = json.dumps(valuation.get('base_refs') or [], ensure_ascii=False, sort_keys=True)
-        sens_json = json.dumps(valuation.get('sensitivity'), ensure_ascii=False, sort_keys=True)
+        sens_json = json.dumps(valuation.get('sensitivity') if model == 'dcf' else None,
+                               ensure_ascii=False, sort_keys=True)
         app_json = json.dumps(valuation['model_applicability'], ensure_ascii=False, sort_keys=True)
-        for sc in SCENARIOS:
+        scens = (scenario,) if scenario else SCENARIOS
+        for sc in scens:
             obj = (valuation.get('scenarios') or {}).get(sc) or {}
-            ps = (obj.get('bridge') or {}).get('per_share_value')
-            conn.execute(
+            ps = ((obj.get('bridge') or {}).get('per_share_value') if model == 'dcf'
+                  else rng.get('value_mid'))
+            cur = conn.execute(
                 'INSERT OR IGNORE INTO valuation_results '
                 '(code, model, scenario, as_of, model_version, param_set_version, source_id, created_at, '
                 'value_low, value_mid, value_high, current_market_cap, sensitivity_json, '
                 'assumptions_json, input_refs_json, model_applicability) '
                 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (code, valuation['model'], sc, as_of, valuation['model_version'],
+                (code, model, sc, as_of, valuation['model_version'],
                  valuation['param_set_version'], source_id, created,
-                 dcf['value_low'], ps, dcf['value_high'], valuation.get('current_market_cap'),
+                 rng.get('value_low'), ps, rng.get('value_high'), valuation.get('current_market_cap'),
                  sens_json, assumptions_json, refs_json, app_json))
-            val_rows += 1
+            val_rows += max(0, cur.rowcount)
     conn.commit()
     return {'earnings_forecasts': fc_rows, 'valuation_results': val_rows, 'created_at': created}
 
@@ -694,14 +848,27 @@ def main(argv=None):
     ap.add_argument('--write', action='store_true', help='只追加写入 earnings_forecasts/valuation_results')
     args = ap.parse_args(argv)
     db_path = args.db or store.db_path()
+    if not os.path.isfile(db_path):
+        print(json.dumps({'ok': False, 'error': '数据库不存在：%s（不新建空库）' % db_path},
+                         ensure_ascii=False, indent=2))
+        return 2
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        fc = compute_forecast(conn, args.code, args.as_of, args.mode,
+        fc = compute_forecast(conn, args.code, args.as_of, args.mode, scenario=args.scenario,
                               param_set_version=args.param_set_version, path=args.config)
         val = compute_valuation(conn, args.code, args.as_of, args.mode, model=args.model,
-                                param_set_version=args.param_set_version, path=args.config)
-        written = persist(conn, args.code, args.as_of, args.mode, fc, val) if args.write else None
+                                scenario=args.scenario, param_set_version=args.param_set_version,
+                                path=args.config)
+        from . import api
+        query = 'code=%s&as_of=%s&model=%s' % (args.code, args.as_of, args.model)
+        if args.scenario:
+            query += '&scenario=%s' % args.scenario
+        ih = api.input_hash_for('valuation', args.code, args.as_of, args.mode, val, query=query)
+        val['assumptions']['input_hash'] = ih
+        fc['assumptions']['input_hash'] = ih
+        written = (persist(conn, args.code, args.as_of, args.mode, fc, val,
+                           input_hash=ih, scenario=args.scenario) if args.write else None)
         print(json.dumps({'ok': True, 'code': args.code, 'as_of': args.as_of, 'mode': args.mode,
                           'base_period': fc['base_period'],
                           'dcf_range': val['dcf_range'],

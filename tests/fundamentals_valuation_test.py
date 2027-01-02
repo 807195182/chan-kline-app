@@ -294,6 +294,30 @@ except Exception as e:
 check('模型产出表只追加不可覆盖', blocked
       and conn.execute('SELECT value_mid FROM valuation_results LIMIT 1').fetchone()[0] > 0)
 
+# ---------- 6b. P1-9 落库内容、input_hash 幂等、scenario 生效 ----------
+v_pb = valuation.compute_valuation(conn, '601808', '2026-12-31', 'public_information', model='pb', path=CFG)
+w_pb = valuation.persist(conn, '601808', '2026-12-31', 'public_information', None, v_pb, input_hash='hash-pb-test')
+pb_row = conn.execute("SELECT value_low, value_mid, value_high, assumptions_json "
+                      "FROM valuation_results WHERE model='pb' ORDER BY rowid DESC LIMIT 1").fetchone()
+pb_ass = json.loads(pb_row[3] or '{}')
+check('P1-9 --model pb 写对应模型数值且 assumptions 含 as_of/mode/input_hash',
+      w_pb['valuation_results'] == 3
+      and pb_row[1] == v_pb['relative_valuation']['value_mid']
+      and pb_ass.get('as_of') == '2026-12-31' and pb_ass.get('mode') == 'public_information'
+      and pb_ass.get('input_hash') == 'hash-pb-test', str(pb_ass.get('input_hash')))
+before_cnt = conn.execute('SELECT COUNT(*) FROM valuation_results').fetchone()[0]
+w_again = valuation.persist(conn, '601808', '2026-12-31', 'public_information', None, v_pb,
+                            input_hash='hash-pb-test')
+check('P1-9 相同 input_hash 重跑不新增且返回实际写入行数',
+      w_again['valuation_results'] == 0
+      and conn.execute('SELECT COUNT(*) FROM valuation_results').fetchone()[0] == before_cnt)
+fc_one = valuation.compute_forecast(conn, '601808', '2026-12-31', 'public_information',
+                                    scenario='base', path=CFG)
+w_one = valuation.persist(conn, '601808', '2026-12-31', 'public_information', fc_one, None,
+                          input_hash='hash-fc-base', scenario='base')
+check('P1-9 --scenario 仅写指定情景', w_one['earnings_forecasts'] == 5,
+      str(w_one['earnings_forecasts']))
+
 # ---------- 7. API 端点（临时夹具 + monkeypatch 配置路径） ----------
 orig_path = valuation.config_path
 valuation.config_path = lambda: CFG
@@ -319,7 +343,8 @@ try:
           status == 200 and payload['ok'] and payload['data']['dcf_range']['value_low'] < payload['data']['dcf_range']['value_high']
           and payload['data']['sensitivity']['base']['points'] == 5)
     check('默认模式 public_information', payload['query_mode'] == 'public_information')
-    check('模型结果必标模型预测', '模型预测' in payload['meta']['disclosure_status']
+    check('模型结果必标模型预测（冲突时按 P1-12 优先标 conflict）',
+          ('模型预测' in payload['meta']['disclosure_status'] or payload['meta']['quality'] == 'conflict')
           and payload['meta']['formula_version'].endswith(valuation.FORMULA_VERSION))
     payload, status = call_api('/api/fund/valuation?code=600000&as_of=2026-12-31')
     check('未配置 code 返回 ok:false 不借用参数',
@@ -340,6 +365,70 @@ try:
                                    va1['meta']['input_hash'][:8], va2['meta']['input_hash'][:8]))
     open(CFG, 'w', encoding='utf-8').write(json.dumps(CFG_DATA, ensure_ascii=False, indent=2))
     api._CACHE.clear()
+
+    # ---------- 8. P1 / P2 估值门禁失败测试 ----------
+    check('P1-1 不适用时 dcf_range/bridge/敏感性/情景估值均为空',
+          all(v_fin['dcf_range'][k] is None for k in ('value_low', 'value_mid', 'value_high'))
+          and v_fin['bridge'] is None and v_fin['sensitivity'] is None
+          and all('bridge' not in s and 'terminal_value' not in s for s in v_fin['scenarios'].values()))
+    vm_fin = valuation.compute_valuation(conn, '601808', '2026-12-31', 'public_information',
+                                         model='pb', path=cfg_fin)
+    check('P2-11 金融企业不适用 DCF 时可单独使用已配置 PB',
+          vm_fin['relative_valuation'] is not None
+          and vm_fin['relative_valuation']['model'] == 'pb'
+          and vm_fin['dcf_range']['value_mid'] is None)
+    check('P1-4 联营投资不重复计入（EBIT 已含投资收益则桥不加回）',
+          'LONG_EQUITY_INVEST' not in (p['base_items']['non_operating_assets'] or [])
+          and b['non_operating_assets'] == 0.0)
+    add_report('601808', '2026-09-30', 'balance',
+               dict(BAL, MONETARYFUNDS=250.0, SHORT_LOAN=120.0, SHARE_CAPITAL=120.0),
+               announce='2026-10-28', fetched='2026-10-28', raw_ref='raw|2026q3|balance')
+    b_q3 = valuation.load_base(conn, '601808', '2026-12-31', 'public_information', p)
+    check('P1-2 净债务/股本等改用 as_of 最新可见资产负债表',
+          b_q3.get('balance_period') == '2026-09-30' and b_q3['period'] == '2025-12-31'
+          and b_q3['cash'] == 250.0 and b_q3['share_total'] == 120.0
+          and b_q3.get('balance_announce_date') == '2026-10-28')
+    v_q3 = valuation.compute_valuation(conn, '601808', '2026-12-31', 'public_information', path=CFG)
+    check('P1-2 折现对齐 as_of 且写明避免重复计算已过去现金流',
+          v_q3['assumptions'].get('discount_anchor') == 'as_of'
+          and (v_q3['assumptions'].get('stub_years') or 0) > 0
+          and '不重复' in str(v_q3['assumptions'].get('stub_basis', '')))
+    p_term = copy.deepcopy(p)
+    p_term['scenarios']['base']['capex_ratio'] = [0.20] * 5
+    cfg_t = os.path.join(TMP, 'term.json')
+    open(cfg_t, 'w', encoding='utf-8').write(json.dumps({'config_version': 'test', 'param_sets': [p_term]}, ensure_ascii=False))
+    v_t = valuation.compute_valuation(conn, '601808', '2026-12-31', 'public_information', path=cfg_t)
+    tn = v_t['scenarios']['base'].get('terminal_normalization')
+    check('P1-3 终值年正常化 CapEx>=D&A 且 ΔNWC 与 g 一致',
+          tn is not None and tn['capex_normalized'] >= tn['da_normalized'] - 1e-9
+          and abs(tn['delta_nwc_normalized'] - tn['nwc_last'] * v_t['terminal']['g']) < 1e-6
+          and abs(tn['after_fcff'] - tn['before_fcff']) > 1e-6)
+    p_stale = copy.deepcopy(p)
+    p_stale['market']['price_cny'] = 5.0
+    p_stale['market']['price_as_of'] = '2026-01-01'
+    p_future = copy.deepcopy(p)
+    p_future['market']['price_cny'] = 5.0
+    p_future['market']['price_as_of'] = '2027-01-01'
+    try:
+        fut_price = valuation._market_price(None, '2026-12-31', p_future)[0]
+    except AttributeError:
+        fut_price = 'unsupported'
+    check('P1-11 过期或晚于 as_of 的市价不得使用',
+          valuation.discount_rates(b_q3, p_stale, as_of='2026-12-31')['weight_basis'] == 'book'
+          and valuation.discount_rates(b_q3, p_future, as_of='2026-12-31')['weight_basis'] == 'book'
+          and fut_price is None)
+    p_sh = copy.deepcopy(p)
+    p_sh['scenarios']['base']['interest'] = [10000.0] * 5
+    fc_sh = valuation.forecast_scenario(b_q3, p_sh, 'base')
+    check('P2-1 利息税盾不超过当年经营税',
+          fc_sh['yearly'][0]['interest_tax_shield'] <= fc_sh['yearly'][0]['operating_tax'] + 1e-9)
+    va_conf, _ = call_api('/api/fund/valuation?code=601808&as_of=2026-12-31')
+    check('P1-12 FCFE 交叉校验冲突时 meta.quality=conflict 优先',
+          va_conf['meta']['quality'] == 'conflict', va_conf['meta']['quality'])
+    check('P2-7 终值占比过高时标终值敏感/不确定性高',
+          any('终值敏感' in w or '不确定性高' in w for w in v_q3['warnings'])
+          or '终值敏感' in str(v_q3['model_applicability'].get('limitations')))
+
     try:
         api._dispatch('/api/fund/valuation', lambda k, d='': {'code': '601808', 'model': 'invalid'}.get(k, d),
                       type('U', (), {'path': '/api/fund/valuation', 'query': 'code=601808&model=invalid'})())

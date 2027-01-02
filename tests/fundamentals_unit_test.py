@@ -443,7 +443,7 @@ check('无应披露项 → overall=None（不记 0%）', cov0['denominator'] == 
 c3.close()
 dc = coverage.build_data_coverage(conn, '600002', '2026-12-31', 'public_information', sels=[])
 check('data_coverage 六模块分域结构', set(dc['by_module']) == {k for k, _ in coverage.MODULES}
-      and dc['coverage_rule_version'] == '1.1' and 'financial' in dc['by_module'])
+      and dc['coverage_rule_version'] == '1.2' and 'financial' in dc['by_module'])
 
 # --- 8. 风险规则引擎（可配置阈值） ---
 cfg_default = risks.load_config()
@@ -1848,6 +1848,50 @@ UNIQUE (code, dataset, period_key, as_of, adoption_rule_version));""")
 else:
     check('旧库迁移中断恢复', False, '构建失败')
 
+
+# ---------- P1-10 版本筛选按来源分别做，东财重述版不得被低优先级来源顶替 ----------
+_p10_dir = tempfile.mkdtemp(prefix='fund_p1_10_')
+_p10_db = os.path.join(_p10_dir, 'p10.db')
+_p10 = store.init_db(_p10_db)
+registry.register_all(_p10)
+
+
+def _p10_row(sid, rid, items, announce, update, fetched, restated=0):
+    _p10.execute(
+        'INSERT INTO financial_reports '
+        '(code, report_period, report_type, statement_type, currency, update_date, items_json, '
+        'source_id, provider_key, fetch_run_id, raw_ref, raw_version, data_version, normalize_version, '
+        'fetched_at, is_restated, quality_status, announce_date, announce_date_status, adopted_id) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        ('601808', '2024-12-31', '年报', 'income', 'CNY', update,
+         json.dumps(items, ensure_ascii=False, sort_keys=True),
+         sid, sid.split(':')[0], 'run1', rid, update, 1, 'test-norm', fetched,
+         restated, 'ok', announce, 'known', None))
+
+
+_core = {'TOTAL_OPERATE_INCOME': 1000.0, 'OPERATE_INCOME': 1000.0, 'TOTAL_PROFIT': 120.0}
+_p10_row(AK_INC, 'raw|em|restated|2024', dict(_core, PARENT_NETPROFIT=90.0),
+         '2025-03-26', '2026-12-20', '2026-03-26 09:00:00', 1)
+_p10_row(BS_INC, 'raw|bs|2024', _core,
+         '2025-03-26', '2025-03-26', '2025-03-26 09:00:00', 0)
+_p10.execute(
+    'INSERT INTO adopted_records (adopted_id, code, dataset, period_key, as_of, adoption_rule_version, '
+    'chosen_raw_ref, adoption_basis, confidence, status, adopted_by, adopted_at, announce_date) '
+    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    (store.new_id('adopt'), '601808', 'financial_reports:income', '2024-12-31', '2026-03-26',
+     'adopt-1.0', 'raw|em|restated|2024', 'priority_rule', 1.0, 'adopted', 'auto',
+     '2026-03-26 10:00:00', '2025-03-26'))
+_p10.commit()
+for _mode in ('public_information', 'system_known'):
+    _sel = timegate.select(_p10, 'financial_reports', '601808', '2026-11-30', _mode, '2024-12-31')
+    check('P1-10 %s 东财重述版按来源分别筛选后胜出并标 restated_after_as_of' % _mode,
+          (_sel.get('chosen') or {}).get('source_id') == AK_INC
+          and bool(_sel.get('restated_after_as_of')) and _sel.get('status') == 'ok',
+          '%s / %s / restated=%s' % (_sel.get('status'),
+                                     (_sel.get('chosen') or {}).get('source_id'),
+                                     _sel.get('restated_after_as_of')))
+_p10.close()
+shutil.rmtree(_p10_dir, ignore_errors=True)
 
 if _ORIG_FUND_DB_PATH is None:
     os.environ.pop('FUND_DB_PATH', None)

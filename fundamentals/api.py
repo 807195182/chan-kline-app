@@ -42,7 +42,7 @@ ROUTES = {
 }
 
 PENDING_STAGE = {
-    'industry': ('阶段四（行业横向比较）', 'industry_not_implemented'),
+    'industry': ('阶段四（行业横向比较只读接口）', 'industry_pending_readonly_interface'),
     'report': ('阶段七（前端集成与研究报告）', 'report_not_implemented'),
 }
 
@@ -364,6 +364,14 @@ def _handle_overview(conn, code, as_of, mode, one):
             'summary': {}, 'summary_quality': {}, 'risks': {'max_level': None, 'count': 0, 'findings': []}}
     warnings = []
     mres, by_key = metrics.metric_values(sels)
+    for mk in ('gross_margin', 'net_margin', 'roe', 'roa', 'debt_ratio', 'current_ratio'):
+        rec = by_key.get(mk)
+        data['summary'][mk] = rec['value'] if rec else None
+        data['summary_quality'][mk] = {
+            'quality': rec['quality'] if rec else 'missing',
+            'disclosure_status': rec['disclosure_status'] if rec else '数据暂不可获取',
+            'restated_after_as_of': bool(rec and rec.get('restated_after_as_of')),
+        }
     latest = mres.get('period')
     any_conflict = any(s['status'] == 'conflict' for s in sels)
     any_restated = any(s.get('restated_after_as_of') for s in sels if s.get('chosen'))
@@ -437,7 +445,17 @@ def _handle_overview(conn, code, as_of, mode, one):
             summary['institution_ratio'] = None
             summary_quality['institution_ratio'] = {'quality': 'missing', 'disclosure_status': '数据暂不可获取'}
             warnings.append('机构持股：截至 as_of 无可见已核验数据')
-        sres = score.compute_score(conn, code, as_of, mode)
+        try:
+            sres = score.compute_score(conn, code, as_of, mode)
+        except (OSError, ValueError, TypeError) as exc:
+            sres = {
+                'total_score': None, 'total_score_status': 'insufficient_data',
+                'disclosure_status': '配置降级',
+                'rule_version': None, 'coverage_rule_version': coverage.COVERAGE_RULE_VERSION,
+                'warnings': ['评分或估值配置损坏，已降级，不返回服务端异常：%s' % str(exc)[:160],
+                             '综合评分不可用，请修复配置后重试'],
+                'data_quality': {'quality': 'partial', 'status_reason': '配置损坏导致评分降级'},
+            }
         summary['total_score'] = sres.get('total_score')
         summary['total_score_status'] = sres.get('total_score_status')
         summary_quality['total_score'] = {
@@ -445,6 +463,7 @@ def _handle_overview(conn, code, as_of, mode, one):
             'disclosure_status': sres.get('disclosure_status') or '数据不足',
             'rule_version': sres.get('rule_version'),
             'coverage_rule_version': sres.get('coverage_rule_version'),
+            'status_reason': (sres.get('data_quality') or {}).get('status_reason'),
             'note': '分项、权重、原始指标与覆盖率见 /api/fund/score；不独输出总分',
         }
         if sres.get('total_score') is None:
@@ -619,16 +638,6 @@ def _empty_visible_response(conn, code, dataset, table, as_of, cov, error_prefix
     return meta, False, '尚未采集到该标的数据'
 
 
-def _quarter_index(p):
-    if not p or len(p) < 7:
-        return None
-    try:
-        y, m = int(p[:4]), int(p[5:7])
-    except ValueError:
-        return None
-    return y * 4 + (m - 1) // 3
-
-
 def _classify_change(cur_shares, prev_shares):
     if cur_shares is None:
         return None
@@ -685,37 +694,24 @@ def _handle_sh_count(conn, code, as_of, mode, one):
             prev = item['holder_count']
     ok_items = [x for x in series if x['status'] == 'ok' and x.get('holder_count') is not None]
     warnings = ['口径声明：股东户数变化仅反映持股分散度，不等于主力吸筹或出货']
-    # 只看最近连续段：同一季度取最后一个点，保留 18 个月时效
-    by_q = {}
-    for x in ok_items:
-        qi = _quarter_index(x['stat_date'])
-        if qi is not None:
-            by_q[qi] = x
-    qs = sorted(by_q)
-    seg = [qs[-1]] if qs else []
-    for i in range(len(qs) - 2, -1, -1):
-        if qs[i] == seg[0] - 1:
-            seg.insert(0, qs[i])
-        else:
-            break
-    consecutive = len(seg) >= 3
-    recency_ok = False
-    latest_item = by_q[qs[-1]] if qs else None
-    if latest_item and latest_item.get('stat_date'):
-        try:
-            as_d = date(int(as_of[:4]), int(as_of[5:7]), int(as_of[8:10]))
-            last_d = date(int(latest_item['stat_date'][:4]), int(latest_item['stat_date'][5:7]),
-                          int(latest_item['stat_date'][8:10]))
-            recency_ok = (as_d - last_d).days <= 540
-        except ValueError:
-            recency_ok = False
-    trend_ready = bool(consecutive and recency_ok)
+    # P1-7：连续季度与 18 个月时效判定使用公共函数（与 score 共用）；存在冲突期时不跨期比较
+    trend_series = [{'stat_date': x['stat_date'], 'holder_count': x.get('holder_count'),
+                     'status': x['status'], 'quality': x['quality']}
+                    for x in series if x.get('stat_date')]
+    trend = normalize.shareholder_count_trend(trend_series, as_of)
+    trend_ready = trend['ready']
+    if trend['conflict_periods']:
+        warnings.append('存在冲突期，禁止跳过冲突期跨期比较（%d 期）' % trend['conflict_periods'])
     if 0 < len(ok_items) < 3:
         warnings.append('股东户数可见期数不足（%d 期），不做趋势判断' % len(ok_items))
     elif len(ok_items) >= 3 and not trend_ready:
         warnings.append('股东户数期次不连续或最新期距 as_of 超过 18 个月，不做趋势判断')
     data = {'series': series, 'periods': len(ok_items), 'latest': ok_items[-1] if ok_items else None,
             'trend_ready': trend_ready,
+            'trend_detail': {'consecutive_periods': trend['consecutive_periods'],
+                             'recency_days': trend['recency_days'],
+                             'conflict_periods': trend['conflict_periods'],
+                             'reason': trend['reason']},
             'trend_note': '可见期数≥3、相邻季度连续且最新期距 as_of ≤18 个月方可做跨期趋势参考'}
     if conflicts:
         quality, disc, ok = 'conflict', '数据存在差异', True
@@ -1292,11 +1288,11 @@ def _handle_valuation(conn, code, as_of, mode, one):
     except valuation.ValuationError as exc:
         return _model_error(code, as_of, mode, exc)
     meta = _model_meta(res)
-    base_sc = (res.get('scenarios') or {}).get('base') or {}
-    if (base_sc.get('fcfe_cross_check') or {}).get('conflict'):
-        if meta['quality'] == 'ok':
-            meta['quality'] = 'conflict'
-            meta['disclosure_status'] = '数据存在差异'
+    cross_conflict = any((sc.get('fcfe_cross_check') or {}).get('conflict')
+                         for sc in (res.get('scenarios') or {}).values())
+    if cross_conflict:
+        meta['quality'] = 'conflict'
+        meta['disclosure_status'] = '数据存在差异'
     ok = bool(res['model_applicability']['applicable']) and res['dcf_range']['value_mid'] is not None
     return _envelope(code, as_of, mode, res, meta, ok=ok), 200
 
@@ -1320,14 +1316,24 @@ def _handle_score(conn, code, as_of, mode, one):
 
 
 def _handle_link(conn, code, as_of, mode, one):
-    """阶段六联动研究面板：基本面 as_of/mode、技术面 bar_end 双时点隔离；仅研究信息。"""
+    """阶段六联动研究面板：基本面 as_of/mode、技术面 bar_end 双时点隔离；仅研究信息。
+
+    P1-8：先算完基本面并关闭数据库连接，再取 K 线，取数受总时限约束，不长时间占用线程。
+    """
     period = _param(one, 'period') or '4'
     fq = _param(one, 'fq') or '1'
     bar_end = _param(one, 'bar_end') or as_of
-    market = _param(one, 'market') or '1'
+    market = _param(one, 'market')
+    if not market:
+        market = '1' if str(code).startswith(('600', '601', '603', '605', '688', '689')) else '0'
     use_chan = (_param(one, 'chan') or '1') != '0'
-    res = link.build_link(conn, code, as_of, mode, period, fq, bar_end,
-                          market=market, use_chan=use_chan)
+    sres = score.compute_score(conn, code, as_of, mode)
+    try:
+        conn.close()  # 基本面计算完成后立即释放连接，K 线取数不占用数据库线程
+    except sqlite3.Error:
+        pass
+    res = link.build_link(None, code, as_of, mode, period, fq, bar_end,
+                          market=market, use_chan=use_chan, score_result=sres)
     dq = res.get('data_quality') or {}
     tech = res.get('technical') or {}
     meta = {
@@ -1350,6 +1356,9 @@ def _handle_link(conn, code, as_of, mode, one):
 
 def _pending_endpoint(name, code, as_of, mode):
     stage, warn = PENDING_STAGE[name]
+    if name == 'industry':
+        warn = ('现有同业分位能力尚未封装为只读接口；本端点按统一包络返回占位，'
+                '未声称行业接口已完成')
     return _envelope(code, as_of, mode, {}, {
         'quality': 'missing', 'disclosure_status': '数据暂不可获取', 'warnings': [warn]},
         ok=False, error='该能力将在%s实现，当前端点已按统一包络返回' % stage), 200
@@ -1377,7 +1386,7 @@ def _dispatch(path, one, u):
         _opt_enum(one, 'format', ('html', 'pdf'), default='html')
     if name == 'link':
         period = _param(one, 'period') or '4'
-        if not re.match(r'^\d{1,2}$', period):
+        if period not in ('0', '1', '2', '3', '4', '5', '6', '7', '10', '11', '12', 'fs'):
             raise _BadRequest('period 取值非法')
         bar_end = _param(one, 'bar_end') or as_of
         if not _valid_date(bar_end):

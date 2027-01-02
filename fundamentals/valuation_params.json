@@ -1,5 +1,5 @@
 {
-  "config_version": "1.1",
+  "config_version": "1.2",
   "note": "按 code 独立配置的阶段五盈利预测与估值模型参数（模型假设，非披露事实）。每套参数必须写明真实形成日 updated_at、不早于所引用财报公告日的 effective_from 与 based_on_periods，加载时按时点闸门核验可见性；严禁将单只标的参数作为全市场默认值；未配置或尚未形成的 as_of 必须返回未配置/不适用，不得借用。",
   "param_sets": [
     {
@@ -117,9 +117,7 @@
           "TOTAL_CURRENT_LIAB"
         ],
         "non_operating_assets": [
-          "LONG_EQUITY_INVEST",
-          "INVEST_REALESTATE",
-          "OTHER_EQUITY_INVEST"
+          "INVEST_REALESTATE"
         ],
         "nwc_exclude_assets": [
           "MONETARYFUNDS",
@@ -134,7 +132,9 @@
           "INTEREST_PAYABLE",
           "DIVIDEND_PAYABLE"
         ],
-        "capex_includes_ma": false
+        "capex_includes_ma": false,
+        "equity_method_treatment": "exclude_from_bridge",
+        "equity_method_policy": "EBIT 以 TOTAL_PROFIT+利息计算，已包含权益法联营/合营投资收益；EV→股权桥不再加回 LONG_EQUITY_INVEST / OTHER_EQUITY_INVEST，避免重复计入"
       },
       "wacc": {
         "rf": 0.022,
@@ -153,7 +153,11 @@
         "g_basis": "低于长期名义 GDP 增速假设与 WACC 的永续增长率；强周期行业取保守值",
         "exit_multiple_ev_ebitda": 7.0,
         "exit_multiple_source": "仅作为终值交叉校验的模型假设，不作为主估值结论",
-        "fcfe_cross_check_threshold": 0.15
+        "fcfe_cross_check_threshold": 0.15,
+        "normalize_terminal_fcff": true,
+        "terminal_normalization_note": "终值年正常化：CapEx>=D&A，ΔNWC 与永续增长率 g 一致，并披露正常化前后终值现金流差异",
+        "terminal_value_share_high": 0.75,
+        "terminal_value_share_note": "终值占 EV 超过 0.75 时标「终值敏感、不确定性高」"
       },
       "sensitivity": {
         "wacc_step": 0.01,
@@ -164,7 +168,9 @@
         "price_cny": null,
         "price_as_of": null,
         "price_source": null,
-        "note": "未配置 as_of 收盘价时不编造当前市值，current_market_cap 返回 null 并标注缺失"
+        "note": "未配置 as_of 收盘价时不编造当前市值，current_market_cap 返回 null 并标注缺失",
+        "max_price_age_days": 30,
+        "price_validity_note": "市价 as_of 不得晚于估值 as_of 且不得超过 max_price_age_days；失效时回落账面权重，current_market_cap 返回 null，不编造市价"
       },
       "scenarios": {
         "optimistic": {
@@ -369,7 +375,9 @@
         "2023-12-31",
         "2024-12-31",
         "2025-12-31"
-      ]
+      ],
+      "discount_anchor": "as_of",
+      "discount_anchor_basis": "预测基期仍取最新完整年报；净债务/少数股东权益/优先股/非经营资产/总股本取 as_of 最新可见资产负债表；折现指数加 stub_years 从基期年末滚动至 as_of，基期年末至 as_of 已过期间不重复注入预测现金流"
     }
   ]
 }

@@ -17,17 +17,56 @@
     "ret_60_bull": 5.0,
     "ret_60_bear": -5.0,
     "range_pos_bull": 0.6,
-    "range_pos_bear": 0.4
+    "range_pos_bear": 0.4,
+    "total_time_limit_s": 8.0,
+    "chan_node_timeout_s": 3.0,
+    "time_limit_note": "P1-8：K 线取数与 node 缠论桥接共享总时限 total_time_limit_s；超时返回「技术面数据暂不可获取」，超时结果不写入缓存"
   },
   "agreement": {
-    "positive+up": {"status": "consistent", "label": "同向偏强", "note": "基本面改善与技术面走强一致，仅研究参考"},
-    "negative+down": {"status": "consistent", "label": "同向偏弱", "note": "基本面走弱与技术面偏弱一致，仅研究参考"},
-    "positive+down": {"status": "divergent", "label": "基本面与技术面背离", "note": "基本面改善但技术面偏弱，可能是估值/情绪或周期预期差，需等待结构确认"},
-    "negative+up": {"status": "divergent", "label": "技术面与基本面背离", "note": "技术面强于基本面，警惕资金/主题驱动，不构成买卖依据"},
-    "neutral+up": {"status": "mixed", "label": "中性偏强", "note": "基本面信号中性，技术面偏强"},
-    "neutral+down": {"status": "mixed", "label": "中性偏弱", "note": "基本面信号中性，技术面偏弱"},
-    "positive+sideways": {"status": "mixed", "label": "基本面偏强、技术面震荡", "note": "等待技术结构选择方向"},
-    "negative+sideways": {"status": "mixed", "label": "基本面偏弱、技术面震荡", "note": "等待技术结构选择方向"},
-    "neutral+sideways": {"status": "mixed", "label": "双向中性", "note": "无明确一致性或背离结论"}
+    "positive+up": {
+      "status": "consistent",
+      "label": "同向偏强",
+      "note": "基本面改善与技术面走强一致，仅研究参考"
+    },
+    "negative+down": {
+      "status": "consistent",
+      "label": "同向偏弱",
+      "note": "基本面走弱与技术面偏弱一致，仅研究参考"
+    },
+    "positive+down": {
+      "status": "divergent",
+      "label": "基本面与技术面背离",
+      "note": "基本面改善但技术面偏弱，可能是估值/情绪或周期预期差，需等待结构确认"
+    },
+    "negative+up": {
+      "status": "divergent",
+      "label": "技术面与基本面背离",
+      "note": "技术面强于基本面，警惕资金/主题驱动，不构成买卖依据"
+    },
+    "neutral+up": {
+      "status": "mixed",
+      "label": "中性偏强",
+      "note": "基本面信号中性，技术面偏强"
+    },
+    "neutral+down": {
+      "status": "mixed",
+      "label": "中性偏弱",
+      "note": "基本面信号中性，技术面偏弱"
+    },
+    "positive+sideways": {
+      "status": "mixed",
+      "label": "基本面偏强、技术面震荡",
+      "note": "等待技术结构选择方向"
+    },
+    "negative+sideways": {
+      "status": "mixed",
+      "label": "基本面偏弱、技术面震荡",
+      "note": "等待技术结构选择方向"
+    },
+    "neutral+sideways": {
+      "status": "mixed",
+      "label": "双向中性",
+      "note": "无明确一致性或背离结论"
+    }
   }
 }

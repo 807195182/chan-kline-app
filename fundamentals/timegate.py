@@ -469,13 +469,24 @@ def select_many(conn, dataset, code, as_of, mode, period_key=None):
             visible = [r for r in announce_visible if _date10(r.get('fetched_at')) <= as_of]
         else:
             visible = announce_visible
-        # 版本时点：有 update_date<=as_of 的版本时只在这些版本中选；只有重述版时选它并标 restated_after_as_of
-        eligible = [r for r in visible if _ver_ok(r, as_of)]
-        restated_only = bool(visible) and not eligible
-        if restated_only:
-            eligible = visible
+        # 版本时点按来源分别筛选：某来源只有未来重述版时保留其可见版本，
+        # 不因低优先级来源存在旧版而把高优先级来源整体剔除；再统一按优先级/采用指针决议。
+        by_source = {}
+        for r in visible:
+            by_source.setdefault(r.get('source_id'), []).append(r)
+        eligible = []
+        restated_refs = set()
+        for _sid, srows in by_source.items():
+            e = [r for r in srows if _ver_ok(r, as_of)]
+            if e:
+                eligible.extend(e)
+            else:
+                eligible.extend(srows)
+                for r in srows:
+                    if r.get('raw_ref'):
+                        restated_refs.add(r.get('raw_ref'))
         res = _resolve_group(cfg, eligible, adopted_list, mode, as_of, bool(rows) and not announce_visible)
-        if res.get('chosen') and restated_only:
+        if res.get('chosen') and res['chosen'].get('raw_ref') in restated_refs:
             res['restated_after_as_of'] = True
         res.update({'period_key': period,
                     'group': {c: grp.get(c) for c in cfg['group_cols']},

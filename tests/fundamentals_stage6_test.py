@@ -11,13 +11,14 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from datetime import date, timedelta
 from urllib.parse import parse_qs, urlparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from fundamentals import api, coverage, link, score, store, timegate  # noqa: E402
+from fundamentals import api, coverage, link, score, store, timegate, valuation  # noqa: E402
 from fundamentals.sources import registry  # noqa: E402
 
 PY = sys.executable
@@ -76,15 +77,16 @@ def add_report(conn, code, period, stmt, items, announce, fetched='2026-01-10 09
     return rid
 
 
-def add_shareholder_count(conn, code, stat_date, holder_count, announce, manual=True):
-    rid = 'raw|shc|%s|%s' % (code, stat_date)
+def add_shareholder_count(conn, code, stat_date, holder_count, announce, manual=True,
+                          quality_status='ok', rid=None):
+    rid = rid or ('raw|shc|%s|%s' % (code, stat_date))
     conn.execute(
         'INSERT INTO shareholder_counts (code, stat_date, holder_count, announce_date, '
         'announce_date_status, source_id, provider_key, raw_ref, fetched_at, quality_status) '
         'VALUES (?,?,?,?,?,?,?,?,?,?)',
         (code, stat_date, holder_count, announce, 'known',
          'akshare_em:stock_zh_a_gdhs_detail_em', 'akshare_em', rid,
-         '2026-01-10 09:00:00', 'ok'))
+         '2026-01-10 09:00:00', quality_status))
     if manual:
         conn.execute(
             'INSERT INTO adopted_records (adopted_id, code, dataset, period_key, as_of, '
@@ -150,10 +152,15 @@ check('同族仅计最高优先级项（roe / roa）',
       and 'roa' in dedup, 'roe=%s roa=%s' % (ri['roe']['status'], ri['roa']['status']))
 check('利润率同族去重（gross_margin / net_margin）',
       ri['gross_margin']['status'] == 'scored' and ri['net_margin']['status'] == 'excluded_by_dedup')
-check('杠杆同族去重（debt_ratio / equity_multiplier）',
-      ri['debt_ratio']['status'] == 'scored' and ri['equity_multiplier']['status'] == 'excluded_by_dedup')
-check('周转同族去重（asset_turnover / inventory_turnover）',
-      ri['asset_turnover']['status'] == 'scored' and ri['inventory_turnover']['status'] == 'excluded_by_dedup')
+# P1-6：debt_ratio / asset_turnover 已归入跨组杜邦链去重，不再按满权计分
+check('杠杆族去重且 debt_ratio 归入跨组杜邦链（P1-6）',
+      ri['debt_ratio']['status'] == 'excluded_by_dedup' and ri['debt_ratio'].get('cross_group') is True
+      and ri['equity_multiplier']['status'] == 'scored',
+      'debt=%s em=%s' % (ri['debt_ratio']['status'], ri['equity_multiplier']['status']))
+check('周转族去重且 asset_turnover 归入跨组杜邦链（P1-6）',
+      ri['asset_turnover']['status'] == 'excluded_by_dedup' and ri['asset_turnover'].get('cross_group') is True
+      and ri['inventory_turnover']['status'] == 'scored',
+      'turn=%s inv=%s' % (ri['asset_turnover']['status'], ri['inventory_turnover']['status']))
 eff_sum = sum(v for v in sres['weights']['effective'].values() if v is not None)
 check('启用组有效权重重算合计为 100', abs(eff_sum - 100.0) < 0.01, str(round(eff_sum, 4)))
 enabled_eff_max = sum(v['effective_max'] for v in sres['module_scores'].values() if v['enabled'])
@@ -195,9 +202,21 @@ add_report(conn, '601808', '2025-12-31', 'income',
            dict(make_items('2025-12-31')['income'], TOTAL_OPERATE_INCOME=9999.0),
            '2026-04-29', source_id=SIDS['income'], rid='raw|newer|2025', manual=False)
 sconf = score.compute_score(conn, '601808', '2026-12-31', 'public_information', config=CFG)
-check('未决冲突不输出总分且标数据存在差异',
+# P2-3 口径：2025-12-31 为 roe 均值基期的声明输入，该期次冲突阻断总分；旧期（未被引用）冲突只警告
+check('P2-3 评分引用输入（含均值基期）所在期次冲突阻断总分',
       sconf['total_score'] is None and sconf['data_quality']['quality'] == 'conflict'
-      and sconf['disclosure_status'] == '数据存在差异')
+      and sconf['disclosure_status'] == '数据存在差异'
+      and '冲突' in (sconf['data_quality'].get('status_reason') or ''),
+      str(sconf['total_score']))
+# 评分实际用到期次（最新期 2026-09-30）出现未决冲突 → 阻断总分
+add_report(conn, '601808', '2026-09-30', 'income',
+           dict(make_items('2026-09-30')['income'], TOTAL_OPERATE_INCOME=8888.0),
+           '2026-10-28', source_id=SIDS['income'], rid='raw|newer|2026q3', manual=False)
+sconf2 = score.compute_score(conn, '601808', '2026-12-31', 'public_information', config=CFG)
+check('P2-3 评分实际用到期次冲突阻断总分',
+      sconf2['total_score'] is None and any('冲突' in w for w in sconf2['warnings'])
+      and '冲突' in (sconf2['data_quality'].get('status_reason') or ''),
+      str(sconf2['data_quality'].get('status_reason'))[:60])
 
 # ---------- 5. 双模式历史隔离（2024 公告 / 2026 采集） ----------
 DB2 = os.path.join(TMP, 'timegate.db')
@@ -252,6 +271,7 @@ for params, label in [
     ({'code': '601808', 'as_of': '2026-12-31', 'market': '9'}, '非法 market'),
     ({'code': '601808', 'as_of': '2026-12-31', 'chan': 'yes'}, '非法 chan'),
     ({'code': '601808', 'as_of': '2026-12-31', 'period': 'abc'}, '非法 period'),
+    ({'code': '601808', 'as_of': '2026-12-31', 'period': '99'}, 'period=99 白名单'),
 ]:
     r = call_api('/api/fund/link', params)
     check('/api/fund/link %s → 400' % label, r[0][0] == 400 and r[0][1]['ok'] is False)
@@ -290,6 +310,15 @@ try:
           lk1['agreement']['research_only'] is True
           and lk1['agreement']['does_not_override_chan_signals'] is True
           and lk1['technical']['does_not_override_chan_signals'] is True)
+    lk_week = link.build_link(conn, '601808', '2026-12-31', 'public_information',
+                              '5', '1', '2025-06-30', use_chan=False)
+    lk_month = link.build_link(conn, '601808', '2026-12-31', 'public_information',
+                               '6', '1', '2025-06-30', use_chan=False)
+    check('周线/月线 bar_end 截断后不带入之后日期',
+          lk_week['technical']['available']
+          and lk_month['technical']['available']
+          and lk_week['technical']['actual_last_bar'] <= '2025-06-30'
+          and lk_month['technical']['actual_last_bar'] <= '2025-06-30')
     lcfg = link.load_config()
     base_sres = {'total_score_status': 'scored', 'total_score': 66.0,
                  'raw_indicators': {'roe': {'status': 'scored', 'value': 15.0, 'normalized_score': 0.85},
@@ -472,6 +501,182 @@ finally:
     api._CACHE.clear()
     hconn.close()
     shutil.rmtree(H_TMP, ignore_errors=True)
+
+# ---------- 12. P1-5/6/7 与 P2-2/3 ----------
+s_def = score.compute_score(conn, '601808', '2026-12-31', 'public_information')
+chain_scored = [k for k in ('roe', 'asset_turnover', 'debt_ratio')
+                if s_def['raw_indicators'].get(k, {}).get('status') == 'scored']
+check('P1-6 杜邦同源链跨组只计一项且有效满分仍为 100',
+      len(chain_scored) <= 1
+  and abs(sum(v['effective_max'] for v in s_def['module_scores'].values() if v['enabled']) - 100.0) < 1e-3
+      and any(x.get('cross_group') for x in s_def['excluded_items']),
+      'chain=%s cross=%s eff_sum=%s' % (chain_scored,
+                                     [x.get('key') for x in s_def['excluded_items'] if x.get('cross_group')],
+                                     sum(v['effective_max'] for v in s_def['module_scores'].values() if v['enabled'])))
+check('P2-2 overview 总分质量与状态沿用 score',
+      (ov['data']['summary_quality']['total_score'].get('status_reason')
+       == s_rest['data_quality'].get('status_reason'))
+      and ov['data']['summary_quality']['total_score'].get('quality')
+      == ('ok' if s_rest['total_score'] is not None else 'partial'))
+
+Q_TMP = tempfile.mkdtemp(prefix='fund_stage6_q_')
+Q_DB = os.path.join(Q_TMP, 'q.db')
+qconn = store.init_db(Q_DB)
+registry.register_all(qconn)
+_orig_env_q = os.environ.get('FUND_DB_PATH')
+os.environ['FUND_DB_PATH'] = Q_DB
+api._CACHE.clear()
+try:
+    for period in coverage._quarter_ends('2021-12-31', date(2026, 9, 30)):
+        ann = (coverage.disclosure_deadline(period) - timedelta(days=3)).strftime('%Y-%m-%d')
+        for stmt, items in make_items(period).items():
+            add_report(qconn, '601808', period, stmt, items, ann)
+    # P2-3：旧期（2022）冲突不阻断评分实际用到期次的总分
+    add_report(qconn, '601808', '2022-12-31', 'income',
+               make_items('2022-12-31')['income'],
+               '2023-03-27', manual=False, rid='raw|old|eastmoney|2022')
+    add_report(qconn, '601808', '2022-12-31', 'income',
+               dict(make_items('2022-12-31')['income'], TOTAL_OPERATE_INCOME=99999.0),
+               '2023-03-27', manual=False, source_id='baostock:query_profit_data',
+               rid='raw|old|conflict|2022')
+    store.record_conflict(qconn, {
+        'code': '601808', 'dataset': 'financial_reports:income', 'period_key': '2022-12-31',
+        'provider_a': 'akshare_em', 'provider_b': 'baostock',
+        'source_id_a': SIDS['income'], 'source_id_b': 'baostock:query_profit_data',
+        'raw_id_a': 'raw|old|eastmoney|2022', 'raw_id_b': 'raw|old|conflict|2022',
+        'field_diffs_json': '{"TOTAL_OPERATE_INCOME":["<east>","99999"]}',
+        'conflict_type': 'numeric',
+        'resolution_status': 'open',
+    })
+    s_old = score.compute_score(qconn, '601808', '2026-12-31', 'public_information')
+    check('P2-3 非评分实际用到旧期冲突不阻断总分但仍警告',
+          s_old['total_score'] is not None and any('冲突' in w for w in s_old['warnings']),
+          'score=%s warnings=%s conflict_periods=%s' % (
+              s_old['total_score'], s_old['warnings'],
+              sorted({s.get('period_key') for s in timegate.select_many(
+                  qconn, 'financial_reports', '601808', '2026-12-31', 'public_information')
+                      if s['status'] == 'conflict'})))
+    # 近 4 季质押事件可见（风险覆盖充分）
+    for d in ('2025-09-30', '2025-12-31', '2026-03-31', '2026-06-30'):
+        _ann = (date.fromisoformat(d) + timedelta(days=15)).strftime('%Y-%m-%d')
+        qconn.execute(
+            'INSERT INTO equity_pledges (code, holder_id, stat_date, pledge_ratio, announce_date, '
+            'announce_date_status, source_id, source_record_id, provider_key, raw_ref, raw_version, '
+            'data_version, is_restated, quality_status, fetched_at, denominator_basis) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            ('601808', 'H1', d, 1.2, _ann, 'known', 'akshare_em:stock_pledge_sum_em',
+             'plg|%s' % d, 'akshare_em', 'raw|plg|%s' % d, _ann, 1, 0, 'ok',
+             '2026-10-01 09:00:00', 'total_share'))
+    import fundamentals.risks as _risks
+    _orig_eval = _risks.evaluate
+    try:
+        _risks.evaluate = lambda *a, **kw: {
+            'rule_version': 'test', 'max_level': 'high',
+            'findings': [{'rule_id': 'H%d' % i, 'level': 'high', 'name': '测试高风险'} for i in range(4)],
+            'skipped_rules': []}
+        s_risk = score.compute_score(qconn, '601808', '2026-12-31', 'public_information')
+        check('P1-5 风险事件覆盖充分且原始扣分 40 时实际扣 15',
+              s_risk['risk_deduction']['raw'] == 40.0 and s_risk['risk_deduction']['applied'] == 15.0,
+              str(s_risk['risk_deduction']))
+    finally:
+        _risks.evaluate = _orig_eval
+    # P1-7：股东户数存在冲突期，不得跳过冲突期比较更早一期
+    for d, cnt in (('2025-03-31', 120000), ('2025-06-30', 119000),
+                   ('2025-09-30', 118000), ('2025-12-31', 117000)):
+        add_shareholder_count(qconn, '601808', d, cnt,
+                              (date.fromisoformat(d) + timedelta(days=20)).strftime('%Y-%m-%d'))
+    add_shareholder_count(qconn, '601808', '2025-09-30', 999999, '2025-10-28',
+                          manual=False, quality_status='conflict', rid='raw|shc|conflict|2025-09-30')
+    sh_ind, sh_conf = score._shareholder_indicators(qconn, '601808', '2026-12-31',
+                                                    'public_information', score.load_config(), [])
+    check('P1-7 存在冲突期时不得跳过它做户数连续趋势',
+          sh_ind['shareholder_count_change']['value'] is None and sh_conf is True,
+          str(sh_ind['shareholder_count_change'].get('value')))
+finally:
+    if _orig_env_q is None:
+        os.environ.pop('FUND_DB_PATH', None)
+    else:
+        os.environ['FUND_DB_PATH'] = _orig_env_q
+    api._CACHE.clear()
+    qconn.close()
+    shutil.rmtree(Q_TMP, ignore_errors=True)
+
+# ---------- 13. P1-8 K 线源超时总时限 + 配置市价后的 DCF 评分 ----------
+class HangServer:
+    HIST_PERIOD_NAME = {'4': '日'}
+
+    @classmethod
+    def get_kline(cls, *a, **kw):
+        time.sleep(3.0)
+        return [], '', 'hang'
+
+_orig_srv_t = link._server_module
+_orig_lcfg = link.load_config
+link._server_module = lambda: HangServer
+link._TECH_CACHE.clear()
+try:
+    link.load_config = lambda: {'rule_version': 'link-v1.0',
+                                'technical': {'total_time_limit_s': 0.5, 'chan_node_timeout_s': 0.3}}
+    _t0 = time.monotonic()
+    snap = link.technical_snapshot('601808', '4', '1', '2026-12-31')
+    _dt = time.monotonic() - _t0
+    check('P1-8 K 线源超时按总时限返回「技术面数据暂不可获取」',
+          snap['available'] is False and '技术面数据暂不可获取' in (snap.get('error') or '')
+          and _dt < 2.5,
+          '%.2fs %s' % (_dt, (snap.get('error') or '')[:50]))
+    _t1 = time.monotonic()
+    link.technical_snapshot('601808', '4', '1', '2026-12-31')
+    _dt2 = time.monotonic() - _t1
+    check('P1-8 超时结果不长时间缓存（重试仍走取数）', _dt2 >= 0.4, '%.2fs' % _dt2)
+finally:
+    link._server_module = _orig_srv_t
+    link.load_config = _orig_lcfg
+    link._TECH_CACHE.clear()
+
+# 配置市价后的 DCF 评分（额外要求）：临时库含 2020-12-31 起全部期次，参数集引用期次全部可见
+D_TMP = tempfile.mkdtemp(prefix='fund_stage6_d_')
+D_DB = os.path.join(D_TMP, 'd.db')
+dconn = store.init_db(D_DB)
+registry.register_all(dconn)
+for period in coverage._quarter_ends('2020-12-31', date(2026, 9, 30)):
+    ann = (coverage.disclosure_deadline(period) - timedelta(days=3)).strftime('%Y-%m-%d')
+    if ann > '2026-12-31':
+        continue
+    for stmt, items in make_items(period).items():
+        add_report(dconn, '601808', period, stmt, items, ann)
+
+_real_vcfg = valuation.load_config()
+
+
+def _vcfg_with_price(price_cny, price_as_of):
+    def _f(path=None):
+        c = copy.deepcopy(_real_vcfg)
+        for ps in c.get('param_sets') or []:
+            ps['market'] = dict(ps.get('market') or {}, price_cny=price_cny,
+                                price_as_of=price_as_of, price_source='test:configured')
+        return c
+    return _f
+
+
+try:
+    valuation.load_config = _vcfg_with_price(11.0, '2026-12-30')
+    s_dcf = score.compute_score(dconn, '601808', '2026-12-31', 'public_information')
+    check('额外：配置市价后 DCF 评分项计分且估值组启用',
+          s_dcf['raw_indicators']['dcf_margin']['status'] == 'scored'
+          and s_dcf['raw_indicators']['dcf_margin']['value'] is not None
+          and s_dcf['module_scores']['valuation']['enabled'],
+          str(s_dcf['raw_indicators']['dcf_margin'].get('value')))
+    # P1-11 评分侧：过期市价（距今 > max_price_age_days）不得使用，不编造市值
+    valuation.load_config = _vcfg_with_price(11.0, '2026-01-05')
+    s_old = score.compute_score(dconn, '601808', '2026-12-31', 'public_information')
+    check('P1-11 过期市价不进入评分（不编造市值）',
+          s_old['raw_indicators']['dcf_margin']['status'] != 'scored'
+          and any('时效' in w or '市价' in w for w in s_old['warnings']),
+          str(s_old['raw_indicators']['dcf_margin'].get('status')))
+finally:
+    valuation.load_config = _real_vcfg
+dconn.close()
+shutil.rmtree(D_TMP, ignore_errors=True)
 
 conn.close()
 if _ORIG_FUND_DB_PATH is None:

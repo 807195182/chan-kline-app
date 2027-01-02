@@ -1,17 +1,19 @@
-"""覆盖率计算（§3.6 六模块分域；阶段四已实现财务、股东人数、十大股东模块，其余显式标注）。
+"""覆盖率计算（§3.6 六模块分域；财务、股东人数、十大股东、风险事件已实现，其余显式标注）。
 
-口径（coverage_rule_version=1.1）：
+口径（coverage_rule_version=1.2）：
 - 已核验 = 人工 authority 采用（normalize.is_manual_authority）且 status='adopted'；
 - 公告日已知但未核对的记录仍计入分母、不计分子（分母不随核验进度变化）；
 - 只有公告日为 NULL（待核验）等情形才从分母排除，列入 excluded_counts['未核验']；
-- 分母为 0 时 overall=None（N/A）。
+- 分母为 0 时 overall=None（N/A）；
+- 例外（P1-5）：风险事件（质押/冻结）为公告事实类数据，披露即可得，
+  分子不要求人工 authority，口径差异写入模块 note。
 """
 import json
 from datetime import date
 
 from . import normalize, timegate
 
-COVERAGE_RULE_VERSION = '1.1'
+COVERAGE_RULE_VERSION = '1.2'
 MODULES = (
     ('financial', '财务'),
     ('shareholder_count', '股东人数'),
@@ -29,7 +31,6 @@ TOP_SEATS_EXPECTED = 10
 MODULE_PENDING_NOTE = {
     'institutional': '机构持股按机构类型分别设分母，机构披露义务目录尚未接入（阶段四扩展）',
     'shareholder_events': '事件驱动披露无固定应披露目录，暂不计分母（披露义务不可判定）',
-    'risk_events': '公告事件类风险尚未采集（阶段五扩展）',
 }
 
 
@@ -290,6 +291,64 @@ def top_shareholders_coverage(conn, code, as_of, mode):
                    st['status'], st['excluded'], note, {'periods_announced': len(periods)})
 
 
+def risk_events_coverage(conn, code, as_of, mode):
+    """风险事件模块（P1-5）：质押/冻结公告事实的可得性覆盖率。
+
+    口径（与财务/股东模块的「已核验」口径不同，差异写入 note）：
+    - 质押：分母=截至 as_of 可见（公告日已知且 <= as_of）的统计期数 × 1 字段（质押比例）；
+      冲突期计入分母标「数据存在差异」；分子=可见且有质押比例的期数（披露即可得，不要求人工 authority）。
+    - 冻结：分母=可见事件数 × 1 字段（冻结比例）；分子=可见且有冻结比例的事件数。
+    - 两表均无可见记录时 denominator=0 → overall=None（N/A，即「风险事件未采集」）。
+    """
+    st = {'numerator': 0, 'denominator': 0, 'disclosed': 0, 'unverified': 0,
+          'status': _empty_status(), 'excluded': _empty_excluded()}
+    # 1) 质押：按统计期聚合
+    p_sels = timegate.select_many(conn, 'equity_pledges', code, as_of, mode)
+    by_period = {}
+    for s in p_sels:
+        if s.get('period_key') and str(s['period_key'])[:10] <= as_of:
+            by_period.setdefault(s['period_key'], []).append(s)
+    for _p, plist in sorted(by_period.items()):
+        if any(s['status'] == 'conflict' for s in plist):
+            st['denominator'] += 1
+            st['status']['数据存在差异'] += 1
+            continue
+        ok = [s for s in plist if s['status'] == 'ok' and s.get('chosen')]
+        st['denominator'] += 1
+        row = ok[0]['chosen'] if ok else None
+        if row is not None and row.get('pledge_ratio') is not None:
+            st['numerator'] += 1
+            st['disclosed'] += 1
+            st['status']['已披露数据'] += 1
+        else:
+            st['status']['该期未披露'] += 1
+    # 2) 冻结：按事件聚合
+    f_sels = timegate.select_many(conn, 'equity_freezes', code, as_of, mode)
+    for s in f_sels:
+        if s.get('period_key') and str(s['period_key'])[:10] > as_of:
+            continue
+        if s['status'] == 'conflict':
+            st['denominator'] += 1
+            st['status']['数据存在差异'] += 1
+            continue
+        row = s.get('chosen') or {}
+        if s['status'] == 'ok' and row.get('freeze_shares') is not None:
+            st['denominator'] += 1
+            st['disclosed'] += 1
+            if row.get('ratio') is not None:
+                st['numerator'] += 1
+                st['status']['已披露数据'] += 1
+            else:
+                st['status']['该期未披露'] += 1
+    note = ('N/A（无已公告风险事件记录，视同「风险事件未采集」）' if not st['denominator'] else
+            '按风险事件口径（coverage_rule_version=%s）：质押=可见统计期数 × 1 字段（质押比例），'
+            '冻结=可见事件数 × 1 字段（冻结比例）；风险事件为公告事实类数据，披露即可得，'
+            '分子不要求人工 authority（与财务/股东模块「已核验」口径不同）' % COVERAGE_RULE_VERSION)
+    return _result(st['numerator'], st['denominator'], st['disclosed'], st['unverified'],
+                   st['status'], st['excluded'], note,
+                   {'tables': ['equity_pledges', 'equity_freezes']})
+
+
 def _placeholder(label, key):
     return {'label': label, 'numerator': 0, 'denominator': 0, 'overall': None,
             'disclosed': 0, 'unverified': 0, 'disclosed_overall': None,
@@ -302,9 +361,11 @@ def build_data_coverage(conn, code, as_of, mode, sels=None):
     fin = financial_coverage(conn, code, as_of, mode, sels=sels)
     shc = shareholder_count_coverage(conn, code, as_of, mode)
     top = top_shareholders_coverage(conn, code, as_of, mode)
+    risk = risk_events_coverage(conn, code, as_of, mode)
     mods = {'financial': dict(fin, label='财务'),
             'shareholder_count': dict(shc, label='股东人数'),
-            'top_shareholders': dict(top, label='十大股东')}
+            'top_shareholders': dict(top, label='十大股东'),
+            'risk_events': dict(risk, label='风险事件')}
     for key, label in MODULES:
         if key not in mods:
             mods[key] = _placeholder(label, key)

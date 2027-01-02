@@ -456,3 +456,62 @@ def normalize_unlock(row, meta, announce=None):
     }
     rec.update(_fact_audit(meta['code'], meta, announce, 'ok' if announce else 'partial'))
     return rec
+
+
+def quarter_index(stat_date):
+    """YYYY-MM-DD → 连续季度序号（年份×4 + 季内序号）；非法返回 None。"""
+    try:
+        y, m = int(str(stat_date)[:4]), int(str(stat_date)[5:7])
+        if 1 <= m <= 12:
+            return y * 4 + (m - 1) // 3
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def shareholder_count_trend(series, as_of, min_periods=3, max_age_days=540):
+    """股东户数连续季度与 18 个月时效公共判定（api / score 共用）。
+
+    存在冲突期时不得跳过它跨期比较更早一期：冲突季度打断连续段，且整体不做趋势结论。
+    """
+    ordered = sorted(series or [], key=lambda x: str(x.get('stat_date') or ''))
+    conflicts = [x for x in ordered if x.get('status') == 'conflict' or x.get('quality') == 'conflict']
+    by_q = {}
+    for x in ordered:
+        qi = quarter_index(x.get('stat_date'))
+        if qi is None:
+            continue
+        is_conflict = (x.get('status') == 'conflict' or x.get('quality') == 'conflict')
+        if is_conflict:
+            by_q[qi] = {'conflict': True, 'stat_date': x.get('stat_date')}
+        elif (x.get('status') in (None, 'ok') and x.get('quality') in (None, 'ok')
+              and x.get('holder_count') is not None and qi not in by_q):
+            by_q[qi] = {'conflict': False, 'stat_date': x.get('stat_date'),
+                        'holder_count': x.get('holder_count')}
+    qs = sorted(by_q)
+    seg = []
+    if qs and not by_q[qs[-1]]['conflict']:
+        seg = [qs[-1]]
+        for i in range(len(qs) - 2, -1, -1):
+            if qs[i] == seg[0] - 1 and not by_q[qs[i]]['conflict']:
+                seg.insert(0, qs[i])
+            else:
+                break
+    latest = by_q[qs[-1]] if qs else None
+    recency_days = None
+    if latest and not latest['conflict']:
+        try:
+            from datetime import date
+            recency_days = (date.fromisoformat(as_of) - date.fromisoformat(latest['stat_date'])).days
+        except ValueError:
+            recency_days = None
+    ready = (len(seg) >= min_periods and recency_days is not None
+             and 0 <= recency_days <= max_age_days and not conflicts)
+    return {
+        'ready': ready, 'consecutive_periods': len(seg), 'recency_days': recency_days,
+        'conflict_periods': len(conflicts),
+        'trend_points': [by_q[q] for q in seg],
+        'reason': None if ready else (
+            '存在冲突期，禁止跳过冲突期跨期比较' if conflicts else
+            '连续季度不足 %d 期或最新期距 as_of 超过 %d 天' % (min_periods, max_age_days)),
+    }

@@ -1,5 +1,5 @@
 {
-  "rule_version": "score-v1.0",
+  "rule_version": "score-v1.1",
   "scale": 100,
   "min_verified_coverage": 0.6,
   "min_total_effective_weight": 60.0,
@@ -7,80 +7,253 @@
   "dedup_policy": {
     "rule": "同一 family 仅计 priority 最高且可用的 1 项，其余标 excluded_by_dedup，不重复计分；组内启用项的名义权重按比例缩放到组有效满分。",
     "rationale": "杜邦分解 ROE = 净利率 × 总资产周转 × 权益乘数，若把 roe/net_margin/asset_turnover/equity_multiplier 同时按满权计分会造成同源重复；本规则将资本回报与经营利润率分置两个封顶子族，并把周转率与权益乘数排除在盈利/杠杆重复路径之外。",
-    "risk_overlap": "风险扣分项与财务评分可能源于同一指标，扣分上限 15 分并单列为独立扣分项，不与任何组权重叠加。"
+    "risk_overlap": "风险扣分项与财务评分可能源于同一指标，扣分上限 15 分并单列为独立扣分项，不与任何组权重叠加。",
+    "cross_group_dedup": {
+      "rule": "杜邦同源链 roe × asset_turnover × debt_ratio 跨组仅计优先级最高且可用的 1 项，其余标 excluded_by_dedup（cross_group=true），不重复计分；组内有效权重按剩余可用项动态重算，启用组合计有效满分仍为 100",
+      "duPont_chain_priority": [
+        "roe",
+        "asset_turnover",
+        "debt_ratio"
+      ],
+      "rationale": "ROE ≈ 净利率 × 总资产周转率 × 权益乘数，把 roe、asset_turnover、debt_ratio 分置三组同时按满权计分构成同源重复，与 dedup_policy.rule 矛盾"
+    }
   },
   "coverage_modules": {
-    "financial": ["financial"],
-    "shareholder": ["shareholder_count", "top_shareholders", "institutional", "shareholder_events"],
-    "valuation": ["financial"]
+    "financial": [
+      "financial"
+    ],
+    "shareholder": [
+      "shareholder_count",
+      "top_shareholders",
+      "institutional",
+      "shareholder_events"
+    ],
+    "valuation": [
+      "financial"
+    ],
+    "risk_events": [
+      "risk_events"
+    ]
   },
   "shareholder_trend_min_periods": 3,
   "risk_deduction": {
     "cap": 15.0,
     "insufficient_coverage_cap": 5.0,
-    "levels": {"watch": 2.0, "medium": 5.0, "high": 10.0}
+    "levels": {
+      "watch": 2.0,
+      "medium": 5.0,
+      "high": 10.0
+    },
+    "uncollected_cap": 0.0,
+    "risk_event_tables": [
+      "equity_pledges",
+      "equity_freezes"
+    ],
+    "risk_coverage_note": "无风险事项且覆盖充分：上限 15 分（扣分 0）；风险事件未采集：上限 0 分（不扣分）；覆盖不足：上限 5 分"
   },
   "groups": [
     {
-      "key": "profitability", "label": "盈利能力", "max": 25.0,
+      "key": "profitability",
+      "label": "盈利能力",
+      "max": 25.0,
       "coverage_domain": "financial",
       "items": [
-        {"key": "roe", "family": "return_on_capital", "priority": 1, "nominal_weight": 15.0},
-        {"key": "roa", "family": "return_on_capital", "priority": 2, "nominal_weight": 15.0},
-        {"key": "gross_margin", "family": "margin", "priority": 1, "nominal_weight": 10.0},
-        {"key": "net_margin", "family": "margin", "priority": 2, "nominal_weight": 10.0},
-        {"key": "operating_margin", "family": "margin", "priority": 3, "nominal_weight": 10.0},
-        {"key": "parent_net_margin", "family": "margin", "priority": 4, "nominal_weight": 10.0}
+        {
+          "key": "roe",
+          "family": "return_on_capital",
+          "priority": 1,
+          "nominal_weight": 15.0
+        },
+        {
+          "key": "roa",
+          "family": "return_on_capital",
+          "priority": 2,
+          "nominal_weight": 15.0
+        },
+        {
+          "key": "gross_margin",
+          "family": "margin",
+          "priority": 1,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "net_margin",
+          "family": "margin",
+          "priority": 2,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "operating_margin",
+          "family": "margin",
+          "priority": 3,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "parent_net_margin",
+          "family": "margin",
+          "priority": 4,
+          "nominal_weight": 10.0
+        }
       ]
     },
     {
-      "key": "growth", "label": "成长性", "max": 15.0,
+      "key": "growth",
+      "label": "成长性",
+      "max": 15.0,
       "coverage_domain": "financial",
       "items": [
-        {"key": "revenue_yoy", "family": "revenue_growth", "priority": 1, "nominal_weight": 7.0},
-        {"key": "parent_net_profit_yoy", "family": "profit_growth", "priority": 1, "nominal_weight": 8.0},
-        {"key": "net_profit_yoy", "family": "profit_growth", "priority": 2, "nominal_weight": 8.0}
+        {
+          "key": "revenue_yoy",
+          "family": "revenue_growth",
+          "priority": 1,
+          "nominal_weight": 7.0
+        },
+        {
+          "key": "parent_net_profit_yoy",
+          "family": "profit_growth",
+          "priority": 1,
+          "nominal_weight": 8.0
+        },
+        {
+          "key": "net_profit_yoy",
+          "family": "profit_growth",
+          "priority": 2,
+          "nominal_weight": 8.0
+        }
       ]
     },
     {
-      "key": "solvency_cashflow", "label": "偿债与现金流", "max": 25.0,
+      "key": "solvency_cashflow",
+      "label": "偿债与现金流",
+      "max": 25.0,
       "coverage_domain": "financial",
       "items": [
-        {"key": "debt_ratio", "family": "leverage", "priority": 1, "nominal_weight": 10.0},
-        {"key": "equity_multiplier", "family": "leverage", "priority": 2, "nominal_weight": 10.0},
-        {"key": "current_ratio", "family": "liquidity", "priority": 1, "nominal_weight": 5.0},
-        {"key": "quick_ratio", "family": "liquidity", "priority": 2, "nominal_weight": 5.0},
-        {"key": "ocf_to_net_profit", "family": "cash_quality", "priority": 1, "nominal_weight": 10.0},
-        {"key": "ocf_to_revenue", "family": "cash_quality", "priority": 2, "nominal_weight": 10.0},
-        {"key": "ocf_to_assets", "family": "cash_quality", "priority": 3, "nominal_weight": 10.0},
-        {"key": "free_cash_flow", "family": "cash_quality", "priority": 4, "nominal_weight": 10.0}
+        {
+          "key": "debt_ratio",
+          "family": "leverage",
+          "priority": 1,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "equity_multiplier",
+          "family": "leverage",
+          "priority": 2,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "current_ratio",
+          "family": "liquidity",
+          "priority": 1,
+          "nominal_weight": 5.0
+        },
+        {
+          "key": "quick_ratio",
+          "family": "liquidity",
+          "priority": 2,
+          "nominal_weight": 5.0
+        },
+        {
+          "key": "ocf_to_net_profit",
+          "family": "cash_quality",
+          "priority": 1,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "ocf_to_revenue",
+          "family": "cash_quality",
+          "priority": 2,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "ocf_to_assets",
+          "family": "cash_quality",
+          "priority": 3,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "free_cash_flow",
+          "family": "cash_quality",
+          "priority": 4,
+          "nominal_weight": 10.0
+        }
       ]
     },
     {
-      "key": "operation", "label": "营运效率", "max": 10.0,
+      "key": "operation",
+      "label": "营运效率",
+      "max": 10.0,
       "coverage_domain": "financial",
       "items": [
-        {"key": "asset_turnover", "family": "turnover", "priority": 1, "nominal_weight": 10.0},
-        {"key": "inventory_turnover", "family": "turnover", "priority": 2, "nominal_weight": 10.0},
-        {"key": "receivable_turnover", "family": "turnover", "priority": 3, "nominal_weight": 10.0},
-        {"key": "fixed_asset_turnover", "family": "turnover", "priority": 4, "nominal_weight": 10.0}
+        {
+          "key": "asset_turnover",
+          "family": "turnover",
+          "priority": 1,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "inventory_turnover",
+          "family": "turnover",
+          "priority": 2,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "receivable_turnover",
+          "family": "turnover",
+          "priority": 3,
+          "nominal_weight": 10.0
+        },
+        {
+          "key": "fixed_asset_turnover",
+          "family": "turnover",
+          "priority": 4,
+          "nominal_weight": 10.0
+        }
       ]
     },
     {
-      "key": "shareholder", "label": "股东与治理", "max": 15.0,
+      "key": "shareholder",
+      "label": "股东与治理",
+      "max": 15.0,
       "coverage_domain": "shareholder",
       "items": [
-        {"key": "institution_ratio", "family": "institution", "priority": 1, "nominal_weight": 5.0},
-        {"key": "shareholder_count_change", "family": "holder_trend", "priority": 1, "nominal_weight": 5.0},
-        {"key": "pledge_ratio", "family": "pledge", "priority": 1, "nominal_weight": 5.0}
+        {
+          "key": "institution_ratio",
+          "family": "institution",
+          "priority": 1,
+          "nominal_weight": 5.0
+        },
+        {
+          "key": "shareholder_count_change",
+          "family": "holder_trend",
+          "priority": 1,
+          "nominal_weight": 5.0
+        },
+        {
+          "key": "pledge_ratio",
+          "family": "pledge",
+          "priority": 1,
+          "nominal_weight": 5.0
+        }
       ]
     },
     {
-      "key": "valuation", "label": "估值安全边际", "max": 10.0,
+      "key": "valuation",
+      "label": "估值安全边际",
+      "max": 10.0,
       "coverage_domain": "valuation",
       "items": [
-        {"key": "dcf_margin", "family": "dcf_margin", "priority": 1, "nominal_weight": 6.0},
-        {"key": "pe_percentile", "family": "pe_percentile", "priority": 1, "nominal_weight": 4.0}
+        {
+          "key": "dcf_margin",
+          "family": "dcf_margin",
+          "priority": 1,
+          "nominal_weight": 6.0
+        },
+        {
+          "key": "pe_percentile",
+          "family": "pe_percentile",
+          "priority": 1,
+          "nominal_weight": 4.0
+        }
       ]
     }
   ],
@@ -89,64 +262,1184 @@
       "label": "油服工程与油气装备（601808 样本校准，强周期行业）",
       "calibration_note": "阈值依据 601808 及 11 家油服样本 2023-2026 公开财报分位校准；仅用于本样本链路验收，不构成全市场通用参数。",
       "bands": {
-        "roe": {"direction": "higher", "points": [[0, 0.0], [5, 0.3], [10, 0.6], [15, 0.85], [20, 1.0]]},
-        "roa": {"direction": "higher", "points": [[0, 0.0], [3, 0.3], [6, 0.6], [10, 0.85], [14, 1.0]]},
-        "gross_margin": {"direction": "higher", "points": [[0, 0.0], [10, 0.3], [18, 0.6], [25, 0.85], [32, 1.0]]},
-        "net_margin": {"direction": "higher", "points": [[0, 0.0], [5, 0.3], [10, 0.6], [15, 0.85], [20, 1.0]]},
-        "operating_margin": {"direction": "higher", "points": [[0, 0.0], [5, 0.3], [10, 0.6], [15, 0.85], [20, 1.0]]},
-        "parent_net_margin": {"direction": "higher", "points": [[0, 0.0], [4, 0.3], [9, 0.6], [14, 0.85], [19, 1.0]]},
-        "revenue_yoy": {"direction": "higher", "points": [[-20, 0.0], [0, 0.4], [10, 0.7], [20, 1.0]]},
-        "parent_net_profit_yoy": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [15, 0.7], [30, 1.0]]},
-        "net_profit_yoy": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [15, 0.7], [30, 1.0]]},
-        "debt_ratio": {"direction": "lower", "points": [[30, 1.0], [45, 0.75], [60, 0.45], [80, 0.1], [100, 0.0]]},
-        "equity_multiplier": {"direction": "lower", "points": [[1.2, 1.0], [1.8, 0.75], [2.5, 0.45], [4.0, 0.1], [6.0, 0.0]]},
-        "current_ratio": {"direction": "higher", "points": [[0.8, 0.0], [1.2, 0.4], [1.5, 0.7], [2.0, 1.0]]},
-        "quick_ratio": {"direction": "higher", "points": [[0.6, 0.0], [1.0, 0.4], [1.3, 0.7], [1.8, 1.0]]},
-        "ocf_to_net_profit": {"direction": "higher", "points": [[0, 0.0], [0.5, 0.35], [1.0, 0.75], [1.5, 1.0]]},
-        "ocf_to_revenue": {"direction": "higher", "points": [[0, 0.0], [5, 0.35], [12, 0.75], [20, 1.0]]},
-        "ocf_to_assets": {"direction": "higher", "points": [[0, 0.0], [3, 0.35], [8, 0.75], [14, 1.0]]},
-        "free_cash_flow": {"direction": "higher", "points": [[-2000000000, 0.0], [0, 0.4], [1000000000, 0.7], [3000000000, 1.0]]},
-        "asset_turnover": {"direction": "higher", "points": [[0.2, 0.0], [0.4, 0.4], [0.6, 0.7], [1.0, 1.0]]},
-        "inventory_turnover": {"direction": "higher", "points": [[2, 0.0], [5, 0.4], [9, 0.7], [15, 1.0]]},
-        "receivable_turnover": {"direction": "higher", "points": [[2, 0.0], [4, 0.4], [7, 0.7], [12, 1.0]]},
-        "fixed_asset_turnover": {"direction": "higher", "points": [[0.5, 0.0], [1.0, 0.4], [1.8, 0.7], [3.0, 1.0]]},
-        "institution_ratio": {"direction": "higher", "points": [[0, 0.2], [5, 0.5], [15, 0.8], [30, 1.0]]},
-        "shareholder_count_change": {"direction": "lower", "points": [[-20, 1.0], [-5, 0.7], [0, 0.5], [10, 0.2], [20, 0.0]]},
-        "pledge_ratio": {"direction": "lower", "points": [[0, 1.0], [10, 0.8], [30, 0.4], [50, 0.0]]},
-        "dcf_margin": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [20, 0.7], [50, 1.0]]},
-        "pe_percentile": {"direction": "lower", "points": [[10, 1.0], [30, 0.8], [50, 0.5], [70, 0.2], [90, 0.0]]}
+        "roe": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.3
+            ],
+            [
+              10,
+              0.6
+            ],
+            [
+              15,
+              0.85
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "roa": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              3,
+              0.3
+            ],
+            [
+              6,
+              0.6
+            ],
+            [
+              10,
+              0.85
+            ],
+            [
+              14,
+              1.0
+            ]
+          ]
+        },
+        "gross_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              10,
+              0.3
+            ],
+            [
+              18,
+              0.6
+            ],
+            [
+              25,
+              0.85
+            ],
+            [
+              32,
+              1.0
+            ]
+          ]
+        },
+        "net_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.3
+            ],
+            [
+              10,
+              0.6
+            ],
+            [
+              15,
+              0.85
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "operating_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.3
+            ],
+            [
+              10,
+              0.6
+            ],
+            [
+              15,
+              0.85
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "parent_net_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              4,
+              0.3
+            ],
+            [
+              9,
+              0.6
+            ],
+            [
+              14,
+              0.85
+            ],
+            [
+              19,
+              1.0
+            ]
+          ]
+        },
+        "revenue_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -20,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              10,
+              0.7
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "parent_net_profit_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              15,
+              0.7
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "net_profit_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              15,
+              0.7
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "debt_ratio": {
+          "direction": "lower",
+          "points": [
+            [
+              30,
+              1.0
+            ],
+            [
+              45,
+              0.75
+            ],
+            [
+              60,
+              0.45
+            ],
+            [
+              80,
+              0.1
+            ],
+            [
+              100,
+              0.0
+            ]
+          ]
+        },
+        "equity_multiplier": {
+          "direction": "lower",
+          "points": [
+            [
+              1.2,
+              1.0
+            ],
+            [
+              1.8,
+              0.75
+            ],
+            [
+              2.5,
+              0.45
+            ],
+            [
+              4.0,
+              0.1
+            ],
+            [
+              6.0,
+              0.0
+            ]
+          ]
+        },
+        "current_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0.8,
+              0.0
+            ],
+            [
+              1.2,
+              0.4
+            ],
+            [
+              1.5,
+              0.7
+            ],
+            [
+              2.0,
+              1.0
+            ]
+          ]
+        },
+        "quick_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0.6,
+              0.0
+            ],
+            [
+              1.0,
+              0.4
+            ],
+            [
+              1.3,
+              0.7
+            ],
+            [
+              1.8,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_net_profit": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              0.5,
+              0.35
+            ],
+            [
+              1.0,
+              0.75
+            ],
+            [
+              1.5,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_revenue": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.35
+            ],
+            [
+              12,
+              0.75
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_assets": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              3,
+              0.35
+            ],
+            [
+              8,
+              0.75
+            ],
+            [
+              14,
+              1.0
+            ]
+          ]
+        },
+        "free_cash_flow": {
+          "direction": "higher",
+          "points": [
+            [
+              -2000000000,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              1000000000,
+              0.7
+            ],
+            [
+              3000000000,
+              1.0
+            ]
+          ]
+        },
+        "asset_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              0.2,
+              0.0
+            ],
+            [
+              0.4,
+              0.4
+            ],
+            [
+              0.6,
+              0.7
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        },
+        "inventory_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              2,
+              0.0
+            ],
+            [
+              5,
+              0.4
+            ],
+            [
+              9,
+              0.7
+            ],
+            [
+              15,
+              1.0
+            ]
+          ]
+        },
+        "receivable_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              2,
+              0.0
+            ],
+            [
+              4,
+              0.4
+            ],
+            [
+              7,
+              0.7
+            ],
+            [
+              12,
+              1.0
+            ]
+          ]
+        },
+        "fixed_asset_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              0.5,
+              0.0
+            ],
+            [
+              1.0,
+              0.4
+            ],
+            [
+              1.8,
+              0.7
+            ],
+            [
+              3.0,
+              1.0
+            ]
+          ]
+        },
+        "institution_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.2
+            ],
+            [
+              5,
+              0.5
+            ],
+            [
+              15,
+              0.8
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "shareholder_count_change": {
+          "direction": "lower",
+          "points": [
+            [
+              -20,
+              1.0
+            ],
+            [
+              -5,
+              0.7
+            ],
+            [
+              0,
+              0.5
+            ],
+            [
+              10,
+              0.2
+            ],
+            [
+              20,
+              0.0
+            ]
+          ]
+        },
+        "pledge_ratio": {
+          "direction": "lower",
+          "points": [
+            [
+              0,
+              1.0
+            ],
+            [
+              10,
+              0.8
+            ],
+            [
+              30,
+              0.4
+            ],
+            [
+              50,
+              0.0
+            ]
+          ]
+        },
+        "dcf_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              20,
+              0.7
+            ],
+            [
+              50,
+              1.0
+            ]
+          ]
+        },
+        "pe_percentile": {
+          "direction": "lower",
+          "points": [
+            [
+              10,
+              1.0
+            ],
+            [
+              30,
+              0.8
+            ],
+            [
+              50,
+              0.5
+            ],
+            [
+              70,
+              0.2
+            ],
+            [
+              90,
+              0.0
+            ]
+          ]
+        }
       }
     },
     "default": {
       "label": "默认通用阈值（未校准行业，仅供参考）",
       "calibration_note": "未针对具体行业校准，输出须带「权重未校准」警示；不得宣称跨行业适用。",
       "bands": {
-        "roe": {"direction": "higher", "points": [[0, 0.0], [8, 0.3], [15, 0.6], [22, 0.85], [30, 1.0]]},
-        "roa": {"direction": "higher", "points": [[0, 0.0], [4, 0.3], [8, 0.6], [12, 0.85], [18, 1.0]]},
-        "gross_margin": {"direction": "higher", "points": [[0, 0.0], [15, 0.3], [25, 0.6], [35, 0.85], [45, 1.0]]},
-        "net_margin": {"direction": "higher", "points": [[0, 0.0], [5, 0.3], [12, 0.6], [20, 0.85], [28, 1.0]]},
-        "operating_margin": {"direction": "higher", "points": [[0, 0.0], [6, 0.3], [14, 0.6], [22, 0.85], [30, 1.0]]},
-        "parent_net_margin": {"direction": "higher", "points": [[0, 0.0], [5, 0.3], [11, 0.6], [18, 0.85], [26, 1.0]]},
-        "revenue_yoy": {"direction": "higher", "points": [[-20, 0.0], [0, 0.4], [15, 0.7], [30, 1.0]]},
-        "parent_net_profit_yoy": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [20, 0.7], [40, 1.0]]},
-        "net_profit_yoy": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [20, 0.7], [40, 1.0]]},
-        "debt_ratio": {"direction": "lower", "points": [[20, 1.0], [40, 0.75], [60, 0.45], [80, 0.1], [100, 0.0]]},
-        "equity_multiplier": {"direction": "lower", "points": [[1.2, 1.0], [1.8, 0.75], [2.5, 0.45], [4.0, 0.1], [6.0, 0.0]]},
-        "current_ratio": {"direction": "higher", "points": [[0.8, 0.0], [1.2, 0.4], [1.6, 0.7], [2.2, 1.0]]},
-        "quick_ratio": {"direction": "higher", "points": [[0.6, 0.0], [1.0, 0.4], [1.4, 0.7], [2.0, 1.0]]},
-        "ocf_to_net_profit": {"direction": "higher", "points": [[0, 0.0], [0.5, 0.35], [1.0, 0.75], [1.5, 1.0]]},
-        "ocf_to_revenue": {"direction": "higher", "points": [[0, 0.0], [5, 0.35], [12, 0.75], [20, 1.0]]},
-        "ocf_to_assets": {"direction": "higher", "points": [[0, 0.0], [3, 0.35], [8, 0.75], [14, 1.0]]},
-        "free_cash_flow": {"direction": "higher", "points": [[-2000000000, 0.0], [0, 0.4], [1000000000, 0.7], [3000000000, 1.0]]},
-        "asset_turnover": {"direction": "higher", "points": [[0.3, 0.0], [0.6, 0.4], [1.0, 0.7], [1.6, 1.0]]},
-        "inventory_turnover": {"direction": "higher", "points": [[2, 0.0], [5, 0.4], [9, 0.7], [15, 1.0]]},
-        "receivable_turnover": {"direction": "higher", "points": [[2, 0.0], [4, 0.4], [7, 0.7], [12, 1.0]]},
-        "fixed_asset_turnover": {"direction": "higher", "points": [[0.5, 0.0], [1.0, 0.4], [1.8, 0.7], [3.0, 1.0]]},
-        "institution_ratio": {"direction": "higher", "points": [[0, 0.2], [5, 0.5], [15, 0.8], [30, 1.0]]},
-        "shareholder_count_change": {"direction": "lower", "points": [[-20, 1.0], [-5, 0.7], [0, 0.5], [10, 0.2], [20, 0.0]]},
-        "pledge_ratio": {"direction": "lower", "points": [[0, 1.0], [10, 0.8], [30, 0.4], [50, 0.0]]},
-        "dcf_margin": {"direction": "higher", "points": [[-30, 0.0], [0, 0.4], [20, 0.7], [50, 1.0]]},
-        "pe_percentile": {"direction": "lower", "points": [[10, 1.0], [30, 0.8], [50, 0.5], [70, 0.2], [90, 0.0]]}
+        "roe": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              8,
+              0.3
+            ],
+            [
+              15,
+              0.6
+            ],
+            [
+              22,
+              0.85
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "roa": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              4,
+              0.3
+            ],
+            [
+              8,
+              0.6
+            ],
+            [
+              12,
+              0.85
+            ],
+            [
+              18,
+              1.0
+            ]
+          ]
+        },
+        "gross_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              15,
+              0.3
+            ],
+            [
+              25,
+              0.6
+            ],
+            [
+              35,
+              0.85
+            ],
+            [
+              45,
+              1.0
+            ]
+          ]
+        },
+        "net_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.3
+            ],
+            [
+              12,
+              0.6
+            ],
+            [
+              20,
+              0.85
+            ],
+            [
+              28,
+              1.0
+            ]
+          ]
+        },
+        "operating_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              6,
+              0.3
+            ],
+            [
+              14,
+              0.6
+            ],
+            [
+              22,
+              0.85
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "parent_net_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.3
+            ],
+            [
+              11,
+              0.6
+            ],
+            [
+              18,
+              0.85
+            ],
+            [
+              26,
+              1.0
+            ]
+          ]
+        },
+        "revenue_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -20,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              15,
+              0.7
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "parent_net_profit_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              20,
+              0.7
+            ],
+            [
+              40,
+              1.0
+            ]
+          ]
+        },
+        "net_profit_yoy": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              20,
+              0.7
+            ],
+            [
+              40,
+              1.0
+            ]
+          ]
+        },
+        "debt_ratio": {
+          "direction": "lower",
+          "points": [
+            [
+              20,
+              1.0
+            ],
+            [
+              40,
+              0.75
+            ],
+            [
+              60,
+              0.45
+            ],
+            [
+              80,
+              0.1
+            ],
+            [
+              100,
+              0.0
+            ]
+          ]
+        },
+        "equity_multiplier": {
+          "direction": "lower",
+          "points": [
+            [
+              1.2,
+              1.0
+            ],
+            [
+              1.8,
+              0.75
+            ],
+            [
+              2.5,
+              0.45
+            ],
+            [
+              4.0,
+              0.1
+            ],
+            [
+              6.0,
+              0.0
+            ]
+          ]
+        },
+        "current_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0.8,
+              0.0
+            ],
+            [
+              1.2,
+              0.4
+            ],
+            [
+              1.6,
+              0.7
+            ],
+            [
+              2.2,
+              1.0
+            ]
+          ]
+        },
+        "quick_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0.6,
+              0.0
+            ],
+            [
+              1.0,
+              0.4
+            ],
+            [
+              1.4,
+              0.7
+            ],
+            [
+              2.0,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_net_profit": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              0.5,
+              0.35
+            ],
+            [
+              1.0,
+              0.75
+            ],
+            [
+              1.5,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_revenue": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              5,
+              0.35
+            ],
+            [
+              12,
+              0.75
+            ],
+            [
+              20,
+              1.0
+            ]
+          ]
+        },
+        "ocf_to_assets": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.0
+            ],
+            [
+              3,
+              0.35
+            ],
+            [
+              8,
+              0.75
+            ],
+            [
+              14,
+              1.0
+            ]
+          ]
+        },
+        "free_cash_flow": {
+          "direction": "higher",
+          "points": [
+            [
+              -2000000000,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              1000000000,
+              0.7
+            ],
+            [
+              3000000000,
+              1.0
+            ]
+          ]
+        },
+        "asset_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              0.3,
+              0.0
+            ],
+            [
+              0.6,
+              0.4
+            ],
+            [
+              1.0,
+              0.7
+            ],
+            [
+              1.6,
+              1.0
+            ]
+          ]
+        },
+        "inventory_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              2,
+              0.0
+            ],
+            [
+              5,
+              0.4
+            ],
+            [
+              9,
+              0.7
+            ],
+            [
+              15,
+              1.0
+            ]
+          ]
+        },
+        "receivable_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              2,
+              0.0
+            ],
+            [
+              4,
+              0.4
+            ],
+            [
+              7,
+              0.7
+            ],
+            [
+              12,
+              1.0
+            ]
+          ]
+        },
+        "fixed_asset_turnover": {
+          "direction": "higher",
+          "points": [
+            [
+              0.5,
+              0.0
+            ],
+            [
+              1.0,
+              0.4
+            ],
+            [
+              1.8,
+              0.7
+            ],
+            [
+              3.0,
+              1.0
+            ]
+          ]
+        },
+        "institution_ratio": {
+          "direction": "higher",
+          "points": [
+            [
+              0,
+              0.2
+            ],
+            [
+              5,
+              0.5
+            ],
+            [
+              15,
+              0.8
+            ],
+            [
+              30,
+              1.0
+            ]
+          ]
+        },
+        "shareholder_count_change": {
+          "direction": "lower",
+          "points": [
+            [
+              -20,
+              1.0
+            ],
+            [
+              -5,
+              0.7
+            ],
+            [
+              0,
+              0.5
+            ],
+            [
+              10,
+              0.2
+            ],
+            [
+              20,
+              0.0
+            ]
+          ]
+        },
+        "pledge_ratio": {
+          "direction": "lower",
+          "points": [
+            [
+              0,
+              1.0
+            ],
+            [
+              10,
+              0.8
+            ],
+            [
+              30,
+              0.4
+            ],
+            [
+              50,
+              0.0
+            ]
+          ]
+        },
+        "dcf_margin": {
+          "direction": "higher",
+          "points": [
+            [
+              -30,
+              0.0
+            ],
+            [
+              0,
+              0.4
+            ],
+            [
+              20,
+              0.7
+            ],
+            [
+              50,
+              1.0
+            ]
+          ]
+        },
+        "pe_percentile": {
+          "direction": "lower",
+          "points": [
+            [
+              10,
+              1.0
+            ],
+            [
+              30,
+              0.8
+            ],
+            [
+              50,
+              0.5
+            ],
+            [
+              70,
+              0.2
+            ],
+            [
+              90,
+              0.0
+            ]
+          ]
+        }
       }
     }
   }

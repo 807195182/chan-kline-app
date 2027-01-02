@@ -221,7 +221,7 @@ check('metrics 同比基期缺失 → partial/历史覆盖不足', mb['revenue_y
 mcov = m[1]['meta']['data_coverage']
 check('metrics meta.data_coverage 六模块分域', set(mcov['by_module']) == {
       'financial', 'shareholder_count', 'top_shareholders', 'institutional', 'shareholder_events', 'risk_events'}
-      and mcov['coverage_rule_version'] == '1.1' and 'overall' in mcov)
+      and mcov['coverage_rule_version'] == '1.2' and 'overall' in mcov)
 mg = call_api('/api/fund/metrics', {'code': '601808', 'as_of': '2026-12-31', 'group': 'profitability'})[0][1]
 check('metrics group 过滤生效', list(mg['data']['groups']) == ['profitability']
       and all(r['group'] == 'profitability' for r in mg['data']['groups']['profitability']))
